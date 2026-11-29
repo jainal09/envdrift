@@ -15,6 +15,7 @@ from itertools import accumulate
 from typing import NamedTuple
 
 from envdrift.core.encryption import is_dotenvx_public_key_var
+from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.encryption.sops import SOPSEncryptionBackend
 
 # A dotenvx public key is a secp256k1 *compressed* EC point: a 0x02/0x03 prefix
@@ -251,19 +252,51 @@ def _encrypted_value_spans(line: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _skipped_value_spans(line: str) -> list[tuple[int, int]]:
+def _skipped_value_spans(line: str, *, sops: bool = False) -> list[tuple[int, int]]:
     """The spans of ``line`` that pattern and entropy scanning leave out.
 
     The encrypted values, which are never re-flagged, and dotenvx's public key. Shared by
-    both scans so they stay in sync.
+    both scans so they stay in sync. In a SOPS file (``sops``), also each assignment of a
+    key of SOPS's own metadata, such as ``sops_age__list_0__map_recipient``: its values are
+    the recipients' public keys, their encrypted data keys and the MAC, high-entropy but no
+    secret (#1055), and they run to the end of the line (the age armor holds spaces). A
+    value SOPS left unencrypted sits under the user's own name, so it is still scanned.
     """
     spans = _encrypted_value_spans(line)
     for offset, segment in _segments(line):
         name, equals, _ = segment.partition("=")
-        if equals and is_dotenvx_public_key_var(name.strip()):
+        if equals and sops and _is_sops_metadata_key(name.strip()):
+            spans.append((offset, offset + len(segment)))
+        elif equals and is_dotenvx_public_key_var(name.strip()):
             value = _VALUE_TOKEN_RE.match(segment, len(name) + 1)
             spans.append((offset, offset + (value.end() if value else len(segment))))
     return spans
+
+
+# The line that opens a YAML file's ``sops:`` mapping: a top-level key, at column 0, as
+# ``SOPSEncryptionBackend.SOPS_METADATA_PATTERNS`` matches it.
+_SOPS_YAML_BLOCK_RE = re.compile(r"sops:\s*$")
+
+
+def _sops_yaml_block_lines(lines: list[str]) -> frozenset[int]:
+    """The numbers, from 1, of the lines in a YAML file's top-level ``sops:`` mapping.
+
+    SOPS writes its metadata there, as the dotenv format's ``sops_*`` keys: each recipient
+    and its encrypted data key, the MAC and the dates (#1055). The mapping runs from the
+    ``sops:`` line to the next line that starts at column 0 (another top-level key, or a
+    ``---``), or to the end of the file. A blank line, an indented one or a comment does not
+    end it.
+    """
+    block: set[int] = set()
+    inside = False
+    for number, line in enumerate(lines, start=1):
+        if inside and line[:1] not in ("", " ", "\t", "#"):
+            inside = False
+        if not inside and _SOPS_YAML_BLOCK_RE.match(line):
+            inside = True
+        if inside:
+            block.add(number)
+    return frozenset(block)
 
 
 class _Spans:

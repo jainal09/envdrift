@@ -28,6 +28,7 @@ from envdrift.scanner._native_filters import (
     _looks_like_code_member_access,
     _secret_group,
     _skipped_value_spans,
+    _sops_yaml_block_lines,
     _Spans,
 )
 from envdrift.scanner._native_io import (
@@ -1293,6 +1294,10 @@ class NativeScanner(ScannerBackend):
         """
         findings: list[ScanFinding] = []
         lines = split_lines(content)
+        # SOPS's own metadata, such as each recipient's public key, is high-entropy but no
+        # secret (#1055): its dotenv keys and its YAML ``sops:`` block are left out.
+        sops = self._has_sops_markers(content)
+        sops_block = _sops_yaml_block_lines(lines) if sops else frozenset()
 
         # Assignment-like statements (``_assignments``). The name may be lower, upper or
         # mixed case (#369) so lowercase or camelCase var names — api_key=, apiKey:,
@@ -1302,14 +1307,14 @@ class NativeScanner(ScannerBackend):
         for line_num, line in enumerate(lines, start=1):
             # Skip comments
             stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//"):
+            if stripped.startswith("#") or stripped.startswith("//") or line_num in sops_block:
                 continue
 
             # Leave out already-encrypted values and the public-key artifact, but not
             # the rest of their line (#937). Encrypted blobs are high-entropy by nature
             # but not leaked secrets, so flagging them would flood combined
             # partial-encryption files with noise.
-            skipped = _Spans(_skipped_value_spans(line))
+            skipped = _Spans(_skipped_value_spans(line, sops=sops))
 
             for start, end, value_start, value in _assignments(line):
                 if skipped.overlaps(start, end):

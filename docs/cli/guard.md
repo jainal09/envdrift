@@ -425,7 +425,10 @@ even one on the line of an encrypted value, after it. A finding from a scanner t
 reports no column, such as trufflehog, trivy or detect-secrets, is skipped when its line
 holds an encrypted value. The native scanner does not run its pattern rules on a file
 with SOPS markers, so it reports a key elsewhere in such a file only through its entropy
-check.
+check. That check leaves out the metadata SOPS writes: the `sops_*` keys of a dotenv
+file and the top-level `sops:` block of a YAML file, which hold each recipient's public
+key, the encrypted data keys and the MAC. A value SOPS left unencrypted, under its
+`unencrypted_suffix`, is still checked.
 
 A gitleaks column counts bytes, so it is turned into the character it names before it is
 checked. A finding from any other scanner whose column comes after a NUL or a non-ASCII
