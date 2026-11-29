@@ -200,3 +200,85 @@ class TestQuotedEphemeralKeys:
         assert "Lock complete" not in out
         assert env_file.read_bytes() == before
         assert not (project / "svc" / ".env.keys").exists()
+
+
+class TestDeclinedKeyUpdate:
+    """#959: a declined vault key update stops ``lock --sync-keys`` before it encrypts."""
+
+    def _project_with_local_key(
+        self, project: Path, vault_client, secret: str, vault_url: str
+    ) -> tuple[str, str]:
+        """The vault holds K1; ``svc/.env.keys`` holds another key, K0. Returns (K0, K1)."""
+        local_key, vault_key = _new_key(), _new_key()
+        _store(vault_client, secret, vault_key)
+        (project / "envdrift.toml").write_text(_config_toml(secret, vault_url), encoding="utf-8")
+        (project / "svc" / ".env.production").write_text(
+            "API_TOKEN=plain-secret\n", encoding="utf-8"
+        )
+        (project / "svc" / ".env.keys").write_text(f"{KEY_NAME}={local_key}\n", encoding="utf-8")
+        return local_key, vault_key
+
+    def test_declined_update_encrypts_nothing(
+        self,
+        project: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        """Lock used to encrypt with the local key the user kept: exit 0, "Lock complete!"."""
+        secret = f"{vault_prefix}/svc-key"
+        self._project_with_local_key(project, vault_client, secret, vault_endpoint)
+        env_file = project / "svc" / ".env.production"
+        keys_file = project / "svc" / ".env.keys"
+        env_before, keys_before = env_file.read_bytes(), keys_file.read_bytes()
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys"],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+            answers="n\ny\n",
+        )
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert f"The vault key update was declined for svc ({secret})" in out
+        assert "so nothing was encrypted" in out
+        assert "1 update(s) declined: the local key was kept" in out
+        assert "All services synced successfully" not in out
+        assert "Encrypting environment files" not in out
+        assert "Lock complete" not in out
+        assert env_file.read_bytes() == env_before
+        assert keys_file.read_bytes() == keys_before
+
+    def test_accepted_update_encrypts_with_the_vault_key(
+        self,
+        project: Path,
+        tmp_path: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        secret = f"{vault_prefix}/svc-key"
+        local_key, vault_key = self._project_with_local_key(
+            project, vault_client, secret, vault_endpoint
+        )
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys"],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+            answers="y\ny\n",
+        )
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "Lock complete" in out
+        env_file = project / "svc" / ".env.production"
+        assert _decrypts_with(env_file, vault_key, "API_TOKEN", tmp_path) == "plain-secret"
+        assert _decrypts_with(env_file, local_key, "API_TOKEN", tmp_path) is None

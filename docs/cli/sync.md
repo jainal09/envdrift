@@ -395,6 +395,11 @@ Value mismatch for myapp-key:
 Update local file with vault value? (y/N):
 ```
 
+Answering `n` keeps the local key and reports the service as skipped. The local key
+still differs from the vault's, so the summary ends with
+`1 update(s) declined: the local key was kept` instead of
+`All services synced successfully`.
+
 ### Verify Mode (`--verify`)
 
 Reports differences without modifying files. Any error — a local/vault mismatch, a missing local key, or a configured secret that is missing from the

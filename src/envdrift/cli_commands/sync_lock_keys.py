@@ -53,6 +53,27 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
             "local keys with 'envdrift vault-push') and rerun."
         )
         raise typer.Exit(code=1)
+    _stop_on_declined_update(sync_result)
+
+
+def _stop_on_declined_update(sync_result: Any) -> None:
+    """Fail before encrypting when a vault key update was declined at the prompt.
+
+    A declined update keeps a local key that is not the vault's, and lock used to
+    encrypt with it, exit 0 (#959). ``--sync-keys`` implies ``--verify-vault``, under
+    which that mismatch fails before anything is encrypted, so it fails the same way.
+    """
+    declined = [row for row in sync_result.services if row.update_declined]
+    if not declined:
+        return
+    names = ", ".join(f"{row.folder_path} ({row.secret_name})" for row in declined)
+    print_error(
+        f"The vault key update was declined for {names}: the local key differs from "
+        "the vault key, so nothing was encrypted. Rerun 'envdrift lock --sync-keys' "
+        "and accept the update, or publish the local key with 'envdrift vault-push' "
+        "if it is the key your team should use."
+    )
+    raise typer.Exit(code=1)
 
 
 def _read_local_lock_key(

@@ -1,0 +1,144 @@
+"""Unit tests for user story #1038: ``lock --sync-keys`` encrypts only with the vault's key.
+
+The real ``lock`` CLI and the real ``SyncEngine`` run through ``CliRunner`` on real
+files in ``tmp_path``; only the vault client is replaced, by an in-memory stand-in. The
+end-to-end versions, against the real dotenvx binary and the Vault container, are in
+``tests/integration/test_lock_key_truth_e2e.py``.
+"""
+
+from __future__ import annotations
+
+import secrets
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from envdrift.cli import app
+from envdrift.integrations.dotenvx_keys import private_key_scalar
+from envdrift.output.rich import console, print_sync_result
+from envdrift.sync.config import ServiceMapping, SyncConfig
+from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
+from envdrift.vault.base import SecretNotFoundError, SecretValue
+
+runner = CliRunner()
+KEY_NAME = "DOTENV_PRIVATE_KEY_PRODUCTION"
+
+
+def _flat(output: str) -> str:
+    return " ".join(output.split())
+
+
+def _new_key() -> str:
+    while True:
+        key = secrets.token_hex(32)
+        if private_key_scalar(key) is not None:
+            return key
+
+
+class _Vault:
+    """An in-memory vault holding ``secrets`` by name."""
+
+    def __init__(self, stored: dict[str, str]) -> None:
+        self.stored = stored
+
+    def ensure_authenticated(self) -> None:
+        return None
+
+    def get_secret(self, name: str) -> SecretValue:
+        if name not in self.stored:
+            raise SecretNotFoundError(name)
+        return SecretValue(name=name, value=self.stored[name])
+
+
+@pytest.fixture
+def lock_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Point ``lock`` at one mapping of ``svc`` and the in-memory vault it is given."""
+
+    def _use(vault: _Vault, *, ephemeral: bool = False) -> Path:
+        (tmp_path / "svc").mkdir(exist_ok=True)
+        config = SyncConfig(
+            mappings=[
+                ServiceMapping(
+                    secret_name="svc-key", folder_path=tmp_path / "svc", environment="production"
+                )
+            ],
+            ephemeral_keys=ephemeral,
+            max_workers=1,
+        )
+        monkeypatch.setattr(
+            "envdrift.cli_commands.sync.load_sync_config_and_client",
+            lambda **_: (config, vault, "hashicorp", "http://vault", None, None),
+        )
+        monkeypatch.setattr(
+            "envdrift.integrations.hook_check.ensure_git_hook_setup", lambda **_: []
+        )
+        monkeypatch.chdir(tmp_path)
+        return tmp_path / "svc"
+
+    return _use
+
+
+class TestDeclinedKeyUpdate:
+    """#959: a declined vault key update is not a reason to encrypt with the local key."""
+
+    def test_lock_stops_before_encrypting(self, lock_project) -> None:
+        local_key, vault_key = _new_key(), _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}))
+        (svc / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
+        (svc / ".env.keys").write_text(f"{KEY_NAME}={local_key}\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys"], input="n\ny\n")
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "The vault key update was declined for" in out
+        assert "(svc-key): the local key differs from the vault key, so nothing was" in out
+        assert "Encrypting environment files" not in out
+        assert (svc / ".env.production").read_text(encoding="utf-8") == "API_TOKEN=plain\n"
+        assert local_key in (svc / ".env.keys").read_text(encoding="utf-8")
+
+    def test_engine_marks_only_the_declined_row(self, tmp_path: Path) -> None:
+        from envdrift.sync.engine import SyncEngine
+
+        for name in ("declined", "matching"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / ".env.production").write_text("A=1\n", encoding="utf-8")
+        shared = _new_key()
+        (tmp_path / "declined" / ".env.keys").write_text(
+            f"{KEY_NAME}={_new_key()}\n", encoding="utf-8"
+        )
+        (tmp_path / "matching" / ".env.keys").write_text(f"{KEY_NAME}={shared}\n", encoding="utf-8")
+        vault = _Vault({"d": f"{KEY_NAME}={_new_key()}", "m": f"{KEY_NAME}={shared}"})
+        config = SyncConfig(
+            mappings=[
+                ServiceMapping(secret_name="d", folder_path=tmp_path / "declined"),
+                ServiceMapping(secret_name="m", folder_path=tmp_path / "matching"),
+            ]
+        )
+
+        result = SyncEngine(config, vault, prompt_callback=lambda _msg: False).sync_all()  # type: ignore[arg-type]
+
+        assert [row.action for row in result.services] == [SyncAction.SKIPPED] * 2
+        assert [row.update_declined for row in result.services] == [True, False]
+        assert result.declined_count == 1
+
+    def test_sync_summary_does_not_claim_every_service_synced(self) -> None:
+        result = SyncResult(
+            services=[
+                ServiceSyncResult(
+                    secret_name="svc-key",
+                    folder_path=Path("svc"),
+                    action=SyncAction.SKIPPED,
+                    message="Update skipped by user",
+                    update_declined=True,
+                )
+            ]
+        )
+
+        with console.capture() as capture:
+            print_sync_result(result)
+
+        out = _flat(capture.get())
+        assert "1 update(s) declined: the local key was kept" in out
+        assert "All services synced successfully" not in out

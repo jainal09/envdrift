@@ -127,6 +127,10 @@ The verification phase checks that every configured vault secret exists and
 contains usable key material even when its mapping has no local env file yet;
 an unavailable or unusable secret is an error, not a successful skip.
 
+Without `--force`, `lock` asks before it replaces a local key that differs from the
+vault's. Declining keeps a key the vault does not hold, so `lock` names the mapping and
+exits 1 **before** encrypting anything, as `--verify-vault` does for the same mismatch.
+
 ```bash
 envdrift lock --sync-keys
 ```
@@ -484,6 +488,7 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | 1    | A mapping's `folder_path` does not exist (broken sync config, reported per row)            |
 | 1    | A mapped env file or `.env.keys` cannot be read (e.g. not valid UTF-8) — per-file error    |
 | 1    | `--verify-vault`: a mapping failed or could not be verified (nothing is encrypted)         |
+| 1    | `--sync-keys`: the update of a key that differs from the vault was declined (nothing is encrypted) |
 | 1    | `--check`: one or more files still need encryption                                         |
 | 1    | A key name holds two keys, or a file is encrypted with another key than the one held      |
 | 1    | A key change was refused (two keys for one file, or dotenvx did not reuse the held key)   |
