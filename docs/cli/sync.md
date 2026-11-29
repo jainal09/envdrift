@@ -138,6 +138,12 @@ merely mentions `encrypted:`, gives dotenvx nothing to decrypt, so its row says
 `Decryption: skipped (no encrypted file)` and the summary counts it under
 `Skipped`, never under `Passed`.
 
+An ephemeral mapping (`ephemeral_keys = true`) has no local key, so it is tested
+with the key sync fetched from the vault. dotenvx reads that key from a
+`DOTENV_PRIVATE_KEY_<ENV>` variable of its own environment, so the key is never
+written to disk. A file the vault key cannot decrypt fails the check, as it would
+fail `envdrift pull`.
+
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1

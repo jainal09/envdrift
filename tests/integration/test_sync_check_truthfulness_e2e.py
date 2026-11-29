@@ -277,3 +277,37 @@ def test_sync_check_decryption_never_runs_a_command_an_encrypted_value_holds(
     assert "Decryption: PASSED" in out
     assert "Passed: 1" in out
     assert not marker.exists()
+
+
+# --- #968 -------------------------------------------------------------------------------
+
+
+@needs_dotenvx
+def test_sync_check_decryption_tests_an_ephemeral_mapping_with_the_vault_key(
+    project: _Project,
+) -> None:
+    """An ephemeral mapping was never tested, so a file no vault key decrypts passed --ci."""
+    config = project.root / "envdrift.toml"
+    config.write_text(config.read_text(encoding="utf-8") + "ephemeral_keys = true\n")
+    (vault_key, _), (other_key, _) = DOTENVX_KEY_PAIRS[0], DOTENVX_KEY_PAIRS[1]
+    _encrypt(project.svc, 1, "API_TOKEN=value\n")
+    (project.svc / ".env.keys").unlink()
+    project.store(f"{PRODUCTION}={vault_key}")
+
+    code, out = project.run("sync", "--ci", "--check-decryption")
+
+    assert code == 1, out
+    assert "ephemeral (key not stored locally)" in out
+    assert "Decryption: FAILED" in out
+    assert "Failed: 1" in out
+    assert "All services synced successfully" not in out
+    assert not (project.svc / ".env.keys").exists()
+
+    project.store(f"{PRODUCTION}={other_key}")
+
+    code, out = project.run("sync", "--ci", "--check-decryption")
+
+    assert code == 0, out
+    assert "Decryption: PASSED" in out
+    assert "Passed: 1" in out
+    assert not (project.svc / ".env.keys").exists()

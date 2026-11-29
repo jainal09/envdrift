@@ -46,31 +46,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool:
-    """Stage the one key of the first ``key_name`` value in ``temp_dir/.env.keys``.
+def _one_key(value: str | None, source: object, key_name: str) -> tuple[bool, str | None]:
+    """Whether ``value`` holds at most one key, and that key as dotenvx reads it.
 
     dotenvx splits a value on "," into a key ring and decrypts with any of its
-    keys, so a first value of two different keys is no one key to test: that
-    returns False. The key is staged as the 64 hex digits dotenvx reads from it:
-    staged as written, a quoted value's next line became a key of its own.
-    Nothing is staged when the keys file holds no such value, or none dotenvx
-    could use.
+    keys, so a value of two different keys is no one key to test: ``(False,
+    None)``. The key comes back as the 64 hex digits dotenvx reads from it, or
+    None when ``value`` holds no key dotenvx could use. ``source`` names where
+    the value came from, in the warning.
     """
-    value = EnvKeysFile(env_keys_path).read_key(key_name)
     keys = [] if value is None else distinct_keys(private_key_candidates([value]))
     if len(keys) > 1:
         logger.warning(
-            "Decryption check failed: %s holds %d keys in its first %s value, "
+            "Decryption check failed: the %s value of %s holds %d keys, "
             "and dotenvx decrypts with any of them",
-            env_keys_path,
-            len(keys),
             key_name,
+            source,
+            len(keys),
         )
-        return False
+        return False, None
     scalar = private_key_scalar(keys[0]) if keys else None
-    if scalar is not None:
-        atomic_write(temp_dir / ".env.keys", f"{key_name}={scalar:064x}\n")
-    return True
+    return True, None if scalar is None else f"{scalar:064x}"
+
+
+def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool:
+    """Stage the one key of the first ``key_name`` value in ``temp_dir/.env.keys``.
+
+    A first value of two different keys is no one key to test (``_one_key``):
+    that returns False. The key is staged as the 64 hex digits dotenvx reads
+    from it: staged as written, a quoted value's next line became a key of its
+    own. Nothing is staged when the keys file holds no such value, or none
+    dotenvx could use.
+    """
+    value = EnvKeysFile(env_keys_path).read_key(key_name)
+    single, key = _one_key(value, env_keys_path, key_name)
+    if key is not None:
+        atomic_write(temp_dir / ".env.keys", f"{key_name}={key}\n")
+    return single
 
 
 def _write_after_backup(
@@ -149,14 +161,14 @@ class SyncEngine:
             service_result = self._sync_service(mapping)
             result.services.append(service_result)
 
-            # Decryption test if enabled and sync succeeded (skip for ephemeral mode)
-            if (
-                self.mode.check_decryption
-                and service_result.action != SyncAction.ERROR
-                and service_result.action != SyncAction.EPHEMERAL
-            ):
+            # Decryption test if enabled and sync succeeded. An ephemeral mapping
+            # stores no key, so it is tested with the key fetched from the vault:
+            # skipping it let a file no vault key decrypts pass --ci (#968).
+            if self.mode.check_decryption and service_result.action != SyncAction.ERROR:
                 self._progress(f"Testing decryption: {mapping.folder_path}")
-                service_result.decryption_result = self._test_decryption(mapping)
+                service_result.decryption_result = self._test_decryption(
+                    mapping, service_result.vault_key_value
+                )
 
             # Schema validation if enabled
             if self.mode.validate_schema and service_result.action != SyncAction.ERROR:
@@ -574,9 +586,14 @@ class SyncEngine:
 
         return None
 
-    def _test_decryption(self, mapping: ServiceMapping) -> DecryptionTestResult:
+    def _test_decryption(
+        self, mapping: ServiceMapping, vault_key: str | None = None
+    ) -> DecryptionTestResult:
         """
         Verify that the synchronized key can decrypt the service's env file.
+
+        ``vault_key`` is the key of an ephemeral mapping, fetched from the vault
+        and never stored: it is the key tested then, not one from the keys file.
 
         Locates the mapping's environment file, checks that it holds a value
         dotenvx decrypts, and has dotenvx decrypt the ciphertexts of a copy in an
@@ -623,7 +640,9 @@ class SyncEngine:
             return DecryptionTestResult.SKIPPED
 
         environment = detection.environment or mapping.effective_environment
-        return self._verify_decryption_on_copy(dotenvx, target_file, mapping, environment)
+        return self._verify_decryption_on_copy(
+            dotenvx, target_file, mapping, environment, vault_key
+        )
 
     def _verify_decryption_on_copy(
         self,
@@ -631,6 +650,7 @@ class SyncEngine:
         target_file: Path,
         mapping: ServiceMapping,
         environment: str,
+        vault_key: str | None = None,
     ) -> DecryptionTestResult:
         """
         Have dotenvx decrypt the ciphertexts of a temp-dir copy of ``target_file``.
@@ -639,7 +659,9 @@ class SyncEngine:
         a ``.env.keys`` that holds only the first ``DOTENV_PRIVATE_KEY_<ENV>``
         value of the mapping's keys file (always named ``.env.keys`` so dotenvx
         finds it regardless of a custom ``env_keys_filename``): one key, not
-        every key the file happens to hold (#938). dotenvx runs with ``cwd`` set
+        every key the file happens to hold (#938). An ephemeral mapping's
+        ``vault_key`` goes into dotenvx's environment instead, so it is never
+        written to disk (#968). dotenvx runs with ``cwd`` set
         to that directory, so a relative ``folder_path`` resolves as it should:
         the old in-place roundtrip ran ``dotenvx decrypt -f <folder>/<file>``
         with ``cwd=<folder>``, a doubled relative path (#473).
@@ -651,14 +673,13 @@ class SyncEngine:
         as ``decrypt`` does, and writes no plaintext anywhere.
 
         Stray ``DOTENV_PRIVATE_KEY*`` / ``DOTENV_KEY`` variables are scrubbed
-        from the child environment so the verdict reflects the synced keys
-        file, not whatever key happens to be exported in the parent shell.
+        from the child environment so the verdict reflects the key under test,
+        not whatever key happens to be exported in the parent shell.
 
         The temp directory is always discarded; the live file is never written to.
         """
         from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError
 
-        env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
         child_env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
         child_env.pop("DOTENV_KEY", None)
         key_name = f"DOTENV_PRIVATE_KEY_{environment.upper()}"
@@ -675,7 +696,7 @@ class SyncEngine:
                 # DOTENV_PRIVATE_KEY_<ENV> name from it.
                 temp_copy = temp_dir_path / target_file.name
                 shutil.copy2(target_file, temp_copy)
-                if not _stage_first_key(env_keys_path, key_name, temp_dir_path):
+                if not self._provide_key(mapping, vault_key, key_name, temp_dir_path, child_env):
                     return DecryptionTestResult.FAILED
 
                 try:
@@ -703,6 +724,29 @@ class SyncEngine:
                 "Decryption check for %s failed unexpectedly", target_file, exc_info=True
             )
             return DecryptionTestResult.FAILED
+
+    def _provide_key(
+        self,
+        mapping: ServiceMapping,
+        vault_key: str | None,
+        key_name: str,
+        temp_dir: Path,
+        child_env: dict[str, str],
+    ) -> bool:
+        """Give dotenvx the one key to test; False when there is no one key to test.
+
+        A synced mapping's key is staged from its keys file. An ephemeral
+        mapping's key, fetched from the vault, goes into dotenvx's environment
+        (``child_env``): dotenvx reads a ``DOTENV_PRIVATE_KEY*`` variable as it
+        reads the keys file, and the key is never written to disk (#968).
+        """
+        if vault_key is None:
+            env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
+            return _stage_first_key(env_keys_path, key_name, temp_dir)
+        single, key = _one_key(vault_key, f"vault secret {mapping.secret_name!r}", key_name)
+        if key is not None:
+            child_env[key_name] = key
+        return single
 
     def _validate_schema(self, mapping: ServiceMapping) -> bool | None:
         """Run schema validation for the service.

@@ -404,6 +404,9 @@ With ephemeral keys, `pull` fetches the key, passes it via `DOTENV_PRIVATE_KEY_*
 decrypts in place, and writes no key file. Ephemeral services render with their
 own `*` status row (`ephemeral (key not stored locally)`) and an `Ephemeral:`
 line in the sync summary — they are successes, not errors.
+`sync --check-decryption` tests an ephemeral mapping too, with the key it
+fetched, passed to dotenvx the same way: a file the vault key cannot decrypt
+fails the check (and `--ci`), and the key is still never written to disk.
 
 !!! warning
     In ephemeral mode there is no local fallback — if the vault is unavailable,
