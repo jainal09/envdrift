@@ -561,6 +561,26 @@ def test_a_class_may_have_a_name_the_module_evaluates(
     assert settings.model_dump() == {"PORT": 8080, "API_TOKEN": _STRIPE_LIVE}
 
 
+@pytest.mark.xfail(strict=False, reason="init checks a class name with field-name rules (#1095)")
+@pytest.mark.parametrize("class_name", ["schema", "model_x", "_Settings"])
+def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_name: str) -> None:
+    """#1095: a leading ``_`` or a pydantic attribute name is refused for a field only.
+
+    ``class schema(BaseSettings)`` is valid and imports, but init refuses the name, and
+    calls it "not a valid Python identifier".
+    """
+    env_file = tmp_path / ".env"
+    env_file.write_text("X=1\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    result = runner.invoke(
+        app, ["init", str(env_file), "--output", str(output), "--class-name", class_name]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert isinstance(getattr(_load(output), class_name), type)
+
+
 def test_a_fullwidth_class_name_is_written_and_printed_as_python_binds_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
