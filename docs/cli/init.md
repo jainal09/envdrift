@@ -147,8 +147,8 @@ envdrift init .env --output settings.py --class-name AppSettings
 
 Multi-digit values with a leading zero stay strings so account numbers and postal
 codes retain their original value. A single `0` is still inferred as an integer.
-A digit string longer than 4300 digits also stays a string: pydantic loads no
-longer number into an `int` field, and Python converts no longer one by default.
+A digit string longer than 4300 digits also stays a string: pydantic refuses to load
+a longer number into an `int` field, and Python's default limit refuses to convert one.
 If Python's limit is set lower (`PYTHONINTMAXSTRDIGITS`,
 `sys.set_int_max_str_digits()`), `init` uses that lower limit instead.
 Detected sensitive fields never receive defaults, even when inferred as `bool` or
@@ -242,7 +242,9 @@ The generated module is always valid, importable Python:
   identifier (e.g. `123Bad`) or is a keyword (e.g. `class`, or the fullwidth
   `ｃｌａｓｓ` that Python folds to it) errors with a non-zero exit code instead of
   writing a module that would raise `SyntaxError` on import, or define a class
-  that no code can import.
+  that no code can import. Any other name is written as Python binds it: the
+  fullwidth `Ｓｅｔｔｉｎｇｓ` becomes `Settings`, in the module and in the `validate`
+  command `init` prints. A name such as `int` or `Field` is a valid class name.
 
 - **The module is compiled before it is written.** The `.env` path in the class
   docstring is escaped, so a path holding `"""`, a backslash or a control

@@ -68,6 +68,8 @@ class SettingsGeneration:
     sensitive_vars: set[str] = field(default_factory=set)
     aliased_count: int = 0
     unparsed_lines: list[int] = field(default_factory=list)
+    # The class name as Python binds it (NFKC-folded), so a printed command names it (#1085).
+    class_name: str = "Settings"
 
 
 def _sanitize_identifier(name: str) -> str:
@@ -105,12 +107,13 @@ def _needs_sanitizing(name: str) -> bool:
     Flags non-identifiers, a leading underscore (a valid Python identifier but
     one Pydantic rejects — "Fields must not use names with leading underscores"),
     Python keywords, and names colliding with pydantic's reserved attribute
-    namespace (``model_`` prefix or a BaseSettings/BaseModel member), and the
-    names the generated module evaluates (``Field``, ``int``, …; #1082) — all of
+    namespace (``model_`` prefix or a BaseSettings/BaseModel member) — all of
     which produce a broken or non-importable module if emitted as a bare field
     annotation. Python NFKC-folds an identifier when it compiles it, so all but
     the identifier check look at the folded name: written bare, ``model_config``
     in fullwidth letters would bind ``model_config`` and fail the import (#1011).
+    It also checks a class name, so a name only a field must avoid is checked
+    by ``_resolve_field_name`` (#1082).
     """
     folded = _nfkc(name)
     return (
@@ -118,7 +121,6 @@ def _needs_sanitizing(name: str) -> bool:
         or folded.startswith("_")
         or keyword.iskeyword(folded)
         or _is_pydantic_reserved(folded)
-        or folded in _MODULE_NAMES
     )
 
 
@@ -152,7 +154,9 @@ def _resolve_field_name(var_name: str, used_folded: set[str]) -> tuple[str, str 
     a distinct name; aliasing it — and any key whose folded form differs from the
     raw key, or that was sanitized — preserves binding to the exact original key.
     """
-    sanitize = _needs_sanitizing(var_name)
+    # A field bound under a name the module evaluates replaces it for every later
+    # field (#1082). A class may have such a name: it binds only once its body ran.
+    sanitize = _needs_sanitizing(var_name) or _nfkc(var_name) in _MODULE_NAMES
     field_name = _sanitize_identifier(var_name) if sanitize else var_name
     bumped = False
     while _nfkc(field_name) in used_folded:
@@ -330,7 +334,8 @@ def generate_settings_module(
     both entry points generate the same safe, importable Python.
 
     Guarantees the emitted module is importable AND complete (no key dropped):
-      * ``class_name`` is validated as a real (non-keyword) identifier.
+      * ``class_name`` is validated as a real (non-keyword) identifier, and written
+        NFKC-folded, the name Python binds the class under (#1085).
       * Every .env key becomes a field. A key the strict parser rejects
         (leading digit, dash, dot, non-ASCII letter) or that is a Python keyword
         is emitted with a sanitized attribute name plus a Pydantic ``alias`` so
@@ -344,6 +349,8 @@ def generate_settings_module(
     """
     if _needs_sanitizing(class_name):
         raise ValueError(f"Invalid class name: {class_name!r} is not a valid Python identifier")
+    # Python binds the NFKC fold of the name, so the module is written with it (#1085).
+    class_name = _nfkc(class_name)
 
     # lenient=True so non-identifier / non-ASCII keys are recovered and emitted
     # (sanitized + aliased) rather than dropped; ``validate`` parses the same way
@@ -362,6 +369,7 @@ def generate_settings_module(
         sensitive_vars=sensitive_vars,
         aliased_count=aliased_count,
         unparsed_lines=env.unparsed_lines.copy(),
+        class_name=class_name,
     )
 
 
@@ -482,7 +490,7 @@ def init(
     result = _generate_or_exit(env_file, class_name, detect_sensitive)
 
     _write_init_output(result, output, force=force)
-    _print_next_step(env_file, output, class_name)
+    _print_next_step(env_file, output, result.class_name)
 
 
 def _write_init_output(result: SettingsGeneration, output: Path, *, force: bool) -> None:

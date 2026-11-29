@@ -93,9 +93,18 @@ def test_digit_string_longer_than_4300_digits_is_a_str_field(
     ("digits", "type_hint"), [(4300, "int"), (4301, "str")], ids=["4300-int", "4301-str"]
 )
 def test_int_fields_stop_at_the_longest_number_pydantic_loads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, digits: int, type_hint: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    int_max_str_digits: Callable[[int], None],
+    digits: int,
+    type_hint: str,
 ) -> None:
-    """#1006: 4300 digits is still an ``int`` with a default; one more is a ``str``."""
+    """#1006: 4300 digits is still an ``int`` with a default; one more is a ``str``.
+
+    Python's default limit is set first: a run started with a lower
+    ``PYTHONINTMAXSTRDIGITS`` would make even the 4300-digit value a ``str``.
+    """
+    int_max_str_digits(sys.int_info.default_max_str_digits)
     monkeypatch.delenv("BIG_NUMBER", raising=False)
     value = "7" * digits
     env_file = tmp_path / ".env"
@@ -510,3 +519,51 @@ def test_a_character_no_identifier_may_hold_becomes_an_underscore(
     assert list(settings_cls.model_fields) == [attribute]
     assert settings_cls.model_fields[attribute].alias == key
     assert getattr(settings_cls(), attribute) == 1
+
+
+@pytest.mark.parametrize("class_name", ["Field", "int", "bool", "str"])
+def test_a_class_may_have_a_name_the_module_evaluates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, class_name: str
+) -> None:
+    """#1082 renames such a field, but not a class: its name binds only once its body ran.
+
+    The fields' ``Field(...)`` calls and ``int``/``str`` annotations run inside the class
+    body, before the module binds the class name, so ``--class-name int`` is a valid
+    module and must not be refused as an invalid class name.
+    """
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"PORT=8080\nAPI_TOKEN={_STRIPE_LIVE}\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    result = runner.invoke(
+        app, ["init", str(env_file), "--output", str(output), "--class-name", class_name]
+    )
+
+    assert result.exit_code == 0, result.output
+    settings = getattr(_load(output), class_name)()
+    assert settings.model_dump() == {"PORT": 8080, "API_TOKEN": _STRIPE_LIVE}
+
+
+def test_a_fullwidth_class_name_is_written_and_printed_as_python_binds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1085: Python binds a class written with a fullwidth S as ``Settings``.
+
+    The printed command named the class as given, and failed with "Class ... not found".
+    """
+    monkeypatch.delenv("PORT", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("PORT=8080\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    result = runner.invoke(
+        app, ["init", str(env_file), "--output", str(output), "--class-name", "\uff33ettings"]
+    )
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "--schema settings:Settings" in out
+    assert "class Settings(BaseSettings):" in output.read_text(encoding="utf-8")
+    assert _load(output).Settings().PORT == 8080
