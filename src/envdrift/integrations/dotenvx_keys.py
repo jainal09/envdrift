@@ -278,6 +278,21 @@ def comment_cut_names(text: str) -> list[str]:
     return names
 
 
+def colon_comment_cut_names(text: str) -> list[str]:
+    """Return the ``KEY: value`` names whose unquoted value dotenvx cuts at a ``#`` (#947).
+
+    ``comment_cut_names`` for the colon form alone, so a ``KEY=value`` line under the same
+    name does not count. dotenvx stores the value up to the ``#`` (``colon_assignments``
+    returns that much), and the rest of the line stays in the file as plaintext.
+    """
+    flat = re.sub(r"\r\n?", "\n", text)
+    return [
+        match.group(1)
+        for match in _LINE_RE.finditer(flat)
+        if flat[match.end(1)] == ":" and _cut_at_a_hash(flat, match)
+    ]
+
+
 def _cut_at_a_hash(flat: str, match: re.Match[str]) -> bool:
     """Whether dotenvx ends the unquoted value of ``match`` at a ``#`` that touches it."""
     value = match.group(2)

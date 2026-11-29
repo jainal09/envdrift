@@ -97,7 +97,10 @@ exit code (dotenvx can exit `0` without encrypting):
   such as `NOTE: # a comment`, holds nothing to encrypt, and a `_PLAIN` key is plaintext
   by design, unless an `Envfile` where dotenvx runs sets its own policy. A colon line
   after a UTF-8 byte order mark is refused as well, since dotenvx reads past the mark.
-  `encrypt --check` counts a `KEY: value` line as plaintext too, and warns.
+  `KEY : value`, with a space before the colon, is no assignment, and the first colon
+  ends a name, so `a:b: c` is none either. `encrypt --check` counts a `KEY: value` line
+  as plaintext too, and warns, even when its value is ciphertext with a `#` touching its
+  end: dotenvx ends the value there and keeps the rest of the line as plaintext.
 - **Encrypts with the key the folder already holds.** dotenvx 2.x creates a brand-new
   key whenever a file has no `DOTENV_PUBLIC_KEY` header, even when `.env.keys` already
   holds the file's key, and the file then needs a key only this machine has. So before

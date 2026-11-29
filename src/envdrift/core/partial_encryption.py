@@ -159,8 +159,9 @@ def _build_warning_header(clear_file: str, secret_file: str) -> str:
 # refuses the line. A line is in that form when its colon follows the name directly and no
 # ``=`` comes before it, whatever the name: dotenvx skips one under a name it cannot read,
 # such as ``CAFÉ: x`` or ``MY KEY: x``, and its value stays plaintext as well. A space
-# before the colon (``KEY : x``) makes it no assignment, for dotenvx and here.
-_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#](?:[^=]*?[^\s=])?:\s")
+# before the colon (``KEY : x``) makes it no assignment, for dotenvx and here. The name holds
+# no colon: the first colon ends it, so ``NOTE : a: b`` and ``a:b: c`` are no assignments.
+_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#:](?:[^=:]*?[^\s=:])?:\s")
 
 
 def _assignment_text(line: str) -> str:

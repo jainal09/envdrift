@@ -104,6 +104,8 @@ class TestValuesDotenvxLeavesPlaintext:
             "NOTE_PLAIN: hello",
             "CAFÉ_PLAIN=hello",
             "# DB_PASSWORD: hunter2",
+            "NOTE : context: hello",
+            "a:b: c",
         ],
         ids=[
             "encrypted-by-dotenvx",
@@ -115,6 +117,8 @@ class TestValuesDotenvxLeavesPlaintext:
             "colon-plain-key",
             "unreadable-plain-key",
             "comment",
+            "space-before-the-first-colon",
+            "colon-inside-the-name",
         ],
     )
     def test_names_none_of_these(self, line: str) -> None:
@@ -294,6 +298,25 @@ class TestEncryptCheckSeesAColonAssignment:
 
         assert report.encrypted_vars == {"TOKEN"}
         assert report.is_fully_encrypted
+
+    def test_colon_form_ciphertext_with_a_hash_tail_is_plaintext(self) -> None:
+        """dotenvx cuts ``KEY: encrypted:...#tail`` at the ``#`` and leaves the tail plaintext.
+
+        As for a ``KEY=value`` line (#947): ciphertext never holds a ``#``.
+        """
+        report = EncryptionReport(path=Path(".env"))
+
+        EncryptionDetector().add_colon_assignments(report, f"DB_PASSWORD: {_CIPHERTEXT}#hunter2\n")
+
+        assert report.encrypted_vars == set()
+        assert report.plaintext_vars == {"DB_PASSWORD"}
+        assert report.plaintext_secrets == {"DB_PASSWORD"}
+        assert not report.is_fully_encrypted
+        assert report.warnings == [
+            "'DB_PASSWORD' is written as `DB_PASSWORD: value`, which dotenvx loads but never "
+            "encrypts: write it as DB_PASSWORD=value, in quotes: dotenvx ends an unquoted value "
+            "at a `#` that touches it and keeps the rest of the line as a plaintext comment"
+        ]
 
     def test_the_public_key_and_sops_metadata_are_no_variables(self) -> None:
         """The artifacts ``analyze`` skips are skipped in colon form too."""

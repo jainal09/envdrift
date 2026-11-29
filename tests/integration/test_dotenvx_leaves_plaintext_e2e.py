@@ -146,6 +146,59 @@ def test_encrypt_check_fails_on_a_colon_assignment_beside_ciphertext(
     assert "File is fully encrypted" not in output
 
 
+def test_encrypt_check_fails_on_colon_form_ciphertext_with_a_hash_tail(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+) -> None:
+    """dotenvx cuts ``KEY: <ciphertext>#tail`` at the ``#``; the check called it encrypted."""
+    env_file = git_repo / ".env"
+    env_file.write_text(f"API_KEY={_API_KEY}\n", encoding="utf-8")
+    _dotenvx("encrypt", "-f", ".env", "-fk", ".env.keys", cwd=git_repo)
+    text = env_file.read_text(encoding="utf-8")
+    ciphertext = next(
+        line.split("=", 1)[1].strip('"') for line in text.splitlines() if line.startswith("API_")
+    )
+    env_file.write_text(f"{text}DB_PASSWORD: {ciphertext}#hunter2\n", encoding="utf-8")
+    # Premise: dotenvx decrypts the value up to the "#", so the tail is no part of it.
+    got = _dotenvx("get", "DB_PASSWORD", "-f", ".env", "-fk", ".env.keys", cwd=git_repo)
+    assert got.stdout.strip() == _API_KEY
+
+    check = _run_envdrift(
+        ["encrypt", "--check", ".env"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(check)
+    assert check.returncode == 1, output
+    assert "File is fully encrypted" not in output
+    assert "PLAINTEXT SECRETS DETECTED" in output
+
+
+def test_encrypt_reads_no_assignment_past_the_first_colon(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+) -> None:
+    """``NOTE : a: b`` and ``a:b: c`` are no assignments to dotenvx; encrypt refused the file."""
+    env_file = git_repo / ".env"
+    env_file.write_text(f"API_KEY={_API_KEY}\nNOTE : context: hello\na:b: c\n", encoding="utf-8")
+    # Premise: dotenvx loads API_KEY alone.
+    got = _dotenvx("get", "-f", ".env", cwd=git_repo)
+    assert got.stdout.strip() == '{"API_KEY":"' + _API_KEY + '"}'
+
+    result = _run_envdrift(
+        ["encrypt", ".env"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(result)
+    assert result.returncode == 0, output
+    text = env_file.read_text(encoding="utf-8")
+    assert "API_KEY=" in text and _API_KEY not in text
+    assert "NOTE : context: hello\n" in text and "a:b: c\n" in text
+
+
 # dotenvx reads past a UTF-8 byte order mark, and skips a colon line under a name it cannot read.
 _MORE_LEFT_PLAINTEXT = [
     ("\ufeffDB_PASSWORD: secretvalue1\nAPI_KEY=" + _API_KEY + "\n", "DB_PASSWORD"),
