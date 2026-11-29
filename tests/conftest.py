@@ -75,6 +75,22 @@ def _no_ambient_insecure_skip_checksum(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_ambient_vault_settings(request, monkeypatch):
+    """Never let a unit test read the HashiCorp Vault settings of the shell (#1019).
+
+    envdrift falls back to VAULT_ADDR for the vault URL and to VAULT_TOKEN for the token, so a
+    unit test of a missing URL or token passed or failed by the shell that ran it: one set up
+    for Vault, or the integration job, which exports both. Unit tests that exercise the
+    fallbacks set the variables via monkeypatch. The integration tests reach the real Vault
+    with them, so they keep them.
+    """
+    if "integration" in request.keywords:
+        return
+    for name in ("VAULT_ADDR", "VAULT_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_unknown_key_warning_dedupe():
     """Keep tests order-independent w.r.t. the unknown-key warning dedup set.
 
