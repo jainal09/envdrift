@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.text import Text
 
 from envdrift.config import ConfigNotFoundError, ValidationConfig, find_config, load_config
 from envdrift.core.parser import EnvParser
@@ -161,7 +162,10 @@ def validate(
             template = validator.generate_fix_template(result, schema_meta)
             if template:
                 console.print("[bold]Fix template:[/bold]")
-                console.print(template)
+                # Verbatim and never wrapped by Rich: a line broken at the console width
+                # turned a commented default into a live, cut-off assignment, and `[...]`
+                # in a default or a description was read as markup (#1010).
+                console.print(Text(template), soft_wrap=True)
 
         if not result.valid:
             any_invalid = True

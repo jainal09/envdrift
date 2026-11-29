@@ -205,6 +205,11 @@ pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
 `env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
 `AliasChoices`).
 
+The template is printed exactly as built: a long line is never broken at the terminal
+width, and square brackets in a default or a description are printed as written. An
+optional variable's default stays a comment, every line of it when it spans lines, so
+pasting the template sets only the required variables.
+
 ### `--verbose`, `-v`
 
 Show additional details including missing optional variables with their defaults.

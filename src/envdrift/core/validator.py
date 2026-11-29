@@ -132,6 +132,16 @@ def _bound_env_var(
     return binding[1] if binding is not None else None
 
 
+# The line ends the parser splits a file at, as python-dotenv does; other Unicode line
+# boundaries are part of a line.
+_LINE_ENDS = re.compile(r"\r\n|\r|\n")
+
+
+def _comment_lines(text: str) -> list[str]:
+    """``text`` as comment lines, one for each line it spans, so none of it is live (#1010)."""
+    return [f"# {line}" for line in _LINE_ENDS.split(text)]
+
+
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
     """Warn that the app may not see the first key of a BOM-saved file.
 
@@ -668,6 +678,8 @@ class Validator:
             `encrypted:YOUR_VALUE_HERE`; optional fields include commented defaults when available.
             Each variable is written under the first name its field binds to: its alias, or its
             name after the `env_prefix`. The field's own name bound nothing under either (#951).
+            Each line of a description or a default is a comment: a default spanning lines
+            left its later lines live (#1010).
         """
         lines = []
 
@@ -677,7 +689,7 @@ class Validator:
                 field_meta = schema.fields.get(var_name)
                 env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
                 if field_meta and field_meta.description:
-                    lines.append(f"# {field_meta.description}")
+                    lines.extend(_comment_lines(field_meta.description))
                 if field_meta and field_meta.sensitive:
                     lines.append(f'{env_name}="encrypted:YOUR_VALUE_HERE"')
                 else:
@@ -690,10 +702,10 @@ class Validator:
                 field_meta = schema.fields.get(var_name)
                 env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
                 if field_meta and field_meta.description:
-                    lines.append(f"# {field_meta.description}")
+                    lines.extend(_comment_lines(field_meta.description))
                 default = field_meta.default if field_meta else None
                 if default is not None:
-                    lines.append(f"# {env_name}={default}")
+                    lines.extend(_comment_lines(f"{env_name}={default}"))
                 else:
                     lines.append(f"# {env_name}=")
                 lines.append("")
