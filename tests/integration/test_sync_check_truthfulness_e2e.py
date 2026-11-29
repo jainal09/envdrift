@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -30,7 +31,33 @@ pytestmark = [
     pytest.mark.skipif(importlib.util.find_spec("hvac") is None, reason="hvac not installed"),
 ]
 
+needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
+
 PRODUCTION = "DOTENV_PRIVATE_KEY_PRODUCTION"
+
+
+def _encrypt(folder: Path, pair: int, content: str) -> Path:
+    """Encrypt ``folder/.env.production`` with the real dotenvx, under key pair ``pair``.
+
+    The header is seeded with the pair's public key, so dotenvx encrypts with that
+    key instead of creating a new one; ``folder/.env.keys`` holds its private key.
+    """
+    private, public = DOTENVX_KEY_PAIRS[pair]
+    env_file = folder / ".env.production"
+    env_file.write_text(f'DOTENV_PUBLIC_KEY_PRODUCTION="{public}"\n{content}', encoding="utf-8")
+    (folder / ".env.keys").write_text(f"{PRODUCTION}={private}\n", encoding="utf-8")
+    result = subprocess.run(
+        [shutil.which("dotenvx") or "dotenvx", "encrypt", "-f", env_file.name, "-fk", ".env.keys"],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "encrypted:" in env_file.read_text(encoding="utf-8")
+    return env_file
 
 
 @dataclass
@@ -197,3 +224,34 @@ def test_sync_reports_a_mapping_without_an_env_file_as_not_validated(project: _P
     assert "Schema: valid" not in out
     assert "Schema: not validated (no env file found)" in out
     assert "Not validated: 1" in out
+
+
+# --- #1024 ------------------------------------------------------------------------------
+
+
+@needs_dotenvx
+def test_sync_check_decryption_skips_a_plaintext_file_whose_comment_says_encrypted(
+    project: _Project,
+) -> None:
+    """Nothing was decrypted, so the vault key was never tested: skipped, not PASSED."""
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    (project.svc / ".env.production").write_text(
+        "# note: values here are not encrypted: local dev only\nAPI_TOKEN=value\n",
+        encoding="utf-8",
+    )
+
+    code, out = project.run("sync", "--check-decryption", "--force", "--ci")
+
+    assert code == 0, out
+    assert "Decryption: PASSED" not in out
+    assert "Decryption: skipped (no encrypted file)" in out
+    assert "Passed: 0" in out
+
+    # The control: a value that really is ciphertext is decrypted, and passes.
+    _encrypt(project.svc, 0, "API_TOKEN=value\n")
+
+    code, out = project.run("sync", "--check-decryption", "--force", "--ci")
+
+    assert code == 0, out
+    assert "Decryption: PASSED" in out

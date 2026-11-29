@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from envdrift.env_files import detect_env_file, resolve_mapping_env_file
 from envdrift.integrations.dotenvx_keys import (
+    ciphertext_values,
     distinct_keys,
     private_key_candidates,
     private_key_scalar,
@@ -577,8 +578,8 @@ class SyncEngine:
         """
         Verify that the synchronized key can decrypt the service's env file.
 
-        Locates the mapping's environment file, checks whether it appears
-        encrypted, and runs ``dotenvx decrypt`` against a copy in an isolated
+        Locates the mapping's environment file, checks that it holds a value
+        dotenvx decrypts, and runs ``dotenvx decrypt`` against a copy in an isolated
         temporary directory (together with a copy of the local keys file).
         The live working-tree file is NEVER decrypted, rewritten, or touched
         in any way — a check must not modify files (#473). The previous
@@ -591,7 +592,7 @@ class SyncEngine:
             DecryptionTestResult.FAILED if decryption fails, the file cannot be
             read, or an unexpected error occurs.
             DecryptionTestResult.SKIPPED if no suitable env file exists, the
-            file does not appear encrypted, or ``dotenvx`` is not available.
+            file holds no encrypted value, or ``dotenvx`` is not available.
         """
         detection = resolve_mapping_env_file(mapping)
         if detection.status != "found" or detection.path is None:
@@ -608,8 +609,11 @@ class SyncEngine:
         except (OSError, UnicodeDecodeError):
             return DecryptionTestResult.FAILED
 
-        # Check if file is encrypted (contains dotenvx markers)
-        if "encrypted:" not in content.lower():
+        # Only a value dotenvx decrypts counts, found by dotenvx's own scanner. The
+        # whole-file substring test took a comment such as "# not encrypted: dev
+        # only" for ciphertext; dotenvx then had nothing to decrypt, exited 0, and
+        # the key that was never used read as PASSED (#1024).
+        if not ciphertext_values(content.replace("\r\n", "\n").replace("\r", "\n")):
             return DecryptionTestResult.SKIPPED
 
         dotenvx_path = shutil.which("dotenvx")

@@ -124,6 +124,12 @@ a quoted value never becomes a second key in the copy's keys file. Stray
 relative `folder_path` values (the usual monorepo layout) verify correctly from
 the project root.
 
+The key counts as verified only when a real ciphertext was decrypted. A file
+whose values hold no ciphertext, such as a plaintext file whose comment or value
+merely mentions `encrypted:`, gives dotenvx nothing to decrypt, so its row says
+`Decryption: skipped (no encrypted file)` and the summary counts it under
+`Skipped`, never under `Passed`.
+
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1

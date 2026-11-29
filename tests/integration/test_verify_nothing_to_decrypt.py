@@ -129,19 +129,22 @@ def test_sync_decryption_check_skips_a_plaintext_file(tmp_path: Path) -> None:
     assert result == DecryptionTestResult.SKIPPED
 
 
-@pytest.mark.xfail(
-    strict=False,
-    raises=_KnownFalsePassError,
-    reason="the decryption check reads a comment holding encrypted: as ciphertext (see #1024)",
+@pytest.mark.parametrize(
+    "content",
+    [
+        "# note: values here are not encrypted: local dev only\nAPI_TOKEN=value\n",
+        'NOTE="the real value is stored encrypted: see the docs"\nAPI_TOKEN=value\n',
+    ],
+    ids=["comment", "value-mentions-it"],
 )
 def test_sync_decryption_check_skips_a_plaintext_file_whose_comment_says_encrypted(
-    tmp_path: Path,
+    tmp_path: Path, content: str
 ) -> None:
-    """A comment is not a value: nothing was decrypted, so nothing was verified."""
-    content = "# note: values here are not encrypted: local dev only\nAPI_TOKEN=value\n"
+    """A comment is not a value: nothing was decrypted, so nothing was verified (#1024).
 
+    Neither is a value that only mentions ``encrypted:``: dotenvx decrypts a value
+    that starts with it, and finds nothing to decrypt here.
+    """
     result = _decryption_check(tmp_path, content)
 
-    if result == DecryptionTestResult.PASSED:
-        raise _KnownFalsePassError("a plaintext file passed the decryption check")
     assert result == DecryptionTestResult.SKIPPED
