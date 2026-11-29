@@ -3,7 +3,8 @@
 Drives the real ``envdrift`` CLI as a subprocess, then imports the module it
 wrote in another fresh interpreter, the way the application will, and validates
 the ``.env`` against it: a digit string too long for an ``int`` field (#1006),
-and a ``.env`` path that ends the class docstring early (#1007).
+a ``.env`` path that ends the class docstring early (#1007), and a key that
+Python folds to ``model_config`` (#1011).
 """
 
 from __future__ import annotations
@@ -131,5 +132,35 @@ class TestTripleQuoteInTheEnvPath:
         )
         assert not (project / "INJECTED").exists()
         validate = _validate(project, app_env)
+        assert validate.returncode == 0, _output(validate)
+        assert "Validation PASSED" in _output(validate)
+
+
+class TestKeyThatFoldsToModelConfig:
+    """#1011: a key Python folds to ``model_config`` gets its own aliased field."""
+
+    def test_the_module_imports_and_validates(
+        self, tmp_path: Path, integration_env: dict[str, str]
+    ) -> None:
+        """The issue's ``.env``: init exited 0 for a module that failed at import."""
+        # The bytes of the issue's reproduction: "model" in fullwidth letters.
+        (tmp_path / ".env").write_bytes(
+            b"\xef\xbd\x8d\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\xef\xbd\x8c_config=1\n"
+            b"APP_NAME=shop\n"
+        )
+        app_env = _app_env(integration_env, "APP_NAME")
+
+        init = _envdrift(["init", ".env", "--output", "settings.py"], tmp_path, app_env)
+
+        assert init.returncode == 0, _output(init)
+        loaded = _import_settings(
+            tmp_path,
+            app_env,
+            "repr((settings.Settings().field_model_config, settings.Settings().APP_NAME,"
+            " settings.Settings.model_config['extra']))",
+        )
+        assert loaded.returncode == 0, _output(loaded)
+        assert ast.literal_eval(loaded.stdout.strip()) == (1, "shop", "forbid")
+        validate = _validate(tmp_path, app_env)
         assert validate.returncode == 0, _output(validate)
         assert "Validation PASSED" in _output(validate)

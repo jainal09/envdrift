@@ -47,9 +47,12 @@ def _is_pydantic_reserved(name: str) -> bool:
     Covers both the protected ``model_`` prefix and any concrete BaseSettings/
     BaseModel attribute (``schema``, ``copy``, ``dict``, ``json``, ``validate``,
     …). Used as a bare field name these either raise at import or silently shadow
-    model internals, so they must be sanitized + aliased like keywords are.
+    model internals, so they must be sanitized + aliased like keywords are. The
+    name is compared NFKC-folded, as Python binds it: ``model_config`` written in
+    fullwidth letters is ``model_config`` once compiled (#1011).
     """
-    return name.startswith(_PROTECTED_NAMESPACE_PREFIX) or name in _RESERVED_ATTRIBUTES
+    folded = _nfkc(name)
+    return folded.startswith(_PROTECTED_NAMESPACE_PREFIX) or folded in _RESERVED_ATTRIBUTES
 
 
 @dataclass
@@ -75,9 +78,12 @@ def _sanitize_identifier(name: str) -> str:
     BaseSettings/BaseModel attribute such as ``schema``/``dict``) is given a
     ``field_`` prefix so it cannot raise at import or shadow model internals. The
     original name is preserved separately as a Pydantic alias so the schema still
-    round-trips against the real environment variable.
+    round-trips against the real environment variable. The key is NFKC-folded
+    first, as Python folds the name it binds, so these checks see that name
+    (#1011): ``class`` written in fullwidth letters becomes ``class_``, not a
+    field named ``class``.
     """
-    sanitized = re.sub(r"\W", "_", name)
+    sanitized = re.sub(r"\W", "_", _nfkc(name))
     if not sanitized or sanitized[0].isdigit() or sanitized.startswith("_"):
         sanitized = f"field_{sanitized}"
     if _is_pydantic_reserved(sanitized):
@@ -95,13 +101,16 @@ def _needs_sanitizing(name: str) -> bool:
     Python keywords, and names colliding with pydantic's reserved attribute
     namespace (``model_`` prefix or a BaseSettings/BaseModel member) — all of
     which produce a broken or non-importable module if emitted as a bare field
-    annotation.
+    annotation. Python NFKC-folds an identifier when it compiles it, so all but
+    the identifier check look at the folded name: written bare, ``model_config``
+    in fullwidth letters would bind ``model_config`` and fail the import (#1011).
     """
+    folded = _nfkc(name)
     return (
         not name.isidentifier()
-        or name.startswith("_")
-        or keyword.iskeyword(name)
-        or _is_pydantic_reserved(name)
+        or folded.startswith("_")
+        or keyword.iskeyword(folded)
+        or _is_pydantic_reserved(folded)
     )
 
 

@@ -3,7 +3,8 @@
 Every test runs the real ``init`` (the CLI, and where it matters the public
 ``envdrift.api.init``) and then imports the module it wrote, so the checks are
 about what the application gets: a digit string too long for an ``int`` field
-(#1006), and a ``.env`` path that ends the class docstring early (#1007).
+(#1006), a ``.env`` path that ends the class docstring early (#1007), and a
+key that Python folds to a reserved name such as ``model_config`` (#1011).
 """
 
 from __future__ import annotations
@@ -21,7 +22,11 @@ from typer.testing import CliRunner
 
 from envdrift.api import init as api_init
 from envdrift.cli import app
-from envdrift.cli_commands.init_cmd import _module_header
+from envdrift.cli_commands.init_cmd import (
+    _module_header,
+    _needs_sanitizing,
+    _sanitize_identifier,
+)
 
 runner = CliRunner()
 
@@ -323,3 +328,117 @@ def test_init_writes_a_module_that_imports_or_writes_nothing(
         assert result.exit_code == 1, result.output
         assert "does not compile" in " ".join(result.output.split())
         assert not output.exists()
+
+
+# --- #1011: a key that Python folds to a reserved name -------------------------------
+
+
+def _fullwidth(text: str) -> str:
+    """``text`` in fullwidth letters, which Python NFKC-folds back to ASCII."""
+    return "".join(chr(ord(char) + 0xFEE0) for char in text)
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "api"])
+def test_a_key_that_folds_to_model_config_keeps_the_module_importable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    """#1011: ``model_config`` in fullwidth letters replaced the class's own config.
+
+    Written bare, Python folded the field name to ``model_config``, so the import
+    failed with "'FieldInfo' object is not iterable"; init still exited 0.
+    """
+    monkeypatch.delenv("APP_NAME", raising=False)
+    key = _fullwidth("model") + "_config"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{key}=1\nAPP_NAME=shop\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, entrypoint)
+
+    settings_cls = _load(output).Settings
+    assert settings_cls.model_fields["field_model_config"].alias == key
+    assert settings_cls.model_config["env_file"] == str(env_file)
+    assert settings_cls.model_config["extra"] == "forbid"
+    settings = settings_cls()
+    assert (settings.field_model_config, settings.APP_NAME) == (1, "shop")
+
+
+@pytest.mark.parametrize(
+    ("key", "attribute"),
+    [
+        (_fullwidth("model") + "_dump", "field_model_dump"),
+        (_fullwidth("model") + "-dump", "field_model_dump"),
+        (_fullwidth("schema"), "field_schema"),
+        (_fullwidth("class"), "class_"),
+        (_fullwidth("None"), "None_"),
+    ],
+    ids=["protected-namespace", "non-identifier", "basesettings-attribute", "keyword", "constant"],
+)
+def test_a_key_that_folds_to_a_reserved_name_or_keyword_is_aliased(
+    tmp_path: Path, key: str, attribute: str
+) -> None:
+    """#1011: the reserved-name and keyword checks compared the key as written.
+
+    The field Python bound was the folded name: ``model_dump`` failed the import,
+    ``schema`` shadowed the pydantic method, and ``class``/``None`` became fields
+    no code can name.
+    """
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{key}=1\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, "cli")
+
+    settings_cls = _load(output).Settings
+    assert list(settings_cls.model_fields) == [attribute]
+    assert settings_cls.model_fields[attribute].alias == key
+    assert getattr(settings_cls(), attribute) == 1
+
+
+def test_ascii_and_fullwidth_model_config_stay_two_bound_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1011: both keys fold to ``model_config``; each gets its own aliased field."""
+    monkeypatch.delenv("model_config", raising=False)
+    key = _fullwidth("model") + "_config"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"model_config=1\n{key}=2\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, "cli")
+
+    settings_cls = _load(output).Settings
+    aliases = {name: info.alias for name, info in settings_cls.model_fields.items()}
+    assert aliases == {"field_model_config": "model_config", "field_model_config_": key}
+    settings = settings_cls()
+    assert (settings.field_model_config, settings.field_model_config_) == (1, 2)
+
+
+def test_a_class_name_that_folds_to_a_keyword_is_rejected(tmp_path: Path) -> None:
+    """#1011: ``--class-name`` in fullwidth ``class`` defined a class named ``class``.
+
+    No code can import that name, and the ``validate`` command init suggested
+    failed with "Class ... not found"; init now refuses it before writing.
+    """
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    result = runner.invoke(
+        app, ["init", str(env_file), "--output", str(output), "--class-name", _fullwidth("class")]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Invalid class name" in " ".join(result.output.split())
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "sanitized"),
+    [(_fullwidth("model") + "_config", "field_model_config"), (_fullwidth("class"), "class_")],
+    ids=["reserved", "keyword"],
+)
+def test_names_are_checked_and_sanitized_as_python_folds_them(name: str, sanitized: str) -> None:
+    """#1011: both checks see the NFKC fold, the name Python binds, not the name as written."""
+    assert _needs_sanitizing(name)
+    assert _sanitize_identifier(name) == sanitized

@@ -177,6 +177,16 @@ The generated module is always valid, importable Python:
   field_model_dump: str = Field(alias='model_dump')
   ```
 
+- **Names are checked as Python binds them.** Python folds identifiers with NFKC
+  at compile time, so a key written in other Unicode forms of the same letters,
+  such as the fullwidth `ｍｏｄｅｌ_config` or `ｃｌａｓｓ`, would bind `model_config`
+  or `class`. The keyword and reserved-name checks compare that folded name, so
+  such a key is renamed and aliased like the name it folds to:
+
+  ```python
+  field_model_config: int = Field(alias='ｍｏｄｅｌ_config', default=1)
+  ```
+
 - **Non-identifier keys are aliased, not dropped.** Keys that are not
   identifier-style (a leading digit like `2FA_ENABLED`, a dash like
   `MY-DASH-VAR`, a dot, or an emoji) are emitted with a sanitized attribute name
@@ -216,9 +226,10 @@ The generated module is always valid, importable Python:
   comments, and valid python-dotenv bare bindings are not reported as malformed.
 
 - **Invalid class names fail fast.** A `--class-name` that is not a valid Python
-  identifier (e.g. `123Bad`) or is a keyword (e.g. `class`) errors with a
-  non-zero exit code instead of writing a module that would raise `SyntaxError`
-  on import.
+  identifier (e.g. `123Bad`) or is a keyword (e.g. `class`, or the fullwidth
+  `ｃｌａｓｓ` that Python folds to it) errors with a non-zero exit code instead of
+  writing a module that would raise `SyntaxError` on import, or define a class
+  that no code can import.
 
 - **The module is compiled before it is written.** The `.env` path in the class
   docstring is escaped, so a path holding `"""`, a backslash or a control
