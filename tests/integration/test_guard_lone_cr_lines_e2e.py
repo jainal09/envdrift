@@ -59,19 +59,7 @@ _ROWS: list[tuple[str, str | None, Callable[[], bool], str, bool]] = [
 ]
 
 
-def _scanners(xfail: dict[str, str] | None = None) -> list:
-    """A test parameter for each scanner; one ``xfail`` names is expected to fail, for its reason."""
-    xfail = xfail or {}
-    return [
-        pytest.param(
-            *row,
-            id=row[0],
-            marks=[pytest.mark.xfail(strict=False, reason=xfail[row[0]])]
-            if row[0] in xfail
-            else [],
-        )
-        for row in _ROWS
-    ]
+_SCANNERS = [pytest.param(*row, id=row[0]) for row in _ROWS]
 
 
 def _lines_found(
@@ -108,7 +96,7 @@ def _lines_found(
     ]
 
 
-@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _scanners())
+@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _SCANNERS)
 def test_an_ignore_comment_on_another_line_drops_no_finding(
     tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
 ) -> None:
@@ -121,7 +109,7 @@ def test_an_ignore_comment_on_another_line_drops_no_finding(
 
 @pytest.mark.parametrize(
     ("scanner", "flag", "installed", "secret", "splits_at_cr"),
-    _scanners(xfail={"trivy": "trivy names app.env /app.env (#1108)"}),
+    _SCANNERS,
 )
 def test_an_ignore_comment_on_the_secret_s_own_line_drops_its_finding(
     tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
@@ -131,7 +119,7 @@ def test_an_ignore_comment_on_the_secret_s_own_line_drops_its_finding(
     assert _lines_found(tmp_path, content, scanner, flag, installed) == []
 
 
-@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _scanners())
+@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _SCANNERS)
 def test_an_encrypted_value_on_another_line_drops_no_finding(
     tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
 ) -> None:

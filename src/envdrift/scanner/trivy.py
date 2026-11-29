@@ -614,14 +614,14 @@ class TrivyScanner(ScannerBackend):
             ScanFinding or None if parsing fails.
         """
         try:
-            # Get file path
+            # Get file path. Each finding trivy reports for a file it was handed is in that file,
+            # whatever trivy names it: a file of the current folder, given by a relative path,
+            # trivy names "/<name>", a file at the root that the filters could not read (#1108).
             file_path = Path(target)
-            if not file_path.is_absolute():
-                # If base_path is a file, paths are relative to its parent directory
-                if base_path.is_file():
-                    file_path = base_path.parent / file_path
-                else:
-                    file_path = base_path / file_path
+            if base_path.is_file():
+                file_path = base_path
+            elif not file_path.is_absolute():
+                file_path = base_path / file_path
 
             # Map rule ID
             rule_id: str = secret.get("RuleID", "unknown")
