@@ -218,6 +218,20 @@ class SchemaMetadata:
             return True
         return getattr(self.model_class, "__pydantic_post_init__", None) is not None
 
+    @property
+    def has_model_checks(self) -> bool:
+        """Whether the model has a model validator of any mode, or ``model_post_init``.
+
+        Those checks read every field, an encrypted one too, so validate gives an
+        encrypted value a stand-in for them rather than its default (#1032).
+        """
+        decorators = getattr(self.model_class, "__pydantic_decorators__", None)
+        if getattr(decorators, "model_validators", None):
+            return True
+        if getattr(decorators, "root_validators", None):  # pydantic v1 style
+            return True
+        return getattr(self.model_class, "__pydantic_post_init__", None) is not None
+
 
 class SchemaLoadError(Exception):
     """Error loading schema."""

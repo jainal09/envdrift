@@ -363,27 +363,30 @@ def _model_with_stand_ins(
 ) -> tuple[type[BaseSettings], set[str]]:
     """The model the constraint pass validates with, and the fields given a stand-in.
 
-    A required field whose value is encrypted gets one when the model has checks that a
-    missing field stops (``SchemaMetadata.checks_after_fields``). When the subclass
-    cannot be built, those checks cannot run, and each such field says so as an error
-    rather than passing silently (#1034).
+    Every field whose value is encrypted gets one when the model has model-level checks
+    (``SchemaMetadata.has_model_checks``). Left out, a required one was reported missing,
+    which stopped the checks that run once every field is valid (#1034), and an optional
+    one was judged by its default: a validator that requires the value failed a file
+    whose value is only encrypted (#1032).
+
+    When the subclass cannot be built, the fields are left out as before. A required one
+    then stops those checks, and says so as an error rather than passing silently.
     """
-    needed = (
-        {name for name in ciphertext_fields if schema.fields[name].required}
-        if schema.checks_after_fields
-        else set()
-    )
-    if not needed:
+    if not ciphertext_fields or not schema.has_model_checks:
         return model_class, set()
+    needed = set(ciphertext_fields)
     try:
         return _stand_in_model(model_class, needed), needed
     except Exception as exc:
-        for field_name in needed:
-            result.type_errors.setdefault(
-                field_name,
-                f"encrypted, and envdrift could not stand in for it ({type(exc).__name__}), "
-                "so the model's own validators could not run",
-            )
+        if schema.checks_after_fields:
+            for field_name in needed:
+                if not schema.fields[field_name].required:
+                    continue  # its default stands in, and _record_constraint_errors judges it
+                result.type_errors.setdefault(
+                    field_name,
+                    f"encrypted, and envdrift could not stand in for it "
+                    f"({type(exc).__name__}), so the model's own validators could not run",
+                )
         return model_class, set()
 
 

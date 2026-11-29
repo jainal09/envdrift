@@ -11,10 +11,6 @@ from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import MODEL_ERROR_KEY, Validator
 
 
-class _KnownModelDefaultError(AssertionError):
-    """A model validator rejected an encrypted value's default (#1032)."""
-
-
 def _port_must_be_positive(model: Any) -> None:
     if model.PORT <= 0:
         raise ValueError("PORT must be positive")
@@ -470,28 +466,49 @@ NEW_FEATURE_FLAG=enabled
         assert "NOTES" in result.type_errors  # empty plaintext: the app sees ''
         assert "ABSENT" in result.type_errors  # the app validates this default too
 
-    @pytest.mark.xfail(
-        raises=_KnownModelDefaultError,
-        strict=False,
-        reason="a model validator judges an encrypted value by its default (see #1032)",
-    )
-    def test_model_validator_does_not_judge_an_encrypted_value_by_its_default(self, tmp_path):
-        """A ``@model_validator`` sees the default of a value that is encrypted.
+    @pytest.mark.parametrize("check", ["after", "before", "post-init"])
+    def test_model_validator_does_not_judge_an_encrypted_value_by_its_default(
+        self, tmp_path, check
+    ):
+        """A model check saw the default of a value that is encrypted (#1032).
 
-        The constraint pass leaves the encrypted value out, so the model fills in
-        the field's default, the validator rejects it, and ``validate --ci`` fails
-        a file whose real value it never saw. The error has no ``loc``, so dropping
-        the errors of fields left out as ciphertext does not catch it.
+        The constraint pass left the encrypted value out, so the model filled in the
+        field's default, the validator rejected it, and ``validate --ci`` failed a
+        file whose real value it never saw. The error has no ``loc``, so dropping the
+        errors of fields left out as ciphertext did not catch it. The ciphertext
+        stands in now, and a check that the value is set passes.
         """
+        if check == "after":
 
-        class Settings(BaseSettings):
-            API_KEY: str = ""
+            class Settings(BaseSettings):
+                API_KEY: str = ""
 
-            @model_validator(mode="after")
-            def need_key(self):
-                if not self.API_KEY:
-                    raise ValueError("API_KEY is required")
-                return self
+                @model_validator(mode="after")
+                def need_key(self):
+                    if not self.API_KEY:
+                        raise ValueError("API_KEY is required")
+                    return self
+
+        elif check == "before":
+
+            class Settings(BaseSettings):
+                API_KEY: str = ""
+
+                @model_validator(mode="before")
+                @classmethod
+                def need_key(cls, data):
+                    if not data.get("API_KEY"):
+                        raise ValueError("API_KEY is required")
+                    return data
+
+        else:
+
+            class Settings(BaseSettings):
+                API_KEY: str = ""
+
+                def model_post_init(self, context, /):
+                    if not self.API_KEY:
+                        raise ValueError("API_KEY is required")
 
         env_file = tmp_path / ".env"
         env_file.write_text("API_KEY=encrypted:BAAAexample\n")
@@ -500,18 +517,45 @@ NEW_FEATURE_FLAG=enabled
         schema = SchemaLoader().extract_metadata(Settings)
         result = Validator().validate(env, schema, check_encryption=False)
 
-        if "API_KEY is required" in result.type_errors.get(MODEL_ERROR_KEY, ""):
-            raise _KnownModelDefaultError(result.type_errors)
         assert result.valid is True, result.type_errors
+        assert not result.warnings
+
+    def test_a_model_error_about_plaintext_values_beside_an_encrypted_one_fails(self, tmp_path):
+        """Dropping every model error whenever a value is encrypted would pass ``MIN > MAX``."""
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            MIN: int = 0
+            MAX: int = 10
+
+            @model_validator(mode="after")
+            def ordered(self):
+                if self.MIN > self.MAX:
+                    raise ValueError("MIN must not exceed MAX")
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nMIN=5\nMAX=1\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors[MODEL_ERROR_KEY]
+        assert "MIN must not exceed MAX" in message
+        assert "ciphertext stood in for the encrypted API_KEY" in message, message
 
     @pytest.mark.parametrize("check", ["after", "wrap", "post-init"])
-    def test_an_encrypted_default_does_not_hide_model_checks_that_never_ran(self, tmp_path, check):
-        """The encrypted value's default fails its field, so the model's own checks never run.
+    def test_an_encrypted_value_with_a_failing_default_does_not_stop_the_model_checks(
+        self, tmp_path, check
+    ):
+        """The default ``""`` fails ``min_length=1``, which stopped the model's own checks.
 
         Pydantic runs ``mode="after"`` and ``"wrap"`` model validators, and
-        ``model_post_init``, only once every field is valid. Dropping the default's
-        error then passed ``PORT=0``, which the model's check rejects whatever the
-        secret is. The error is kept, and says why, when it is the only one.
+        ``model_post_init``, only once every field is valid, so dropping the default's
+        error passed ``PORT=0``. The ciphertext stands in instead of the default, so
+        the checks run and reject ``PORT=0`` whatever the secret is.
         """
         if check == "after":
 
@@ -554,11 +598,11 @@ NEW_FEATURE_FLAG=enabled
         result = Validator().validate(env, schema, check_encryption=False)
 
         assert result.valid is False, result.type_errors
-        message = result.type_errors["API_KEY"]
-        assert "encrypted value" in message and "could not run" in message, message
+        assert set(result.type_errors) == {MODEL_ERROR_KEY}, result.type_errors
+        assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
-    def test_a_plaintext_error_is_reported_next_to_a_kept_encrypted_default(self, tmp_path):
-        """Another field's error is reported as well, and the default's error says why it is kept."""
+    def test_a_plaintext_error_is_reported_beside_an_encrypted_value(self, tmp_path):
+        """A plaintext field's own error is reported, and the encrypted value is not judged."""
 
         class Settings(BaseSettings):
             API_KEY: str = Field("", min_length=1)
@@ -577,8 +621,40 @@ NEW_FEATURE_FLAG=enabled
         result = Validator().validate(env, schema, check_encryption=False)
 
         assert result.valid is False
-        assert set(result.type_errors) == {"API_KEY", "PORT"}, result.type_errors
-        assert "could not run" in result.type_errors["API_KEY"]
+        assert set(result.type_errors) == {"PORT"}, result.type_errors
+
+    def test_without_a_stand_in_a_failing_default_still_says_the_checks_could_not_run(
+        self, tmp_path
+    ):
+        """When envdrift cannot derive the model, an optional encrypted value keeps its default.
+
+        That default fails ``min_length=1`` and stops the model's own checks, so its
+        error is kept, and says why, rather than passing ``PORT=0``.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str = Field("", min_length=1)
+            PORT: int = 8080
+
+            def __init_subclass__(cls, **kwargs):
+                raise TypeError("Settings is final")
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors["API_KEY"]
+        assert "its default stands in for the encrypted value" in message, message
+        assert "could not run" in message
 
     @pytest.mark.parametrize("check", ["after", "wrap", "post-init"])
     @pytest.mark.parametrize("port", ["0", "1"])

@@ -40,22 +40,25 @@ Type validation mirrors what the real app does at startup:
   are enforced even when string fields have no individual `Field` constraints.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
-  checked against its field's constraints, since its plaintext is unknown. Nor is the field's default, which the real
-  app does not use when the file supplies a value. The exception is a schema with a
-  `mode="after"` or `"wrap"` model validator, or `model_post_init`: those do not run once
-  a field fails, so a default that fails is still reported rather than passing them unchecked.
+  checked against its field's constraints, since its plaintext is unknown. Nor is the
+  field's default, which the real app does not use when the file supplies a value.
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- A required field whose value is encrypted would stop those same checks, so for them the
-  ciphertext stands in for the value: as the field reads it (a `SecretStr` field gets a
-  `SecretStr`), or as its raw text when the field rejects it. The model's validators then
-  run on every plaintext value, and `PORT=0` fails beside an encrypted `API_KEY`. A check
-  that reads the encrypted value sees the stand-in, so a `Model validation` error names the
-  encrypted values the ciphertext stood in for. When the validators raise anything other
-  than a validation error with a stand-in in place, or envdrift cannot build the model the
-  stand-in needs, validation fails and says the checks could not run: it never reports
-  `PASSED` for checks that did not run.
+- A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
+  encrypted value: its ciphertext, as the field reads it (a `SecretStr` field gets a
+  `SecretStr`), or as its raw text when the field rejects it. Left out, a required value
+  stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
+  once every field is valid, and an optional value was judged by its default. With the
+  stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
+  and a check that `API_KEY` is set passes. A check that reads an encrypted value sees the
+  stand-in, so a `Model validation` error names the encrypted values the ciphertext stood
+  in for. When the validators raise anything other than a validation error with a stand-in
+  in place, validation fails and says the checks did not finish. When envdrift cannot build
+  the model the stand-ins need, an encrypted value is left out: a required one fails
+  validation and says the model's validators could not run, and so does an optional one
+  whose default fails its field. `validate` never reports `PASSED` for checks that did not
+  run.
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
