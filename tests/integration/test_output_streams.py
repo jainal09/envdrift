@@ -77,12 +77,16 @@ def test_human_warning_is_written_only_to_stderr(
     envdrift_cmd: list[str],
     integration_env: dict[str, str],
 ) -> None:
-    """Human warnings stay visible without contaminating a command result."""
-    (tmp_path / "a.env").write_text("VALUE=one\n", encoding="utf-8")
+    """Human warnings stay visible without contaminating a command result.
+
+    A schema that fails to load is an error for diff now (#951), so the warning here is
+    the one diff prints for a line it cannot parse.
+    """
+    (tmp_path / "a.env").write_text("VALUE=one\nnot a binding\n", encoding="utf-8")
     (tmp_path / "b.env").write_text("VALUE=two\n", encoding="utf-8")
 
     result = _run_envdrift(
-        ["diff", "a.env", "b.env", "--schema", "missing.module:Settings"],
+        ["diff", "a.env", "b.env"],
         tmp_path,
         envdrift_cmd,
         integration_env,
@@ -90,8 +94,8 @@ def test_human_warning_is_written_only_to_stderr(
 
     assert result.returncode == 0
     assert "Drift detected" in _flat(result.stdout)
-    assert "Could not load schema" not in _flat(result.stdout)
-    assert "[WARN] Could not load schema" in _flat(result.stderr)
+    assert "Could not parse" not in _flat(result.stdout)
+    assert "[WARN] Could not parse non-comment content" in _flat(result.stderr)
 
 
 def test_guard_usage_error_is_written_only_to_stderr(

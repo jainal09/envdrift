@@ -243,16 +243,27 @@ def _resolve_sops_options(
     )
 
 
-def _load_schema_metadata(schema: str | None, service_dir: Path | None) -> SchemaMetadata | None:
-    """Load optional sensitive-field metadata, retaining warning-only failure semantics."""
+def _load_schema_metadata(
+    schema: str | None, service_dir: Path | None, *, check: bool
+) -> SchemaMetadata | None:
+    """Load optional sensitive-field metadata, importing from the cwd without ``-d``.
+
+    The cwd default is ``validate``'s, so a schema in the project root imports without
+    ``-d .`` (#951). ``--check`` fails on a schema it cannot load: without it the gate
+    cannot tell which values the schema marks sensitive, and it passed their plaintext.
+    Encryption does not consult the schema, so there a load failure stays a warning.
+    """
     if schema is None:
         return None
 
     loader = SchemaLoader()
     try:
-        settings_cls = loader.load(schema, service_dir)
+        settings_cls = loader.load(schema, service_dir if service_dir is not None else Path.cwd())
         return loader.extract_metadata(settings_cls)
     except SchemaLoadError as e:
+        if check:
+            print_error(f"Could not load schema: {e}")
+            raise typer.Exit(code=1) from None
         print_warning(f"Could not load schema: {e}")
         return None
 
@@ -563,7 +574,7 @@ def _execute_encrypt_command(request: _EncryptCommandRequest) -> None:
     analysis_context = _EncryptAnalysisContext(
         parser=EnvParser(),
         detector=detector,
-        schema_meta=_load_schema_metadata(request.schema, request.service_dir),
+        schema_meta=_load_schema_metadata(request.schema, request.service_dir, check=request.check),
         backend=backend_enum,
         include_overridden_assignments=request.check,
     )

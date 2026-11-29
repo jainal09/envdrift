@@ -419,14 +419,15 @@ def test_diff_json_no_ansi_under_force_color(tmp_path: Path, integration_pythonp
     assert payload["summary"]["has_drift"] is True
 
 
-def test_diff_json_schema_warning_stays_off_stdout(
+def test_diff_json_schema_load_error_stays_parseable(
     tmp_path: Path, integration_pythonpath: str
 ) -> None:
-    """#413: a schema-load failure in `--format json` must not pollute stdout.
+    """A schema that fails to load fails `--format json` with clean JSON on stdout.
 
     The documented CI recipe is `diff ... --format json > drift.json` then
-    `JSON.parse(...)`. A leading `[WARN] Could not load schema: ...` line on
-    stdout breaks that parse. The warning belongs on stderr.
+    `JSON.parse(...)`, so stdout holds no `[WARN]` line (#413). diff used to go on
+    without the schema and print every value unmasked with exit 0; it now fails
+    (#951), with only `{"error": ...}` on stdout.
     """
     (tmp_path / ".env.a").write_text("X=1\n")
     (tmp_path / ".env.b").write_text("X=2\n")
@@ -437,14 +438,12 @@ def test_diff_json_schema_warning_stays_off_stdout(
         integration_pythonpath,
     )
 
-    assert result.returncode == 0, f"stderr:\n{result.stderr}"
-    # stdout is pure, parseable JSON with no warning text leaking in.
+    assert result.returncode == 1, f"stderr:\n{result.stderr}"
+    assert "\x1b" not in result.stdout, "JSON output contained ANSI escape bytes"
     assert "WARN" not in result.stdout
-    assert "Could not load schema" not in result.stdout
     payload = json.loads(result.stdout)
-    assert payload["summary"]["changed"] == 1
-    # The warning is still surfaced — on stderr.
-    assert "Could not load schema" in result.stderr
+    assert set(payload) == {"error"}
+    assert payload["error"].startswith("Could not load schema: ")
 
 
 def test_diff_format_uppercase_json_accepted(tmp_path: Path, integration_pythonpath: str) -> None:

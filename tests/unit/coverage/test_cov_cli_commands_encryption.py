@@ -112,8 +112,8 @@ def test_resolve_config_path_none_value_returns_none(tmp_path: Path):
 # --------------------------------------------------------------------------
 
 
-def test_encrypt_check_schema_load_error_warns(monkeypatch, tmp_path: Path):
-    """A SchemaLoadError while loading the schema should warn and continue."""
+def test_encrypt_check_schema_load_error_fails(monkeypatch, tmp_path: Path):
+    """A SchemaLoadError fails --check: it cannot tell which values are sensitive (#951)."""
     env_file = tmp_path / ".env"
     env_file.write_text("API_KEY=plain-secret-value\n")
 
@@ -134,8 +134,23 @@ def test_encrypt_check_schema_load_error_warns(monkeypatch, tmp_path: Path):
         ["encrypt", str(env_file), "--check", "--schema", "app.settings:Settings"],
     )
 
-    # Continues despite schema failure (exit may be 0 or 1 from block decision).
-    assert "Could not load schema" in result.output
+    assert result.exit_code == 1, result.output
+    assert "[ERROR] Could not load schema" in " ".join(result.output.split())
+    # The check stopped before it reported on the file.
+    assert "Encryption Status" not in result.output
+
+
+def test_encrypt_schema_load_error_only_warns_when_encrypting(monkeypatch, tmp_path: Path):
+    """Encryption does not consult the schema, so its load failure stays a warning."""
+    from envdrift.cli_commands.encryption import _load_schema_metadata
+
+    class FailingLoader:
+        def load(self, _schema, _service_dir):
+            raise SchemaLoadError("cannot import settings")
+
+    monkeypatch.setattr(f"{ENC_MOD}.SchemaLoader", FailingLoader)
+
+    assert _load_schema_metadata("app.settings:Settings", tmp_path, check=False) is None
 
 
 def test_encrypt_check_schema_load_success(monkeypatch, tmp_path: Path):
@@ -164,7 +179,8 @@ def test_encrypt_check_schema_load_success(monkeypatch, tmp_path: Path):
         ["encrypt", str(env_file), "--check", "--schema", "app.settings:Settings"],
     )
 
-    assert calls["load"] == ("app.settings:Settings", None)
+    # Without -d the schema is imported from the current directory, as validate does (#951).
+    assert calls["load"] == ("app.settings:Settings", Path.cwd())
     assert "extract" in calls
 
 

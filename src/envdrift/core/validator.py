@@ -666,6 +666,8 @@ class Validator:
         Returns:
             template (str): A newline-separated .env template. Required sensitive fields use the placeholder
             `encrypted:YOUR_VALUE_HERE`; optional fields include commented defaults when available.
+            Each variable is written under the first name its field binds to: its alias, or its
+            name after the `env_prefix`. The field's own name bound nothing under either (#951).
         """
         lines = []
 
@@ -673,25 +675,27 @@ class Validator:
             lines.append("# Missing required variables:")
             for var_name in sorted(result.missing_required):
                 field_meta = schema.fields.get(var_name)
+                env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
                 if field_meta and field_meta.description:
                     lines.append(f"# {field_meta.description}")
                 if field_meta and field_meta.sensitive:
-                    lines.append(f'{var_name}="encrypted:YOUR_VALUE_HERE"')
+                    lines.append(f'{env_name}="encrypted:YOUR_VALUE_HERE"')
                 else:
-                    lines.append(f"{var_name}=")
+                    lines.append(f"{env_name}=")
                 lines.append("")
 
         if result.missing_optional:
             lines.append("# Missing optional variables (have defaults):")
             for var_name in sorted(result.missing_optional):
                 field_meta = schema.fields.get(var_name)
+                env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
                 if field_meta and field_meta.description:
                     lines.append(f"# {field_meta.description}")
                 default = field_meta.default if field_meta else None
                 if default is not None:
-                    lines.append(f"# {var_name}={default}")
+                    lines.append(f"# {env_name}={default}")
                 else:
-                    lines.append(f"# {var_name}=")
+                    lines.append(f"# {env_name}=")
                 lines.append("")
 
         return "\n".join(lines)

@@ -15,23 +15,20 @@ from envdrift.core.schema import SchemaLoader, SchemaLoadError, SchemaMetadata
 from envdrift.output.rich import print_diff_result, print_error, print_warning
 
 
-def _load_schema_meta(schema: str, service_dir: Path | None, format_: str) -> SchemaMetadata | None:
-    """Load schema metadata for masking, surfacing a load failure as a warning.
+def _load_schema_meta(schema: str, service_dir: Path | None, format_: str) -> SchemaMetadata:
+    """Load schema metadata for masking, failing the command on a schema it cannot load.
 
-    In ``json`` mode the warning is routed to stderr so stdout stays pure JSON
-    and a documented ``--format json > drift.json`` capture still parses (#413).
-    Returns ``None`` when the schema can't be loaded.
+    Without ``--service-dir`` the schema is imported from the current directory, as
+    ``validate`` imports it. A schema that did not load was a warning, after which every
+    value was printed unmasked and the command exited 0 (#951). The error honors
+    ``--format``, so in ``json`` mode stdout holds only ``{"error": ...}`` (#413).
     """
     loader = SchemaLoader()
     try:
-        settings_cls = loader.load(schema, service_dir)
+        settings_cls = loader.load(schema, service_dir if service_dir is not None else Path.cwd())
         return loader.extract_metadata(settings_cls)
     except SchemaLoadError as e:
-        if format_ == "json":
-            print(f"[WARN] Could not load schema: {e}", file=sys.stderr)
-        else:
-            print_warning(f"Could not load schema: {e}")
-        return None
+        _emit_error(f"Could not load schema: {e}", format_)
 
 
 def _emit_error(message: str, format_: str) -> NoReturn:

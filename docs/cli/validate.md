@@ -200,6 +200,11 @@ NEW_API_KEY="encrypted:YOUR_VALUE_HERE"
 DATABASE_URL=
 ```
 
+Each variable is written under the name its field binds to, so the template works once
+pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
+`env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
+`AliasChoices`).
+
 ### `--verbose`, `-v`
 
 Show additional details including missing optional variables with their defaults.

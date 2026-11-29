@@ -593,11 +593,12 @@ class TestDiffCommand:
         assert result.exit_code == 0
         assert json.loads(result.output)["summary"]["changed"] == 1
 
-    def test_diff_json_schema_warning_not_on_stdout(self, tmp_path: Path):
-        """A schema-load failure in --format json keeps stdout pure JSON (#413).
+    def test_diff_json_schema_load_error_keeps_stdout_pure_json(self, tmp_path: Path):
+        """A schema that fails to load fails --format json with a clean error (#413, #951).
 
-        CliRunner separates streams: the [WARN] line must land on stderr while
-        stdout stays a parseable JSON document.
+        diff used to warn and print every value unmasked; without the schema it cannot
+        tell which values to mask, so it now fails. stdout stays one parseable JSON
+        document, holding only the error.
         """
         env1 = tmp_path / "env1"
         env2 = tmp_path / "env2"
@@ -616,20 +617,13 @@ class TestDiffCommand:
                 "json",
             ],
         )
-        assert result.exit_code == 0
-        # stdout is pure JSON, no warning text.
+        assert result.exit_code == 1
         assert "WARN" not in result.stdout
-        assert "Could not load schema" not in result.stdout
-        json.loads(result.stdout)
-        # The warning is surfaced on stderr instead.
-        assert "Could not load schema" in result.stderr
+        assert json.loads(result.stdout)["error"].startswith("Could not load schema: ")
+        assert "baz" not in result.stdout
 
-    def test_diff_table_schema_warning_inline(self, tmp_path: Path):
-        """In table mode a schema-load failure stays an inline Rich warning (#413).
-
-        The stderr routing is json-only; table output keeps the human-readable
-        warning where a user expects it and still renders the diff (exit 0).
-        """
+    def test_diff_table_schema_load_error_fails(self, tmp_path: Path):
+        """In table mode a schema that fails to load is an error, and no value is shown (#951)."""
         env1 = tmp_path / "env1"
         env2 = tmp_path / "env2"
         env1.write_text("FOO=bar")
@@ -639,8 +633,9 @@ class TestDiffCommand:
             app,
             ["diff", str(env1), str(env2), "--schema", "nonexistent.module:Settings"],
         )
-        assert result.exit_code == 0
-        assert "Could not load schema" in result.output
+        assert result.exit_code == 1
+        assert "[ERROR] Could not load schema" in " ".join(result.output.split())
+        assert "baz" not in result.output
 
 
 class TestEncryptCommand:

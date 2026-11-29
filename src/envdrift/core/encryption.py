@@ -8,8 +8,9 @@ Supports multiple encryption backends:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -79,6 +80,35 @@ def _colon_warning(name: str, cut: bool) -> str:
             "the rest of the line as a plaintext comment"
         )
     return warning
+
+
+class _SchemaSensitiveNames:
+    """The variable names a schema marks sensitive, matched as pydantic-settings binds them.
+
+    A variable is sensitive when it binds a sensitive field, by an alias or by its name
+    after the ``env_prefix``, in the schema's case policy, as ``validate`` and ``diff``
+    match it, or when it is a sensitive field's own name. Comparing it only with the
+    field's name let ``DB_PW`` pass for a field ``db_pw`` (#951).
+    """
+
+    def __init__(self, schema: SchemaMetadata | None) -> None:
+        # The validator imports this module, so its binding helpers are imported here.
+        from envdrift.core.validator import _field_lookup_keys, _normalize_env_name
+
+        case_sensitive = schema.case_sensitive if schema else False
+        self._lookup_key = partial(_normalize_env_name, case_sensitive=case_sensitive)
+        self._field_names = set(schema.sensitive_fields) if schema else set()
+        self._env_names = {
+            key
+            for field_meta in (schema.fields.values() if schema else ())
+            if field_meta.sensitive
+            for key in _field_lookup_keys(field_meta, case_sensitive)
+        }
+
+    def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        return name in self._field_names or self._lookup_key(name) in self._env_names
 
 
 @dataclass
@@ -206,7 +236,9 @@ class EncryptionDetector:
 
         Parameters:
             env_file (EnvFile): Parsed env file to analyze.
-            schema (SchemaMetadata | None): Optional schema whose sensitive_fields will be treated as sensitive names.
+            schema (SchemaMetadata | None): Optional schema; a variable that binds one of its
+                sensitive fields (by alias, or by name after the env_prefix, in its case policy)
+                is treated as sensitive.
             include_overridden_assignments: Analyze every accepted assignment,
                 including occurrences hidden by a later duplicate. This is for
                 on-disk safety checks; normal config semantics remain
@@ -217,8 +249,8 @@ class EncryptionDetector:
         """
         report = EncryptionReport(path=env_file.path)
 
-        # Get sensitive fields from schema
-        schema_sensitive = set(schema.sensitive_fields) if schema else set()
+        # The names that bind the schema's sensitive fields, as pydantic-settings binds them
+        schema_sensitive = _SchemaSensitiveNames(schema)
 
         assignments = env_file.variables.values()
         if include_overridden_assignments and env_file.assignments:
@@ -294,7 +326,7 @@ class EncryptionDetector:
         check called a file fully encrypted while a secret written that way stayed plaintext.
         It counts as any plaintext value does, and a warning says how to write it instead.
         """
-        schema_sensitive = set(schema.sensitive_fields) if schema else set()
+        schema_sensitive = _SchemaSensitiveNames(schema)
         for name, value, cut in _colon_variables(text):
             if not value:
                 report.empty_vars.add(name)
@@ -311,7 +343,7 @@ class EncryptionDetector:
         if report.encrypted_vars or report.plaintext_vars:
             report.is_fully_encrypted = not report.plaintext_vars
 
-    def _is_secret(self, name: str, value: str, schema_sensitive: set[str]) -> bool:
+    def _is_secret(self, name: str, value: str, schema_sensitive: Container[str]) -> bool:
         """Whether a plaintext ``name=value`` is a secret: by its value, its name or the schema."""
         if name in schema_sensitive:
             return True

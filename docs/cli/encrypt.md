@@ -166,6 +166,16 @@ envdrift encrypt .env.production --check
 ### `--schema`, `-s`
 
 Schema for better sensitive field detection. Fields marked with `json_schema_extra={"sensitive": True}` are checked.
+A variable is matched to its field as pydantic-settings matches it, the way `validate`
+and `diff` match it: by the field's alias (every `AliasChoices` candidate counts), or by
+its name after the `env_prefix`, in the schema's case policy. So `API_KEY` and `api_key`
+are both the value of a sensitive field `api_key` under the default case-insensitive
+matching, and `MYAPP_DB_PASSWORD` is the value of `DB_PASSWORD` under `env_prefix="MYAPP_"`.
+
+With `--check`, a schema that cannot be imported fails the check with exit code 1 and
+`Could not load schema: …`: without it the check cannot tell which values the schema
+marks sensitive. Encryption itself does not consult the schema, so without `--check` a
+load failure is only a warning.
 
 ```bash
 envdrift encrypt .env.production --check --schema config.settings:ProductionSettings
@@ -173,7 +183,8 @@ envdrift encrypt .env.production --check --schema config.settings:ProductionSett
 
 ### `--service-dir`, `-d`
 
-Directory to add to Python's `sys.path` for schema imports.
+Directory to add to Python's `sys.path` for schema imports. **Defaults to the current
+directory**, as for `validate`, so a schema in your project root imports without this flag.
 
 ```bash
 envdrift encrypt .env.production --check -s config.settings:Settings -d /app/backend

@@ -47,13 +47,18 @@ masked when it is the alias of a sensitive field, and compared through that fiel
 A name that several fields share is masked when any one of them is sensitive, and its
 values differ when any one of those fields reads them differently.
 
+A schema that cannot be imported fails the command with exit code 1 and
+`Could not load schema: …`, and no value is printed: without the schema, diff cannot
+tell which values to mask.
+
 ```bash
 envdrift diff .env.dev .env.prod --schema config.settings:Settings
 ```
 
 ### `--service-dir`, `-d`
 
-Directory to add to Python's `sys.path` for schema imports.
+Directory to add to Python's `sys.path` for schema imports. **Defaults to the current
+directory**, as for `validate`, so a schema in your project root imports without this flag.
 
 ```bash
 envdrift diff .env.dev .env.prod -s config.settings:Settings -d /app/backend
@@ -64,10 +69,10 @@ envdrift diff .env.dev .env.prod -s config.settings:Settings -d /app/backend
 Output format: `table` (default) or `json`. The value is case-insensitive
 (`JSON` is accepted); any other value exits with code 1 instead of silently
 falling back to the table view. In `json` mode, stdout is always pure JSON —
-diagnostics such as a failed `--schema` load are routed to stderr, and **errors
-on the failure path are emitted as a clean `{"error": "…"}` object** (no ANSI,
-no Rich prose, even under `FORCE_COLOR=1`) so a `--format json > drift.json`
-capture stays parseable.
+diagnostics such as a line diff cannot parse are routed to stderr, and **errors
+on the failure path, such as a `--schema` that cannot be loaded, are emitted as a
+clean `{"error": "…"}` object** (no ANSI, no Rich prose, even under `FORCE_COLOR=1`)
+so a `--format json > drift.json` capture stays parseable.
 
 Bad inputs fail cleanly with a non-zero exit, never a traceback: a directory
 where a file is expected reports `Not a file: <path>`, and a binary / non-UTF-8
