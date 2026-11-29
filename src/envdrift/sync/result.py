@@ -98,13 +98,30 @@ class SyncResult:
         return sum(1 for s in self.services if s.decryption_result == DecryptionTestResult.FAILED)
 
     @property
+    def schema_validated(self) -> int:
+        """Number of services whose env file was validated against the schema."""
+        return sum(1 for s in self.services if s.schema_valid is not None)
+
+    @property
+    def schema_passed(self) -> int:
+        """Number of services whose env file passed schema validation."""
+        return sum(1 for s in self.services if s.schema_valid is True)
+
+    @property
+    def schema_failed(self) -> int:
+        """Number of services whose env file failed schema validation."""
+        return sum(1 for s in self.services if s.schema_valid is False)
+
+    @property
     def has_errors(self) -> bool:
-        """Check if any errors occurred."""
-        return self.error_count > 0 or self.decryption_failed > 0
+        """Check if any errors occurred.
+
+        A failed schema validation is one: ignoring it let ``sync --ci
+        --validate-schema`` pass an invalid file (#944).
+        """
+        return self.error_count > 0 or self.decryption_failed > 0 or self.schema_failed > 0
 
     @property
     def exit_code(self) -> int:
         """Return appropriate CI exit code."""
-        if self.error_count > 0 or self.decryption_failed > 0:
-            return 1
-        return 0
+        return 1 if self.has_errors else 0

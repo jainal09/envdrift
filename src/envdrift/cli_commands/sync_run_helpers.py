@@ -117,6 +117,8 @@ def _new_sync_engine(request: SyncRequest, context: _SyncContext):
         schema_path=request.schema,
         service_dir=request.service_dir,
         check_extra=_strict_extra(request.config_file) if request.validate_schema else True,
+        # --ci cannot prompt: a key it would ask to update stays stale, an error (#944).
+        interactive=not _prompting_disabled(request),
     )
 
     def progress_callback(message: str) -> None:
@@ -151,6 +153,8 @@ def _prompting_disabled(request: SyncRequest) -> bool:
 def _print_sync_header(request: SyncRequest, context: _SyncContext) -> None:
     console.print()
     mode = "VERIFY" if request.verify else ("FORCE" if request.force else "Interactive")
+    if mode == "Interactive" and request.ci:
+        mode = "CI"  # --ci never prompts: a key it would ask about is an error (#944)
     profile_info = f" | Profile: {request.profile}" if request.profile else ""
     console.print(styled_text("[bold]Vault Sync[/bold] - Mode: {}{}", mode, profile_info))
     console.print(

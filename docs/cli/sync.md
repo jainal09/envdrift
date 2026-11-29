@@ -139,6 +139,10 @@ variable the schema does not declare is not an error. The setting comes from the
 config sync runs with, else from the `envdrift.toml` that `validate` finds. If that
 config cannot be read, sync keeps the check for undeclared variables.
 
+A file that fails validation is an error: its row says `Schema: invalid`, the summary
+counts it under `Schema Validation`, the run ends with `Sync completed with errors`,
+and `--ci` (or `--verify`) exits 1, as `envdrift validate --ci` does for the same file.
+
 ### `--schema`, `-s`
 
 Schema path for validation (used with `--validate-schema`).
@@ -150,6 +154,18 @@ Service directory for schema imports.
 ### `--ci`
 
 CI mode. Exit with code 1 on any errors.
+
+CI mode never prompts. Without `--force`, a local key that differs from the vault
+is not updated, so it is reported as an error rather than skipped, and the run
+exits 1: after a key rotation in the vault, a CI runner or cache that still holds
+the old key fails instead of passing. The header reads `Mode: CI`. Add `--force`
+to install the vault key instead.
+
+```text
+  x services/myapp (myapp-key, env: production) - error
+    Error: Local value differs from vault and was not updated: this run cannot
+prompt to confirm the update (use --force to install the vault key)
+```
 
 ## Configuration File Format
 
@@ -452,6 +468,17 @@ the services whose keys were fetched but deliberately not stored locally:
 │ Errors: 0                            │
 ```
 
+With `--validate-schema`, the summary adds the schema results. An invalid file
+makes the run end with `Sync completed with errors`:
+
+```text
+│ Schema Validation:                   │
+│   Valid: 1                           │
+│   Invalid: 1                         │
+╰──────────────────────────────────────╯
+Sync completed with errors
+```
+
 ## Exit Codes
 
 | Code | Meaning                                                                  |
@@ -459,6 +486,8 @@ the services whose keys were fetched but deliberately not stored locally:
 | 0    | Success (all synced, no errors)                                            |
 | 1    | Error (vault error, sync failure, decryption failure)                      |
 | 1    | `--ci`: any per-mapping error, including a `folder_path` that does not exist |
+| 1    | `--ci` without `--force`: a local key differs from the vault (not updated) |
+| 1    | `--ci --validate-schema`: an env file failed schema validation              |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
 

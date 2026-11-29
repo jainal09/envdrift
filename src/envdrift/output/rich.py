@@ -458,6 +458,13 @@ def print_sync_result(result: SyncResult) -> None:
         if skipped > 0:
             lines.append(f"  [dim]Skipped:[/dim] {skipped}")
 
+    # A failed schema validation fails the run (#944): the summary says so.
+    if result.schema_validated > 0:
+        lines.append("")
+        lines.append("[bold]Schema Validation:[/bold]")
+        lines.append(f"  [green]Valid:[/green] {result.schema_passed}")
+        lines.append(f"  [red]Invalid:[/red] {result.schema_failed}")
+
     console.print(Panel("\n".join(lines), title="Sync Summary"))
 
     # Final status message

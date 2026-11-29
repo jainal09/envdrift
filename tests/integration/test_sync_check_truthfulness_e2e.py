@@ -1,0 +1,163 @@
+"""sync's checks pass only when they really checked (user story #1039), end to end.
+
+Each test drives the real ``envdrift`` CLI as a subprocess against the live
+HashiCorp Vault container (``tests/docker-compose.test.yml``), with the real
+dotenvx binary where a file is encrypted or decrypted. Every vault path lives
+under a unique per-test prefix and is deleted afterwards.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import subprocess
+import sys
+import uuid
+from collections.abc import Generator
+from dataclasses import dataclass
+from pathlib import Path
+from textwrap import dedent
+from typing import Any
+
+import pytest
+from tests.helpers import DOTENVX_KEY_PAIRS
+from tests.integration.conftest import VAULT_ROOT_TOKEN
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.vault,
+    pytest.mark.skipif(importlib.util.find_spec("hvac") is None, reason="hvac not installed"),
+]
+
+PRODUCTION = "DOTENV_PRIVATE_KEY_PRODUCTION"
+
+
+@dataclass
+class _Project:
+    """A project with one ``svc`` mapping whose secret lives at ``secret`` in the vault."""
+
+    root: Path
+    secret: str
+    vault: Any
+    env: dict[str, str]
+
+    @property
+    def svc(self) -> Path:
+        return self.root / "svc"
+
+    def store(self, value: str) -> None:
+        self.vault.secrets.kv.v2.create_or_update_secret(
+            path=self.secret, secret={"value": value}, mount_point="secret"
+        )
+
+    def run(self, *args: str) -> tuple[int, str]:
+        """Run the real CLI in the project; return its exit code and its output as words."""
+        result = subprocess.run(
+            [sys.executable, "-m", "envdrift", *args],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        output = (result.stdout + result.stderr).replace("│", " ")
+        return result.returncode, " ".join(output.split())
+
+
+@pytest.fixture
+def project(
+    tmp_path: Path, vault_client, vault_endpoint: str, integration_pythonpath: str
+) -> Generator[_Project, None, None]:
+    secret = f"test/g4-truth-{uuid.uuid4().hex[:12]}/app-key"
+    root = tmp_path / "project"
+    (root / "svc").mkdir(parents=True)
+    (root / "envdrift.toml").write_text(
+        dedent(
+            f"""\
+            [encryption]
+            backend = "dotenvx"
+
+            [vault]
+            provider = "hashicorp"
+
+            [vault.hashicorp]
+            url = "{vault_endpoint}"
+
+            [[vault.sync.mappings]]
+            secret_name = "{secret}"
+            folder_path = "svc"
+            environment = "production"
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_")}
+    env.update(PYTHONPATH=integration_pythonpath, VAULT_ADDR=vault_endpoint)
+    env.update(VAULT_TOKEN=VAULT_ROOT_TOKEN, NO_COLOR="1")
+    env.pop("FORCE_COLOR", None)
+    yield _Project(root=root, secret=secret, vault=vault_client, env=env)
+    with contextlib.suppress(Exception):
+        vault_client.secrets.kv.v2.delete_metadata_and_all_versions(
+            path=secret, mount_point="secret"
+        )
+
+
+# --- #944 -------------------------------------------------------------------------------
+
+
+def test_sync_ci_fails_when_the_local_key_differs_and_was_not_updated(project: _Project) -> None:
+    """After a key rotation in the vault, a runner holding the old key must fail, not pass."""
+    (vault_key, _), (stale_key, _) = DOTENVX_KEY_PAIRS[0], DOTENVX_KEY_PAIRS[1]
+    project.store(f"{PRODUCTION}={vault_key}")
+    (project.svc / ".env.production").write_text("API_TOKEN=value\n", encoding="utf-8")
+    keys_file = project.svc / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={stale_key}\n", encoding="utf-8")
+
+    code, out = project.run("sync", "--ci")
+
+    assert code == 1, out
+    assert "Local value differs from vault and was not updated" in out
+    assert "Sync completed with errors" in out
+    assert "All services synced successfully" not in out
+    assert keys_file.read_text(encoding="utf-8") == f"{PRODUCTION}={stale_key}\n"
+
+    code, out = project.run("sync", "--ci", "--force")
+
+    assert code == 0, out
+    assert "All services synced successfully" in out
+    assert f"{PRODUCTION}={vault_key}" in keys_file.read_text(encoding="utf-8")
+
+
+def test_sync_ci_fails_when_schema_validation_fails(project: _Project) -> None:
+    """``Schema: invalid`` must fail ``--ci``, as ``validate --ci`` fails the same file."""
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    (project.svc / ".env.production").write_text("API_TOKEN=value\n", encoding="utf-8")
+    (project.svc / "g4_e2e_settings.py").write_text(
+        "from pydantic_settings import BaseSettings\n\n"
+        "class Settings(BaseSettings):\n    REQUIRED_VAR: str\n",
+        encoding="utf-8",
+    )
+    schema = ["--schema", "g4_e2e_settings:Settings", "--service-dir", "svc"]
+
+    code, out = project.run("validate", "svc/.env.production", *schema, "--ci")
+    assert code == 1, out
+
+    code, out = project.run("sync", "--force", "--ci", "--validate-schema", *schema)
+
+    assert code == 1, out
+    assert "Schema: invalid" in out
+    assert "Invalid: 1" in out
+    assert "Sync completed with errors" in out
+    assert "All services synced successfully" not in out
+
+    (project.svc / ".env.production").write_text("REQUIRED_VAR=set\n", encoding="utf-8")
+
+    code, out = project.run("sync", "--force", "--ci", "--validate-schema", *schema)
+
+    assert code == 0, out
+    assert "Schema: valid" in out
+    assert "All services synced successfully" in out

@@ -99,6 +99,9 @@ class SyncMode:
     # ``[validation].strict_extra``: False skips the check for undeclared variables, as in validate.
     # Last, so a positional SyncMode(...) call keeps its meaning.
     check_extra: bool = True
+    # False when nothing can answer the update prompt (``sync --ci``): a mismatch
+    # it would ask about stays unsynced, so it is an error, never a skip (#944).
+    interactive: bool = True
 
 
 class _ServiceSyncContext(NamedTuple):
@@ -402,28 +405,25 @@ class SyncEngine:
         """Update a mismatched local key (verify errors; prompt unless forced).
 
         ``held`` is every local value compared with the vault: the write is
-        refused if the keys file holds anything else by then.
+        refused if the keys file holds anything else by then. A run that cannot
+        prompt and is not forced leaves the mismatch in place, which is an error.
         """
         if self.mode.verify_only:
-            error = "Local value differs from vault"
-            if len(held) > 1:
-                error += (
-                    f" ({env_keys_file.path.name} holds {len(held)} values for "
-                    f"{ctx.effective_key_name})"
-                )
-            return ServiceSyncResult(
-                secret_name=ctx.mapping.secret_name,
-                folder_path=ctx.mapping.folder_path,
-                environment=ctx.mapping.effective_environment,
-                action=SyncAction.ERROR,
-                message="Value mismatch detected",
-                vault_value_preview=ctx.vault_preview,
-                local_value_preview=local_preview,
-                error=error,
-            )
+            return self._mismatch_error(ctx, env_keys_file, local_preview, held, "")
 
         # Check if we should update
         should_update = self.mode.force_update
+        if not should_update and not self.mode.interactive:
+            # Declining the update here used to read as "Update skipped by user"
+            # and let ``sync --ci`` pass with the stale key in place (#944).
+            return self._mismatch_error(
+                ctx,
+                env_keys_file,
+                local_preview,
+                held,
+                " and was not updated: this run cannot prompt to confirm the update "
+                "(use --force to install the vault key)",
+            )
         if not should_update and self.prompt_callback:
             prompt_msg = (
                 f"Value mismatch for {ctx.mapping.secret_name}:\n"
@@ -458,6 +458,32 @@ class SyncEngine:
                 vault_value_preview=ctx.vault_preview,
                 local_value_preview=local_preview,
             )
+
+    @staticmethod
+    def _mismatch_error(
+        ctx: _ServiceSyncContext,
+        env_keys_file: EnvKeysFile,
+        local_preview: str | None,
+        held: list[str],
+        outcome: str,
+    ) -> ServiceSyncResult:
+        """The ERROR row for a local key left differing from the vault; ``outcome`` says why."""
+        error = "Local value differs from vault"
+        if len(held) > 1:
+            error += (
+                f" ({env_keys_file.path.name} holds {len(held)} values for "
+                f"{ctx.effective_key_name})"
+            )
+        return ServiceSyncResult(
+            secret_name=ctx.mapping.secret_name,
+            folder_path=ctx.mapping.folder_path,
+            environment=ctx.mapping.effective_environment,
+            action=SyncAction.ERROR,
+            message="Value mismatch detected",
+            vault_value_preview=ctx.vault_preview,
+            local_value_preview=local_preview,
+            error=error + outcome,
+        )
 
     def _verify_secret_usable(self, mapping: ServiceMapping) -> None:
         """Verify the configured secret exists in the vault and is usable.

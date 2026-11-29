@@ -1,0 +1,225 @@
+"""sync's checks pass only when they really checked (user story #1039).
+
+The commands run for real against a real sync engine and real files; only the
+vault is a stand-in. The integration twin, ``test_sync_check_truthfulness_e2e``,
+runs the CLI against the HashiCorp Vault container and the real dotenvx.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from textwrap import dedent
+from unittest.mock import MagicMock
+
+import pytest
+from typer.testing import CliRunner
+
+from envdrift.cli import app
+from envdrift.sync.config import ServiceMapping, SyncConfig
+from envdrift.sync.engine import SyncEngine, SyncMode
+from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
+from envdrift.vault.base import SecretNotFoundError, SecretValue
+
+runner = CliRunner()
+
+PRODUCTION = "DOTENV_PRIVATE_KEY_PRODUCTION"
+_LOCAL_KEY = "1" * 64
+_VAULT_KEY = "2" * 64
+
+
+class _Vault:
+    """A vault holding ``DOTENV_PRIVATE_KEY_<ENV>=<key>`` secrets."""
+
+    def __init__(self, secrets: dict[str, str]) -> None:
+        self._secrets = secrets
+
+    def authenticate(self) -> None:
+        return None
+
+    def ensure_authenticated(self) -> None:
+        return None
+
+    def is_authenticated(self) -> bool:
+        return True
+
+    def get_secret(self, name: str) -> SecretValue:
+        if name not in self._secrets:
+            raise SecretNotFoundError(f"Secret '{name}' not found")
+        return SecretValue(name=name, value=self._secrets[name])
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A project with one mapping, ``svc`` / production, whose vault holds ``_VAULT_KEY``."""
+    monkeypatch.chdir(tmp_path)
+    vault = _Vault({"app-key": f"{PRODUCTION}={_VAULT_KEY}"})
+    monkeypatch.setattr("envdrift.vault.get_vault_client", lambda *_a, **_k: vault)
+    (tmp_path / "envdrift.toml").write_text(
+        '[vault]\nprovider = "aws"\n\n[vault.aws]\nregion = "us-east-1"\n\n'
+        "[vault.sync]\n\n[[vault.sync.mappings]]\n"
+        f'secret_name = "app-key"\nfolder_path = {json.dumps("svc")}\n'
+        'environment = "production"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / ".env.production").write_text("API_TOKEN=value\n", encoding="utf-8")
+    return tmp_path
+
+
+def _sync(*args: str):
+    """Run ``sync``; return the result and its output as words, the panel's borders dropped."""
+    result = runner.invoke(app, ["sync", "-c", "envdrift.toml", *args], env={"COLUMNS": "250"})
+    return result, " ".join(result.output.replace("│", " ").split())
+
+
+# --- #944: --ci cannot prompt, so a key it does not update is an error ----------------
+
+
+def _mismatch_engine(tmp_path: Path, mode: SyncMode, prompts: list[str]) -> SyncEngine:
+    (tmp_path / ".env.production").write_text("API_TOKEN=value\n", encoding="utf-8")
+    (tmp_path / ".env.keys").write_text(f"{PRODUCTION}={_LOCAL_KEY}\n", encoding="utf-8")
+    client = MagicMock()
+    client.get_secret.return_value = SecretValue(name="app-key", value=_VAULT_KEY)
+    mapping = ServiceMapping(secret_name="app-key", folder_path=tmp_path, environment="production")
+
+    def prompt(message: str) -> bool:
+        prompts.append(message)
+        return False
+
+    return SyncEngine(
+        config=SyncConfig(mappings=[mapping]),
+        vault_client=client,
+        mode=mode,
+        prompt_callback=prompt,
+    )
+
+
+def test_a_mismatch_a_run_cannot_prompt_about_is_an_error(tmp_path: Path) -> None:
+    """Nothing can confirm the update, so the stale key stays and the row is an error."""
+    prompts: list[str] = []
+    engine = _mismatch_engine(tmp_path, SyncMode(interactive=False), prompts)
+
+    service = engine.sync_all().services[0]
+
+    assert service.action == SyncAction.ERROR
+    assert service.error is not None
+    assert "differs from vault and was not updated" in service.error
+    assert "--force" in service.error
+    assert prompts == []
+    assert (tmp_path / ".env.keys").read_text(encoding="utf-8") == f"{PRODUCTION}={_LOCAL_KEY}\n"
+
+
+def test_force_still_installs_the_vault_key_in_a_run_that_cannot_prompt(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    engine = _mismatch_engine(tmp_path, SyncMode(force_update=True, interactive=False), prompts)
+
+    service = engine.sync_all().services[0]
+
+    assert service.action == SyncAction.UPDATED
+    assert prompts == []
+    assert f"{PRODUCTION}={_VAULT_KEY}" in (tmp_path / ".env.keys").read_text(encoding="utf-8")
+
+
+def test_sync_ci_fails_on_a_local_key_it_did_not_update(project: Path) -> None:
+    """The #944 repro: under --ci the stale key stayed and the run exited 0."""
+    keys_file = project / "svc" / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={_LOCAL_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci")
+
+    assert result.exit_code == 1, result.output
+    assert "Mode: CI" in out
+    assert "Local value differs from vault and was not updated" in out
+    assert "Errors: 1" in out
+    assert "Sync completed with errors" in out
+    assert "All services synced successfully" not in out
+    assert keys_file.read_text(encoding="utf-8") == f"{PRODUCTION}={_LOCAL_KEY}\n"
+
+
+def test_sync_ci_force_updates_the_stale_key_and_passes(project: Path) -> None:
+    keys_file = project / "svc" / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={_LOCAL_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--force")
+
+    assert result.exit_code == 0, result.output
+    assert "All services synced successfully" in out
+    assert f"{PRODUCTION}={_VAULT_KEY}" in keys_file.read_text(encoding="utf-8")
+
+
+def test_sync_ci_passes_a_key_that_matches_the_vault(project: Path) -> None:
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci")
+
+    assert result.exit_code == 0, result.output
+    assert "All services synced successfully" in out
+
+
+# --- #944: a failed schema validation is an error --------------------------------------
+
+
+def _schema(project: Path, module: str) -> str:
+    (project / "svc" / f"{module}.py").write_text(
+        dedent(
+            """
+            from pydantic_settings import BaseSettings
+
+            class Settings(BaseSettings):
+                REQUIRED_VAR: str
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    return f"{module}:Settings"
+
+
+def test_sync_ci_fails_on_a_file_that_fails_schema_validation(project: Path) -> None:
+    """The #944 repro: ``Schema: invalid`` and still ``All services synced successfully``."""
+    schema = _schema(project, "g4_invalid_settings")
+
+    result, out = _sync(
+        "--force", "--ci", "--validate-schema", "--schema", schema, "--service-dir", "svc"
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Schema: invalid" in out
+    assert "Schema Validation: Valid: 0 Invalid: 1" in out
+    assert "Sync completed with errors" in out
+    assert "All services synced successfully" not in out
+
+
+def test_sync_ci_passes_a_file_that_passes_schema_validation(project: Path) -> None:
+    schema = _schema(project, "g4_valid_settings")
+    env_file = project / "svc" / ".env.production"
+    env_file.write_text("REQUIRED_VAR=set\n", encoding="utf-8")
+
+    result, out = _sync(
+        "--force", "--ci", "--validate-schema", "--schema", schema, "--service-dir", "svc"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Schema: valid" in out
+    assert "Schema Validation: Valid: 1 Invalid: 0" in out
+    assert "All services synced successfully" in out
+
+
+@pytest.mark.parametrize(("schema_valid", "errors"), [(False, True), (True, False), (None, False)])
+def test_a_failed_schema_validation_counts_as_an_error(
+    schema_valid: bool | None, errors: bool
+) -> None:
+    result = SyncResult(
+        services=[
+            ServiceSyncResult(
+                secret_name="app-key",
+                folder_path=Path("svc"),
+                action=SyncAction.CREATED,
+                message="Created new .env.keys file",
+                schema_valid=schema_valid,
+            )
+        ]
+    )
+
+    assert result.has_errors is errors
+    assert result.exit_code == (1 if errors else 0)
