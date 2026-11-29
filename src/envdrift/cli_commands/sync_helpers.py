@@ -117,7 +117,7 @@ class _PullPartialState:
 
 
 def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
-    from envdrift.integrations.hook_check import ensure_git_hook_setup
+    from envdrift.integrations.hook_check import check_git_hook_setup, ensure_git_hook_setup
     from envdrift.sync.config import SyncConfig as SyncConfigClass
 
     sync_config, vault_client, effective_provider, _, _, _ = runtime.load_sync(
@@ -127,7 +127,12 @@ def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
         region=request.region,
         project_id=request.project_id,
     )
-    _raise_hook_errors(ensure_git_hook_setup(config_file=request.config_file))
+    if getattr(request, "check_only", False):
+        # lock --check changes nothing, git hooks included: it wrote the pre-commit config
+        # (#942). It reports a missing hook, and its exit code stays the files' verdict.
+        warn_hook_problems(check_git_hook_setup(config_file=request.config_file), "lock", "--check")
+    else:
+        _raise_hook_errors(ensure_git_hook_setup(config_file=request.config_file))
 
     mappings = require_profile_mappings(sync_config, request.profile)
     filtered_config = SyncConfigClass(
@@ -151,6 +156,19 @@ def _raise_hook_errors(errors: list[str]) -> None:
         print_error(error)
     if errors:
         raise typer.Exit(code=1)
+
+
+def warn_hook_problems(problems: list[str], command: str, flag: str) -> None:
+    """Warn about each git hook problem that ``envdrift <command> <flag>``, a check, found.
+
+    The check sets nothing up (#942), so it names the run that does. It does not fail on
+    them: its exit code is the verdict on what it checks, and a CI clone has no local hooks.
+    """
+    for problem in problems:
+        print_warning(
+            f"{problem.rstrip('.')}. `envdrift {command} {flag}` does not set up git hooks: "
+            f"`envdrift {command}` does."
+        )
 
 
 def _new_sync_engine(

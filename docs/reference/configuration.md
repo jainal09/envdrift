@@ -380,7 +380,9 @@ ephemeral_keys = true  # Always fetch from vault
 
 Configuration for automatic git hook setup checks. When enabled, envdrift
 commands install or verify either direct git hooks or a `.pre-commit-config.yaml`
-entry.
+entry. `encrypt` (with or without `--check`), `decrypt`, `lock`, `pull` and `sync` set
+the hooks up, and exit 1 when they cannot. `lock --check` and `sync --verify`, which
+change nothing, write no hook and no config: they report a missing hook as a warning.
 
 | Option | Type | Default | Description |
 |:-------|:-----|:--------|:------------|

@@ -146,6 +146,11 @@ that is supposed to be fully encrypted.
 Exits 1 when any file still needs encryption (including, with `--all`,
 partial-encryption `.secret` files); exits 0 only when everything is encrypted.
 
+It sets up no git hooks either. With `[git_hook_check]` configured, a hook that is
+missing (from `.git/hooks`, or `.pre-commit-config.yaml`) is reported as a warning, and
+the exit code stays the verdict on the files: `envdrift lock` without `--check` sets the
+hook up.
+
 ```bash
 envdrift lock --check
 ```
