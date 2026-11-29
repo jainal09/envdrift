@@ -335,7 +335,8 @@ def _handle_dotenvx_relabel(
     """
     from envdrift.encryption import EncryptionProvider
 
-    if context.encryption.provider != EncryptionProvider.DOTENVX:
+    # An ephemeral mapping's key is the vault's, not a name in a local keys file.
+    if context.encryption.provider != EncryptionProvider.DOTENVX or file.vault_key is not None:
         return False
     expected = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
     outcome = context.runtime.relabel_key(
@@ -389,7 +390,9 @@ def _handle_dotenvx_key_mismatch(
 
     dotenvx 2.x decrypts with any key in the keys file, so a file encrypted
     with a second, locally created key passed every check (#938). The held
-    key must be a single key whose public key is the file's.
+    key must be a single key whose public key is the file's. An ephemeral
+    mapping holds its key in memory, not in a keys file: the file must be the
+    vault key's (#967).
     """
     from envdrift.encryption import EncryptionProvider
     from envdrift.integrations.dotenvx_keys import held_key_problem
@@ -397,6 +400,8 @@ def _handle_dotenvx_key_mismatch(
     if context.encryption.provider != EncryptionProvider.DOTENVX:
         return False
     key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    if file.vault_key is not None:
+        return _vault_key_mismatch(file, file.vault_key, content, state)
     try:
         keys_text = file.keys_file.read_bytes().decode("utf-8") if file.keys_file.exists() else None
     except (OSError, ValueError) as exc:
@@ -409,6 +414,31 @@ def _handle_dotenvx_key_mismatch(
         file.env_file,
         f"{problem} ({file.keys_file}), so the key your team holds may not decrypt it. "
         f"Restore the key it was encrypted with, or decrypt it with that key and lock again",
+        state,
+    )
+    return True
+
+
+def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _LockState) -> bool:
+    """Fail an ephemeral mapping's encrypted file that its vault key cannot decrypt.
+
+    With no keys file to compare, lock used to report any encrypted file as
+    "already encrypted", whatever key its header names, and exit 0 (#967).
+    """
+    from envdrift.integrations.dotenvx_keys import held_values_problem, unverifiable_ciphertext
+
+    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    problem = held_values_problem(content, [vault_key], key_name)
+    if problem is None and unverifiable_ciphertext(content):
+        problem = (
+            f"the file holds encrypted values but no DOTENV_PUBLIC_KEY to check {key_name} against"
+        )
+    if problem is None:
+        return False
+    _record_lock_key_error(
+        file.env_file,
+        f"{problem} (the vault key, kept off disk by ephemeral_keys), so the vault key "
+        f"cannot decrypt it. Decrypt it with the key it was encrypted with, then lock again",
         state,
     )
     return True

@@ -183,3 +183,66 @@ class TestEphemeralLock:
         assert "the vault key of svc-key is not a valid dotenvx key" in out
         assert (svc / ".env.production").read_text(encoding="utf-8") == "API_TOKEN=plain\n"
         assert not (svc / ".env.keys").exists()
+
+
+@needs_dotenvx
+class TestEphemeralEncryptedFile:
+    """#967: an ephemeral mapping's encrypted file must be the vault key's to count as locked."""
+
+    def _header(self, key: str) -> str:
+        return f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(key)}"\n'
+
+    def test_a_file_under_another_key_is_an_error(self, lock_project) -> None:
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}), ephemeral=True)
+        text = self._header(_new_key()) + "API_TOKEN=encrypted:abc\n"
+        (svc / ".env.production").write_text(text, encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "encrypted with another public key than the one of" in out
+        assert "(the vault key, kept off disk by ephemeral_keys)" in out
+        assert "already encrypted)" not in out
+        assert (svc / ".env.production").read_text(encoding="utf-8") == text
+
+    def test_ciphertext_without_a_public_key_is_an_error(self, lock_project) -> None:
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={_new_key()}"}), ephemeral=True)
+        (svc / ".env.production").write_text("API_TOKEN=encrypted:abc\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert f"holds encrypted values but no DOTENV_PUBLIC_KEY to check {KEY_NAME}" in out
+
+    def test_a_stale_local_key_is_neither_re_labeled_nor_trusted(self, lock_project) -> None:
+        """A local key under another name is not the vault's: no re-label writes it to disk."""
+        old_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={_new_key()}"}), ephemeral=True)
+        (svc / ".env.production").write_text(
+            self._header(old_key) + "API_TOKEN=encrypted:abc\n", encoding="utf-8"
+        )
+        keys = f"DOTENV_PRIVATE_KEY_STAGING={old_key}\n"
+        (svc / ".env.keys").write_text(keys, encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "re-labeled" not in out
+        assert "encrypted with another public key" in out
+        assert (svc / ".env.keys").read_text(encoding="utf-8") == keys
+
+    def test_a_file_under_the_vault_key_is_already_encrypted(self, lock_project) -> None:
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}), ephemeral=True)
+        (svc / ".env.production").write_text(
+            self._header(vault_key) + "API_TOKEN=encrypted:abc\n", encoding="utf-8"
+        )
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        assert result.exit_code == 0, result.output
+        assert "skipped (already encrypted)" in _flat(result.output)

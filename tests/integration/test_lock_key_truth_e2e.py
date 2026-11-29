@@ -367,3 +367,149 @@ class TestEphemeralLock:
         assert "Lock complete" not in out
         assert env_file.read_bytes() == before
         assert not (project / "svc" / ".env.keys").exists()
+
+
+def _encrypt_under(env_file: Path, key: str) -> None:
+    """Encrypt ``env_file`` with ``key`` using the real dotenvx, leaving no keys file."""
+    from envdrift.integrations.dotenvx_keys import public_key_for, seed_public_key
+
+    keys_file = env_file.parent / ".env.keys"
+    text = env_file.read_text(encoding="utf-8")
+    env_file.write_text(
+        seed_public_key(text, env_file, keys_file, public_key_for(key)), encoding="utf-8"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_")}
+    result = subprocess.run(
+        ["dotenvx", "encrypt", "-f", env_file.name, "-fk", keys_file.name],
+        cwd=env_file.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "encrypted:" in env_file.read_text(encoding="utf-8")
+    assert not keys_file.exists()
+
+
+class TestEncryptedUnderAnotherKey:
+    """#967: lock never reports a file as locked while its key is not the one held for it."""
+
+    def _ephemeral_file_under(
+        self, project: Path, vault_client, secret: str, vault_url: str, file_key: str | None
+    ) -> tuple[Path, str]:
+        """An ephemeral mapping whose file is encrypted with ``file_key`` (the vault key if None)."""
+        vault_key = _new_key()
+        _store(vault_client, secret, vault_key)
+        (project / "envdrift.toml").write_text(
+            _config_toml(secret, vault_url, "ephemeral_keys = true"), encoding="utf-8"
+        )
+        env_file = project / "svc" / ".env.production"
+        env_file.write_text("API_TOKEN=plain-secret\n", encoding="utf-8")
+        _encrypt_under(env_file, file_key or vault_key)
+        return env_file, vault_key
+
+    @pytest.mark.parametrize("mode", ["--force", "--check"])
+    def test_ephemeral_file_under_another_key_is_an_error(
+        self,
+        mode: str,
+        project: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        """No keys file to compare with: lock said "already encrypted" and "Lock complete!"."""
+        secret = f"{vault_prefix}/svc-key"
+        env_file, _ = self._ephemeral_file_under(
+            project, vault_client, secret, vault_endpoint, file_key=_new_key()
+        )
+        before = env_file.read_bytes()
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys", mode],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+        )
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert (
+            "the file is encrypted with another public key than the one of "
+            f"{KEY_NAME} (the vault key, kept off disk by ephemeral_keys)"
+        ) in out
+        assert "skipped (already encrypted)" not in out
+        assert "Lock complete" not in out
+        assert "Check complete" not in out
+        assert env_file.read_bytes() == before
+        assert not (project / "svc" / ".env.keys").exists()
+
+    def test_ephemeral_file_under_the_vault_key_is_already_encrypted(
+        self,
+        project: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        secret = f"{vault_prefix}/svc-key"
+        env_file, _ = self._ephemeral_file_under(
+            project, vault_client, secret, vault_endpoint, file_key=None
+        )
+        before = env_file.read_bytes()
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys", "--force"],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+        )
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "svc/.env.production - skipped (already encrypted)" in out
+        assert env_file.read_bytes() == before
+
+    def test_accepted_update_does_not_bless_the_file_left_under_the_old_key(
+        self,
+        project: Path,
+        tmp_path: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        """The flow #967 reports: K0 is replaced by the vault's K1; the file is still K0's."""
+        secret = f"{vault_prefix}/svc-key"
+        local_key, vault_key = _new_key(), _new_key()
+        _store(vault_client, secret, vault_key)
+        (project / "envdrift.toml").write_text(
+            _config_toml(secret, vault_endpoint), encoding="utf-8"
+        )
+        env_file = project / "svc" / ".env.production"
+        env_file.write_text("API_TOKEN=plain-secret\n", encoding="utf-8")
+        _encrypt_under(env_file, local_key)
+        (project / "svc" / ".env.keys").write_text(f"{KEY_NAME}={local_key}\n", encoding="utf-8")
+        before = env_file.read_bytes()
+        env = _child_env(vault_endpoint, integration_pythonpath)
+
+        result = _run(envdrift_cmd, ["lock", "--sync-keys"], project, env, answers="y\ny\n")
+        check = _run(envdrift_cmd, ["lock", "--verify-vault", "--check"], project, env)
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert "encrypted with another public key" in out
+        assert "skipped (already encrypted)" not in out
+        assert "Lock complete" not in out
+        assert env_file.read_bytes() == before
+        # The replaced key is kept in the backup, so the file can still be decrypted.
+        backups = list((project / "svc").glob(".env.keys.backup.*"))
+        assert len(backups) == 1
+        assert local_key in backups[0].read_text(encoding="utf-8")
+        assert _decrypts_with(env_file, local_key, "API_TOKEN", tmp_path) == "plain-secret"
+        assert check.returncode == 1, _norm(check)
+        assert "encrypted with another public key" in _norm(check)

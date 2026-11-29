@@ -227,7 +227,12 @@ name before the encryption step renames anything: run a plain `lock` (or `pull`)
 
 An already-encrypted file must be encrypted with the key held for it. When the key name
 holds two different keys, or the file's public key is not the held key's, the file is an
-error (also with `--check`), not "already encrypted".
+error (also with `--check`), not "already encrypted". After `--sync-keys` replaces a local
+key with the vault's, a file still encrypted under the replaced key is such an error: the
+replaced key is kept in `.env.keys.backup.<timestamp>`, so decrypt the file with it and
+lock again. For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
+a file whose public key is not the vault key's, or that holds encrypted values but no
+public key, is an error, and no local keys file is consulted or re-labeled.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
 `.env.localenv`), `lock` finds the key by the file's public key and saves the same key under
