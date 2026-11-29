@@ -286,13 +286,15 @@ def dotenvx_filename_needs_normalization(env_file: Path | str, environment: str)
     """Return True when a dotenvx file's metadata must be normalized to canonical.
 
     dotenvx derives ``DOTENV_*_<NAME>`` from the filename, so only the canonical
-    ``.env`` and ``.env.<environment>`` names already map to the
-    ``DOTENV_*_<ENVIRONMENT>`` key envdrift uses. Any other name — service-prefixed
-    or infix custom files, whether configured via ``env_file`` or auto-detected —
-    yields a non-canonical key that :func:`normalize_dotenvx_metadata` must rewrite.
+    ``.env.<environment>`` name already maps to the ``DOTENV_*_<ENVIRONMENT>`` key
+    envdrift uses. Any other name — service-prefixed or infix custom files, whether
+    configured via ``env_file`` or auto-detected — yields a non-canonical key that
+    :func:`normalize_dotenvx_metadata` must rewrite. So does a plain ``.env``:
+    dotenvx names its key a bare ``DOTENV_PRIVATE_KEY``, which ``vault-push --all``
+    and ``lock --verify-vault`` never found, so such a mapping could not be pushed
+    or verified (#1015).
     """
-    name = Path(env_file).name
-    return name != ".env" and name != f".env.{environment}"
+    return Path(env_file).name != f".env.{environment}"
 
 
 def _decode_utf8(data: bytes, path: Path) -> str:

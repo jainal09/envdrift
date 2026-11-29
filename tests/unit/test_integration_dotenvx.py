@@ -7,7 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from envdrift.integrations.dotenvx import DotenvxWrapper, normalize_dotenvx_metadata
+from envdrift.integrations.dotenvx import (
+    DotenvxWrapper,
+    dotenvx_filename_needs_normalization,
+    normalize_dotenvx_metadata,
+)
 
 
 def test_dotenvx_get_success(tmp_path):
@@ -275,6 +279,62 @@ def test_normalize_rewrites_env_file_public_key_and_comment(tmp_path):
     assert "POSTGRESQLPRODUCTION" not in content
     assert "# .env.production" in content
     assert "# postgresql.env" not in content
+
+
+@pytest.mark.parametrize(
+    ("name", "needed"),
+    [
+        (".env", True),
+        (".env.production", False),
+        (".env.staging", True),
+        ("postgresql.env", True),
+    ],
+)
+def test_only_the_env_dot_environment_name_needs_no_normalization(name, needed):
+    """dotenvx names a plain ``.env`` file's key a bare ``DOTENV_PRIVATE_KEY`` (#1015).
+
+    That is no ``DOTENV_PRIVATE_KEY_<ENVIRONMENT>``, so a plain ``.env`` is normalized
+    like any other name: left as it was, vault-push --all and lock --verify-vault
+    never found its key.
+    """
+    assert dotenvx_filename_needs_normalization(Path("svc") / name, "production") is needed
+
+
+def test_a_mapped_plain_env_file_gets_the_environment_key_name(tmp_path):
+    """#1015: lock and pull name a plain ``.env`` file's key for the mapping environment."""
+    from envdrift.cli_commands.sync import _normalize_mapped_dotenvx_metadata
+    from envdrift.encryption import EncryptionProvider
+
+    env_file = tmp_path / ".env"
+    env_text = (
+        "#/-------------------[DOTENV_PUBLIC_KEY]--------------------/\n"
+        'DOTENV_PUBLIC_KEY="03abc"\n'
+        "\n"
+        "# .env\n"
+        'API_TOKEN="encrypted:BASE64=="\n'
+    )
+    env_file.write_text(env_text)
+    keys_file = tmp_path / ".env.keys"
+    keys_text = _keys_header() + "\n# .env\nDOTENV_PRIVATE_KEY=deadbeef\n"
+    keys_file.write_text(keys_text)
+
+    # lock --check is a read-only dry run: it renames nothing.
+    _normalize_mapped_dotenvx_metadata(
+        env_file, keys_file, "production", EncryptionProvider.DOTENVX, check_only=True
+    )
+    assert (env_file.read_text(), keys_file.read_text()) == (env_text, keys_text)
+
+    _normalize_mapped_dotenvx_metadata(
+        env_file, keys_file, "production", EncryptionProvider.DOTENVX
+    )
+
+    keys = keys_file.read_text()
+    assert "DOTENV_PRIVATE_KEY_PRODUCTION=deadbeef" in keys
+    assert "DOTENV_PRIVATE_KEY=" not in keys
+    env = env_file.read_text()
+    assert 'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"' in env
+    assert 'DOTENV_PUBLIC_KEY="' not in env
+    assert 'API_TOKEN="encrypted:BASE64=="' in env
 
 
 def test_normalize_returns_when_keys_file_missing(tmp_path):

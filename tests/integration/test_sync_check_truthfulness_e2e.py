@@ -1,6 +1,8 @@
 """sync's checks pass only when they really checked (user story #1039), end to end.
 
-Each test drives the real ``envdrift`` CLI as a subprocess against the live
+So do the ``lock`` and ``vault-push`` steps a check depends on: a plain ``.env``
+mapping's key is pushed and verified (#1015). Each test drives the real
+``envdrift`` CLI as a subprocess against the live
 HashiCorp Vault container (``tests/docker-compose.test.yml``), with the real
 dotenvx binary where a file is encrypted or decrypted. Every vault path lives
 under a unique per-test prefix and is deleted afterwards.
@@ -311,3 +313,76 @@ def test_sync_check_decryption_tests_an_ephemeral_mapping_with_the_vault_key(
     assert "Decryption: PASSED" in out
     assert "Passed: 1" in out
     assert not (project.svc / ".env.keys").exists()
+
+
+# --- #1015 ------------------------------------------------------------------------------
+
+
+@needs_dotenvx
+def test_a_plain_env_mapping_is_locked_pushed_verified_and_pulled(project: _Project) -> None:
+    """The #1015 repro: the key of a plain ``.env`` was never pushed, so nothing verified."""
+    secret = "plain-env-" + "value"
+    env_file = project.svc / ".env"
+    env_file.write_text(f"API_TOKEN={secret}\n", encoding="utf-8")
+
+    code, out = project.run("lock", "--force")
+    assert code == 0, out
+    keys_text = (project.svc / ".env.keys").read_text(encoding="utf-8")
+    assert f"\n{PRODUCTION}=" in keys_text
+    assert "\nDOTENV_PRIVATE_KEY=" not in keys_text
+    assert "DOTENV_PUBLIC_KEY_PRODUCTION=" in env_file.read_text(encoding="utf-8")
+
+    code, out = project.run("vault-push", "--all", "--skip-encrypt", "--force")
+    assert code == 0, out
+    stored = project.vault.secrets.kv.v2.read_secret_version(
+        path=project.secret, mount_point="secret", raise_on_deleted_version=True
+    )["data"]["data"]["value"]
+    assert stored.startswith(f"{PRODUCTION}=")
+
+    code, out = project.run("lock", "--verify-vault", "--check")
+    assert code == 0, out
+    assert "keys match vault" in out
+
+    code, out = project.run(
+        "decrypt", "svc/.env", "--verify-vault", "-p", "hashicorp", "--secret", project.secret
+    )
+    assert code == 0, out
+    assert "keys are in sync" in out
+
+    # A fresh checkout: no local key. pull fetches the pushed key and decrypts.
+    (project.svc / ".env.keys").unlink()
+    code, out = project.run("pull", "--force")
+    assert code == 0, out
+    assert f"API_TOKEN={secret}" in env_file.read_text(encoding="utf-8")
+
+
+@needs_dotenvx
+def test_lock_gives_an_older_plain_env_key_its_environment_name(project: _Project) -> None:
+    """A folder locked before #1015 holds the bare key dotenvx wrote: lock renames it."""
+    env_file = project.svc / ".env"
+    env_file.write_text("API_TOKEN=value\n", encoding="utf-8")
+    dotenvx = shutil.which("dotenvx") or "dotenvx"
+    encrypted = subprocess.run(
+        [dotenvx, "encrypt", "-f", ".env", "-fk", ".env.keys"],
+        cwd=project.svc,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert encrypted.returncode == 0, encrypted.stderr
+    keys_file = project.svc / ".env.keys"
+    assert "\nDOTENV_PRIVATE_KEY=" in keys_file.read_text(encoding="utf-8")
+
+    code, out = project.run("vault-push", "--all", "--skip-encrypt", "--force")
+    assert code == 1, out  # the bare key is no key for the mapping environment yet
+
+    code, out = project.run("lock", "--force")
+    assert code == 0, out
+    keys_text = keys_file.read_text(encoding="utf-8")
+    assert "\nDOTENV_PRIVATE_KEY=" not in keys_text
+    assert keys_text.count(f"\n{PRODUCTION}=") == 1
+
+    code, out = project.run("vault-push", "--all", "--skip-encrypt", "--force")
+    assert code == 0, out
+    code, out = project.run("lock", "--verify-vault", "--check")
+    assert code == 0, out

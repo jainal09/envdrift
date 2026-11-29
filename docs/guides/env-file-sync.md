@@ -376,8 +376,8 @@ adopted — the mapping is skipped rather than synced under the wrong key. Compa
 files (`.example`, `.sample`, `.template`, `.keys`) are never picked. Set
 `env_file` only for a name
 that matches none of these conventions. `environment` remains the source of truth
-for key names, so these files still use keys like `DOTENV_PRIVATE_KEY_PRODUCTION`
-and `DOTENV_PRIVATE_KEY_STAGING`.
+for key names, so these files, a plain `.env` included, still use keys like
+`DOTENV_PRIVATE_KEY_PRODUCTION` and `DOTENV_PRIVATE_KEY_STAGING`.
 The installed git hook and `guard --staged` read these mappings and block
 plaintext custom env files before commit. The background agent also adds mapped
 `env_file` names to its watch patterns when project `[guardian]` is enabled; the

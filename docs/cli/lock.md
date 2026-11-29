@@ -197,6 +197,13 @@ renamed to the canonical `DOTENV_PRIVATE_KEY_<ENVIRONMENT>`. A different key tha
 under the canonical name is never overwritten: the file is reported as an error naming both
 keys, and neither file is changed.
 
+So does a plain `.env`. dotenvx names its key a bare `DOTENV_PRIVATE_KEY`, which
+`vault-push --all` and `lock --verify-vault` never found, so the mapping could not be pushed
+or verified. `lock` renames that key to `DOTENV_PRIVATE_KEY_<ENVIRONMENT>`, and the file's
+`DOTENV_PUBLIC_KEY` header to `DOTENV_PUBLIC_KEY_<ENVIRONMENT>`, the names `sync` and
+`pull` already use for it. A folder locked before keeps its bare key until the next `lock`
+renames it; `lock --check` changes nothing and reports that it would.
+
 An already-encrypted file must be encrypted with the key held for it. When the key name
 holds two different keys, or the file's public key is not the held key's, the file is an
 error (also with `--check`), not "already encrypted".
