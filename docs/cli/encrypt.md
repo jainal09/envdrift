@@ -136,6 +136,11 @@ exit code (dotenvx can exit `0` without encrypting):
   when the file's own header is also there. On its own it still holds the public key the
   file's values were encrypted with, so `.env.staging` renamed to `.env.production` keeps
   encrypting with its key instead of getting a second one.
+- **Encrypts the file a symlink points to.** An env file that is a symlink stays a link,
+  and its target is encrypted, whatever its line endings. Before dotenvx runs, envdrift
+  writes the file with CRLF or CR endings turned into LF. That write, and the put-back
+  after a failed run, replaced the link with a regular file: dotenvx encrypted the copy,
+  and the target, the file git tracks, kept its plaintext behind an `[OK] Encrypted`.
 
 Multiple env files can be passed in one invocation. With `--check`, each secret
 store gets its own report, plaintext companions are skipped, and the exit code is 1

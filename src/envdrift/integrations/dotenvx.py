@@ -462,13 +462,21 @@ def normalize_dotenvx_metadata(
 
 
 def _replace_file(path: Path, data: bytes) -> None:
-    """Replace ``path`` with ``data`` whole: a temp file renamed over it, its mode kept.
+    """Replace the file ``path`` names with ``data`` whole: a temp file renamed over it.
 
-    A write that fails or is interrupted leaves the old file, never half of it.
+    Its mode is kept. A write that fails or is interrupted leaves the old file, never
+    half of it. A symlink is followed, as dotenvx follows it: the link stays a link and
+    its target gets ``data``. Renamed over the link itself, the temp file turned it into
+    a regular file, which dotenvx then encrypted, and the target kept its plaintext while
+    encrypt said ``[OK] Encrypted`` (#1028).
     """
     from envdrift.sync.operations import atomic_write
 
-    atomic_write(path, data)
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError):  # a symlink loop: write the path itself
+        target = path
+    atomic_write(target, data)
 
 
 def _public_key_assignments(text: str) -> list[tuple[str, str]]:
