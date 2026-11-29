@@ -124,6 +124,14 @@ a quoted value never becomes a second key in the copy's keys file. Stray
 relative `folder_path` values (the usual monorepo layout) verify correctly from
 the project root.
 
+The check never evaluates a value. `dotenvx decrypt` of a whole file treats each
+value the way `dotenvx run` loads it: it expands `$VAR` and runs `$(command)`. So
+dotenvx gets only the file's public key and its ciphertexts, single-quoted under
+names made up for the run, as [`decrypt`](decrypt.md) hands them over, and prints
+the result instead of writing it. A `$(command)` in a value, encrypted or not, is
+never run on the machine that runs `sync`, and no decrypted value is written to
+disk.
+
 The key counts as verified only when a real ciphertext was decrypted. A file
 whose values hold no ciphertext, such as a plaintext file whose comment or value
 merely mentions `encrypted:`, gives dotenvx nothing to decrypt, so its row says

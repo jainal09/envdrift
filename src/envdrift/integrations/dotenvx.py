@@ -1672,6 +1672,40 @@ class DotenvxWrapper:
             exc.left_as_is = True  # type: ignore[attr-defined]
             raise
 
+    def check_decryption(
+        self,
+        env_file: Path | str,
+        env_keys_file: Path | str | None = None,
+        env: dict[str, str] | None = None,
+        cwd: Path | str | None = None,
+    ) -> int:
+        """Decrypt every ciphertext of ``env_file`` and discard it; return how many there are.
+
+        This checks that a key decrypts a file, and writes nothing. It never evaluates
+        a value either: ``dotenvx decrypt`` of the file itself runs each value the way
+        ``dotenvx run`` loads it, ``$(command)`` included, so a check that decrypted a
+        copy of the file ran any command an encrypted value held (#1054). dotenvx gets
+        the ciphertexts the way :meth:`decrypt` hands them over (#946).
+
+        Returns:
+            int: The number of values decrypted. 0 means the file holds no
+            ciphertext, so no key was tested.
+
+        Raises:
+            DotenvxError: If env_file does not exist or is not UTF-8 text, or a
+                value cannot be decrypted.
+            DotenvxNotFoundError: If the dotenvx binary cannot be located.
+        """
+        env_file = Path(env_file)
+        if not env_file.exists():
+            raise DotenvxError(f"File not found: {env_file}")
+        keys_file = _sibling_env_keys_file(env_file, env_keys_file)
+        _, text = self._decryptable_text(env_file)
+        values = ciphertext_values(text)
+        if values:
+            self._decrypted_values(env_file, keys_file, values, text, env, cwd)
+        return len(values)
+
     @staticmethod
     def _decryptable_text(env_file: Path) -> tuple[bytes, str]:
         """``env_file``'s bytes and its text with LF line ends, or a ``DotenvxError``."""

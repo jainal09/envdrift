@@ -284,6 +284,58 @@ class TestDecrypt:
         assert target.read_text(encoding="utf-8") == "A=a\n"
 
 
+class TestCheckDecryption:
+    """``check_decryption``: the ciphertexts are decrypted and dropped, nothing is evaluated.
+
+    A check that a key decrypts a file once ran ``dotenvx decrypt`` on a full copy of
+    the file, which runs ``$(command)`` in a value the way ``dotenvx run`` does (#1054).
+    """
+
+    def test_it_counts_the_values_decrypted_and_writes_nothing(self, tmp_path: Path) -> None:
+        env_file = tmp_path / ".env.production"
+        content = (
+            f'DOTENV_PUBLIC_KEY_PRODUCTION="{_PUBLIC_KEY}"\n'
+            f"CMD={_ct('$(touch MARKER)')}\n"
+            "PLAIN=$(touch PLAIN_MARKER)\n"
+            f'QUOTED="{_ct("x")}"\n'
+        )
+        env_file.write_text(content, encoding="utf-8")
+        dotenvx = _StandInDotenvx()
+
+        assert _wrapper(dotenvx).check_decryption(env_file) == 2
+
+        assert env_file.read_text(encoding="utf-8") == content
+        # dotenvx saw the public key and the two ciphertexts, single-quoted under
+        # made-up names: no plaintext value, so nothing it could evaluate.
+        [(name, copy)] = dotenvx.copies
+        assert name == ".env.production"
+        lines = copy.splitlines()
+        assert lines[0] == f'DOTENV_PUBLIC_KEY_PRODUCTION="{_PUBLIC_KEY}"'
+        assert re.fullmatch(r"ENVDRIFT_[0-9a-f]{16}_0='encrypted:[^']+'", lines[1])
+        assert re.fullmatch(r"ENVDRIFT_[0-9a-f]{16}_1='encrypted:[^']+'", lines[2])
+        assert len(lines) == 4 and "PLAIN" not in copy and "CMD" not in copy
+
+    def test_a_file_without_ciphertext_tests_no_key(self, tmp_path: Path) -> None:
+        env_file = tmp_path / ".env.production"
+        env_file.write_text("# not encrypted: dev only\nA=$(touch MARKER)\n", encoding="utf-8")
+        dotenvx = _StandInDotenvx()
+
+        assert _wrapper(dotenvx).check_decryption(env_file) == 0
+        assert dotenvx.copies == []
+
+    def test_a_value_it_cannot_decrypt_fails_the_check(self, tmp_path: Path) -> None:
+        env_file = tmp_path / ".env.production"
+        env_file.write_text(f"JWT={_ct('a')}\nSTRIPE_API_KEY={_ct('b')}\n", encoding="utf-8")
+        dotenvx = _StandInDotenvx(returncode=1, stderr="[DECRYPTION_FAILED] could not decrypt {1}")
+
+        with pytest.raises(DotenvxError, match="could not decrypt STRIPE_API_KEY"):
+            _wrapper(dotenvx).check_decryption(env_file)
+
+    def test_a_missing_file_fails_the_check(self, tmp_path: Path) -> None:
+        with pytest.raises(DotenvxError, match="File not found"):
+            _wrapper(_StandInDotenvx()).check_decryption(tmp_path / ".env.production")
+
+
 class TestRunRaw:
     """``_run_raw`` reports a hung or missing binary like ``_run``."""
 

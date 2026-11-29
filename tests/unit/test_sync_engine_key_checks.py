@@ -7,7 +7,6 @@ leaves, and the decryption check stages one key, never a key ring of two.
 
 from __future__ import annotations
 
-import subprocess  # nosec B404
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -18,6 +17,7 @@ from envdrift.sync.engine import SyncEngine, SyncMode
 from envdrift.sync.operations import EnvKeysFile
 from envdrift.sync.result import DecryptionTestResult, SyncAction
 from envdrift.vault.base import SecretValue
+from tests.helpers import DotenvxStandIn
 
 VAULT = "a" * 64
 OTHER = "b" * 64
@@ -80,15 +80,11 @@ def test_decryption_check_fails_a_first_value_of_two_keys(
 ) -> None:
     """dotenvx splits a value on "," into a key ring: two keys are no one key to test."""
     (tmp_path / ".env.keys").write_text(f"{NAME}={VAULT},{OTHER}\n", encoding="utf-8")
-    monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-    ran: list[object] = []
-    monkeypatch.setattr(
-        "envdrift.sync.engine.subprocess.run", lambda cmd, **kwargs: ran.append(cmd)
-    )
+    dotenvx = DotenvxStandIn().install(monkeypatch)
     engine = _engine(tmp_path, VAULT, SyncMode())
 
     assert engine._test_decryption(engine.config.mappings[0]) == DecryptionTestResult.FAILED
-    assert ran == []
+    assert dotenvx.runs == []
 
 
 @pytest.mark.parametrize(
@@ -112,35 +108,20 @@ def test_decryption_check_stages_no_other_line_of_a_quoted_value(
     its own, and dotenvx decrypts with any key in the file.
     """
     (tmp_path / ".env.keys").write_text(f"{NAME}={first_value}\n", encoding="utf-8")
-    monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-    staged: list[str | None] = []
-
-    def fake_run(cmd, **kwargs):
-        keys = Path(kwargs["cwd"]) / ".env.keys"
-        staged.append(keys.read_text(encoding="utf-8") if keys.exists() else None)
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+    dotenvx = DotenvxStandIn().install(monkeypatch)
     engine = _engine(tmp_path, VAULT, SyncMode())
 
     engine._test_decryption(engine.config.mappings[0])
 
-    assert staged == [staged_keys]
+    assert [run.keys for run in dotenvx.runs] == [staged_keys]
 
 
 def test_decryption_check_stages_a_ring_of_one_key_as_that_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".env.keys").write_text(f"{NAME}={VAULT},{VAULT.upper()}\n", encoding="utf-8")
-    monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-    staged: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        staged.append((Path(kwargs["cwd"]) / ".env.keys").read_text(encoding="utf-8"))
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+    dotenvx = DotenvxStandIn().install(monkeypatch)
     engine = _engine(tmp_path, VAULT, SyncMode())
 
     assert engine._test_decryption(engine.config.mappings[0]) == DecryptionTestResult.PASSED
-    assert staged == [f"{NAME}={VAULT}\n"]
+    assert [run.keys for run in dotenvx.runs] == [f"{NAME}={VAULT}\n"]

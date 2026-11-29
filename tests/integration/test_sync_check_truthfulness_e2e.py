@@ -255,3 +255,25 @@ def test_sync_check_decryption_skips_a_plaintext_file_whose_comment_says_encrypt
 
     assert code == 0, out
     assert "Decryption: PASSED" in out
+
+
+# --- #1054 ------------------------------------------------------------------------------
+
+
+@needs_dotenvx
+def test_sync_check_decryption_never_runs_a_command_an_encrypted_value_holds(
+    project: _Project,
+) -> None:
+    """The #1054 repro: the check ran ``$(touch MARKER)`` and reported Passed."""
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    marker = project.root / "MARKER"
+    _encrypt(project.svc, 0, f"PLAIN=$(touch {marker})\n")
+    assert not marker.exists()
+
+    code, out = project.run("sync", "--verify", "--check-decryption", "--ci")
+
+    assert code == 0, out
+    assert "Decryption: PASSED" in out
+    assert "Passed: 1" in out
+    assert not marker.exists()

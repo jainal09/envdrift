@@ -69,3 +69,44 @@ def test_sync_decryption_check_does_not_pass_through_a_second_key_of_a_ring(
         "ring": DecryptionTestResult.FAILED,
         "quoted lines": DecryptionTestResult.FAILED,
     }
+
+
+def test_sync_decryption_check_never_runs_a_command_a_value_holds(tmp_path: Path) -> None:
+    """``dotenvx decrypt`` of a full copy ran each value as ``dotenvx run`` loads it (#1054).
+
+    So a ``$(command)`` in an encrypted value ran on the machine of whoever ran
+    ``sync --check-decryption``, and so did one in a value added in plaintext since.
+    The check must still pass with the right key, and run neither.
+    """
+    key, public = DOTENVX_KEY_PAIRS[0]
+    encrypted_marker = tmp_path / "ENCRYPTED_MARKER"
+    plain_marker = tmp_path / "PLAIN_MARKER"
+    folder = tmp_path / "svc"
+    folder.mkdir()
+    env_file = folder / ".env.production"
+    env_file.write_text(
+        f'DOTENV_PUBLIC_KEY_PRODUCTION="{public}"\nCMD=$(touch {encrypted_marker})\n'
+    )
+    (folder / ".env.keys").write_text(f"{PRODUCTION}={key}\n")
+    dotenvx = shutil.which("dotenvx") or "dotenvx"
+    encrypted = subprocess.run(
+        [dotenvx, "encrypt", "-f", env_file.name, "-fk", ".env.keys"],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert encrypted.returncode == 0, encrypted.stderr
+    assert "encrypted:" in env_file.read_text() and "touch" not in env_file.read_text()
+    with env_file.open("a") as file:
+        file.write(f"LATER=$(touch {plain_marker})\n")
+    before = env_file.read_bytes()
+    mapping = ServiceMapping(secret_name="k", folder_path=folder, environment="production")
+    engine = SyncEngine(
+        config=SyncConfig(mappings=[mapping]), vault_client=MagicMock(), mode=SyncMode()
+    )
+
+    assert engine._test_decryption(mapping) == DecryptionTestResult.PASSED
+    assert not encrypted_marker.exists()
+    assert not plain_marker.exists()
+    assert env_file.read_bytes() == before

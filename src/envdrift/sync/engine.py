@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -41,6 +40,7 @@ from envdrift.vault.keymaterial import (
 
 if TYPE_CHECKING:
     from envdrift.env_files import EnvFileDetection
+    from envdrift.integrations.dotenvx import DotenvxWrapper
     from envdrift.vault import VaultClient
 
 logger = logging.getLogger(__name__)
@@ -579,8 +579,8 @@ class SyncEngine:
         Verify that the synchronized key can decrypt the service's env file.
 
         Locates the mapping's environment file, checks that it holds a value
-        dotenvx decrypts, and runs ``dotenvx decrypt`` against a copy in an isolated
-        temporary directory (together with a copy of the local keys file).
+        dotenvx decrypts, and has dotenvx decrypt the ciphertexts of a copy in an
+        isolated temporary directory (together with a copy of the local keys file).
         The live working-tree file is NEVER decrypted, rewritten, or touched
         in any way — a check must not modify files (#473). The previous
         implementation decrypted and re-encrypted the live file in place,
@@ -588,12 +588,14 @@ class SyncEngine:
         non-deterministic) and left the file plaintext if interrupted.
 
         Returns:
-            DecryptionTestResult.PASSED if the temp copy decrypts successfully.
+            DecryptionTestResult.PASSED if every ciphertext of the copy decrypts.
             DecryptionTestResult.FAILED if decryption fails, the file cannot be
             read, or an unexpected error occurs.
             DecryptionTestResult.SKIPPED if no suitable env file exists, the
             file holds no encrypted value, or ``dotenvx`` is not available.
         """
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
         detection = resolve_mapping_env_file(mapping)
         if detection.status != "found" or detection.path is None:
             return DecryptionTestResult.SKIPPED
@@ -616,40 +618,46 @@ class SyncEngine:
         if not ciphertext_values(content.replace("\r\n", "\n").replace("\r", "\n")):
             return DecryptionTestResult.SKIPPED
 
-        dotenvx_path = shutil.which("dotenvx")
-        if not dotenvx_path:
+        dotenvx = DotenvxWrapper()
+        if not dotenvx.is_installed():
             return DecryptionTestResult.SKIPPED
 
         environment = detection.environment or mapping.effective_environment
-        return self._verify_decryption_on_copy(dotenvx_path, target_file, mapping, environment)
+        return self._verify_decryption_on_copy(dotenvx, target_file, mapping, environment)
 
     def _verify_decryption_on_copy(
         self,
-        dotenvx_path: str,
+        dotenvx: DotenvxWrapper,
         target_file: Path,
         mapping: ServiceMapping,
         environment: str,
     ) -> DecryptionTestResult:
         """
-        Run ``dotenvx decrypt`` against a temp-dir copy of ``target_file``.
+        Have dotenvx decrypt the ciphertexts of a temp-dir copy of ``target_file``.
 
         The env file is copied into an isolated ``TemporaryDirectory`` next to
         a ``.env.keys`` that holds only the first ``DOTENV_PRIVATE_KEY_<ENV>``
         value of the mapping's keys file (always named ``.env.keys`` so dotenvx
         finds it regardless of a custom ``env_keys_filename``): one key, not
-        every key the file happens to hold (#938). dotenvx runs with ``cwd`` set to that
-        directory and only the file *name* on the command line. This fixes the
-        relative-``folder_path`` false FAILURE of the old in-place roundtrip,
-        which ran ``dotenvx decrypt -f <folder>/<file>`` with ``cwd=<folder>``
-        — a doubled relative path (#473).
+        every key the file happens to hold (#938). dotenvx runs with ``cwd`` set
+        to that directory, so a relative ``folder_path`` resolves as it should:
+        the old in-place roundtrip ran ``dotenvx decrypt -f <folder>/<file>``
+        with ``cwd=<folder>``, a doubled relative path (#473).
+
+        dotenvx never decrypts the copy itself: ``dotenvx decrypt`` of a file
+        runs each value the way ``dotenvx run`` loads it, so the check ran any
+        ``$(command)`` an encrypted value held (#1054).
+        :meth:`DotenvxWrapper.check_decryption` hands it the ciphertexts alone,
+        as ``decrypt`` does, and writes no plaintext anywhere.
 
         Stray ``DOTENV_PRIVATE_KEY*`` / ``DOTENV_KEY`` variables are scrubbed
         from the child environment so the verdict reflects the synced keys
         file, not whatever key happens to be exported in the parent shell.
 
-        The temp directory (and its transient plaintext) is always discarded;
-        the live file is never written to.
+        The temp directory is always discarded; the live file is never written to.
         """
+        from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError
+
         env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
         child_env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
         child_env.pop("DOTENV_KEY", None)
@@ -671,27 +679,21 @@ class SyncEngine:
                     return DecryptionTestResult.FAILED
 
                 try:
-                    result = subprocess.run(  # nosec B603
-                        [dotenvx_path, "decrypt", "-f", temp_copy.name],
-                        cwd=str(temp_dir_path),
+                    decrypted = dotenvx.check_decryption(
+                        temp_copy,
+                        env_keys_file=temp_dir_path / ".env.keys",
                         env=child_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
+                        cwd=temp_dir_path,
                     )
-                except FileNotFoundError:
-                    # dotenvx vanished between which() and run(). Nothing was
+                except DotenvxNotFoundError:
+                    # dotenvx vanished since it was found. Nothing was
                     # verified — and nothing in the working tree was touched.
                     return DecryptionTestResult.SKIPPED
-
-                if result.returncode == 0:
-                    return DecryptionTestResult.PASSED
-                logger.debug(
-                    "Decryption test failed for %s: %s",
-                    target_file,
-                    (result.stderr or result.stdout or "").strip(),
-                )
-                return DecryptionTestResult.FAILED
+                except DotenvxError as exc:
+                    logger.debug("Decryption test failed for %s: %s", target_file, exc)
+                    return DecryptionTestResult.FAILED
+                # A copy with no ciphertext tested no key (#1024).
+                return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
         except Exception:
             # Timeout, copy failure, vanished temp dir, … — the check could not
             # prove the key works, so it is a failed test; the live file was
