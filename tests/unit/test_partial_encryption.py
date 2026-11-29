@@ -56,6 +56,15 @@ class TestFileHasAssignment:
         assert file_has_assignment(comments) is False
         assert file_has_assignment(keyless) is False
 
+    @pytest.mark.parametrize(
+        "content", ["KEY\n=value1\n", "KEY: value1\n"], ids=["equals-on-the-next-line", "colon"]
+    )
+    def test_true_for_an_assignment_only_dotenvx_reads(self, tmp_path: Path, content: str) -> None:
+        """dotenvx loads ``KEY=value1`` from these, though no one line holds a name and ``=``."""
+        f = tmp_path / ".env"
+        f.write_bytes(content.encode("utf-8"))
+        assert file_has_assignment(f) is True
+
 
 @pytest.fixture
 def temp_env_files(tmp_path: Path):

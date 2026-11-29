@@ -262,6 +262,12 @@ _READ_IN_FULL = [
         [],
         id="equals-on-the-line-after-the-name",
     ),
+    pytest.param(
+        "KEY\n=secretvalue1\n",
+        {"KEY": "secretvalue1"},
+        [],
+        id="nothing-but-an-equals-on-the-line-after-the-name",
+    ),
 ]
 
 

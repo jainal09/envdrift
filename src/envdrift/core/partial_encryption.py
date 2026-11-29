@@ -640,7 +640,9 @@ def file_has_assignment(file_path: Path) -> bool:
     ``X-API-KEY``, or a non-ASCII identifier). Used to decide whether a file has
     anything to encrypt — a parser-variable count would miss non-identifier-keyed
     secrets and wrongly report the file as empty, and ``EnvParser.parse`` would
-    raise ``UnicodeDecodeError`` on a non-UTF-8 file.
+    raise ``UnicodeDecodeError`` on a non-UTF-8 file. dotenvx's own reading counts
+    too (``written_assignments``): it loads ``KEY`` and an ``=value`` line after it,
+    and a ``KEY: value`` line, though no one line holds a name before an ``=``.
     """
     if not file_path.exists():
         return False
@@ -653,7 +655,7 @@ def file_has_assignment(file_path: Path) -> bool:
         key, sep, _ = line.partition("=")
         if sep and key.strip():
             return True
-    return False
+    return bool(written_assignments(content))
 
 
 def is_file_encrypted(file_path: Path) -> bool:
