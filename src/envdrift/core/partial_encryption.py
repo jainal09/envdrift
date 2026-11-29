@@ -577,9 +577,9 @@ def _plaintext_names_across_lines(content: str, plain_keys: bool, *, colon_only:
     """
     names: list[str] = []
     for found in written_assignments(content):
-        if not (found.colon or (found.split and not colon_only)):
-            continue
-        if _line_has_plaintext_secret(f"{found.name}={found.value}", plain_keys=plain_keys):
+        misread = found.colon if colon_only else found.colon or found.split
+        line = f"{found.name}={found.value}"
+        if misread and _line_has_plaintext_secret(line, plain_keys=plain_keys):
             names.append(found.name)
     return names
 

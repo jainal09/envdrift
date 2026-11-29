@@ -9,6 +9,7 @@ tests/integration/test_dotenvx_plain_keys_e2e.py.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -245,15 +246,39 @@ def test_push_refuses_next_line_colon_ciphertext_with_plaintext_in_its_quotes(
     assert not (git_repo / ".env.production").exists()
 
 
-def test_encrypt_encrypts_a_name_whose_equals_is_on_the_next_line(
-    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+# Files dotenvx reads in full, so encrypt must run it: the file, what dotenvx loads from it, and the
+# lines it leaves as they are. A name ends at its first colon, and an ``=`` on the line after a bare
+# name is that name's (#1104).
+_READ_IN_FULL = [
+    pytest.param(
+        f"API_KEY={_API_KEY}\nNOTE : context: hello\na:b: c\n",
+        {"API_KEY": _API_KEY},
+        ["NOTE : context: hello\n", "a:b: c\n"],
+        id="no-assignment-past-the-first-colon",
+    ),
+    pytest.param(
+        f"API_KEY={_API_KEY}\nKEY\n=secretvalue1\n",
+        {"API_KEY": _API_KEY, "KEY": "secretvalue1"},
+        [],
+        id="equals-on-the-line-after-the-name",
+    ),
+]
+
+
+@pytest.mark.parametrize(("content", "loaded", "kept"), _READ_IN_FULL)
+def test_encrypt_encrypts_each_value_dotenvx_reads(
+    git_repo: Path,
+    integration_pythonpath: str,
+    envdrift_cmd: list[str],
+    content: str,
+    loaded: dict[str, str],
+    kept: list[str],
 ) -> None:
-    """dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``; encrypt refused it (#1104)."""
+    """encrypt refused these files, though dotenvx encrypts every value it loads from them."""
     env_file = git_repo / ".env"
-    env_file.write_text(f"API_KEY={_API_KEY}\nKEY\n=secretvalue1\n", encoding="utf-8")
-    # Premise: dotenvx loads it as one assignment.
-    got = _dotenvx("get", "KEY", "-f", ".env", cwd=git_repo)
-    assert got.stdout.strip() == "secretvalue1"
+    env_file.write_text(content, encoding="utf-8")
+    # Premise: what dotenvx loads from the file.
+    assert json.loads(_dotenvx("get", "-f", ".env", cwd=git_repo).stdout) == loaded
 
     result = _run_envdrift(
         ["encrypt", ".env"],
@@ -265,32 +290,9 @@ def test_encrypt_encrypts_a_name_whose_equals_is_on_the_next_line(
     output = _flat(result)
     assert result.returncode == 0, output
     text = env_file.read_text(encoding="utf-8")
-    assert "KEY=encrypted:" in text
-    assert "secretvalue1" not in text and _API_KEY not in text
-
-
-def test_encrypt_reads_no_assignment_past_the_first_colon(
-    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
-) -> None:
-    """``NOTE : a: b`` and ``a:b: c`` are no assignments to dotenvx; encrypt refused the file."""
-    env_file = git_repo / ".env"
-    env_file.write_text(f"API_KEY={_API_KEY}\nNOTE : context: hello\na:b: c\n", encoding="utf-8")
-    # Premise: dotenvx loads API_KEY alone.
-    got = _dotenvx("get", "-f", ".env", cwd=git_repo)
-    assert got.stdout.strip() == '{"API_KEY":"' + _API_KEY + '"}'
-
-    result = _run_envdrift(
-        ["encrypt", ".env"],
-        cwd=git_repo,
-        integration_pythonpath=integration_pythonpath,
-        envdrift_cmd=envdrift_cmd,
-    )
-
-    output = _flat(result)
-    assert result.returncode == 0, output
-    text = env_file.read_text(encoding="utf-8")
-    assert "API_KEY=" in text and _API_KEY not in text
-    assert "NOTE : context: hello\n" in text and "a:b: c\n" in text
+    assert all(f"{name}=encrypted:" in text for name in loaded)
+    assert not any(value in text for value in loaded.values())
+    assert all(line in text for line in kept)
 
 
 # dotenvx reads past a UTF-8 byte order mark, skips a colon line under a name it cannot read,
