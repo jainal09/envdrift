@@ -64,7 +64,7 @@ Machine-readable modes keep their documented stdout contracts. In particular,
 error documents on stdout rather than replacing them with human diagnostics.
 
 The `[OK]`, `[ERROR]` and `[WARN]` messages, the human output of `diff`,
-`encrypt`, `decrypt`, `guard`, `hook`, `sync`, `pull`, `lock`, `push`,
+`encrypt`, `decrypt`, `guard`, `hook`, `init`, `sync`, `pull`, `lock`, `push`,
 `pull-partial`, `vault-push`, `vault-pull`, `agent` and `install`, and `validate`'s report
 show paths, variable and secret names, values and error messages exactly as they are: square
 brackets and backslashes in them are never read as terminal styling, so
