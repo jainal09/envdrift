@@ -2023,7 +2023,7 @@ class TestVaultVerification:
         """Ensure vault verification only exposes the vault key to dotenvx."""
 
         env_file = tmp_path / ".env.production"
-        env_file.write_text("SECRET=encrypted")
+        env_file.write_text("SECRET=encrypted:abc")
 
         secret_value = SimpleNamespace(value="DOTENV_PRIVATE_KEY_PRODUCTION=vault-key")
 
@@ -2059,12 +2059,12 @@ class TestVaultVerification:
 
         captured: dict = {}
 
-        def fake_decrypt(self, env_path, env_keys_file=None, env=None, cwd=None):
+        def fake_check(self, env_path, env_keys_file=None, env=None, cwd=None):
             """
-            Record the decrypt call arguments for tests and assert the supplied env_path exists and is located in the provided cwd.
+            Record the check's arguments and assert the supplied env_path exists and is located in the provided cwd.
 
             Parameters:
-                env_path (Path): Path to the environment file passed to the fake decrypt.
+                env_path (Path): Path to the environment file passed to the fake check.
                 env_keys_file (Path | None): Optional path to the keys file (captured but not validated).
                 env (dict | None): Optional environment mapping passed to the call (captured for inspection).
                 cwd (Path | None): Expected working directory; the function asserts env_path.parent == cwd.
@@ -2078,10 +2078,11 @@ class TestVaultVerification:
 
             assert env_path.exists()
             assert env_path.parent == cwd
+            return 1  # one encrypted value decrypted
 
         monkeypatch.setattr(
-            "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-            fake_decrypt,
+            "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+            fake_check,
         )
 
         result = _verify_decryption_with_vault(
@@ -2165,7 +2166,7 @@ class TestVaultVerification:
         """Vault verification failure should guide restoring encrypted file and keys."""
 
         env_file = tmp_path / ".env.production"
-        env_file.write_text("SECRET=encrypted")
+        env_file.write_text("SECRET=encrypted:abc")
         config_path = tmp_path / config_filename if config_filename else None
 
         secret_value = SimpleNamespace(value="DOTENV_PRIVATE_KEY_PRODUCTION=vault-key")
@@ -2197,7 +2198,7 @@ class TestVaultVerification:
             lambda self: True,
         )
         monkeypatch.setattr(
-            "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
+            "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
             lambda *_, **__: (_ for _ in ()).throw(DotenvxError("bad key")),
         )
 
@@ -2230,7 +2231,7 @@ class TestVaultVerification:
     def test_verify_vault_gcp_passes_project_id(self, monkeypatch, tmp_path: Path):
         """GCP provider should pass project_id through to the vault client."""
         env_file = tmp_path / ".env.production"
-        env_file.write_text("SECRET=encrypted")
+        env_file.write_text("SECRET=encrypted:abc")
 
         secret_value = SimpleNamespace(value="DOTENV_PRIVATE_KEY_PRODUCTION=vault-key")
         captured: dict[str, Any] = {}
@@ -2253,8 +2254,8 @@ class TestVaultVerification:
             lambda self: True,
         )
         monkeypatch.setattr(
-            "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-            lambda *_, **__: None,
+            "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+            lambda *_, **__: 1,  # one encrypted value decrypted
         )
 
         result = _verify_decryption_with_vault(
@@ -2279,7 +2280,7 @@ class TestVaultVerification:
         """
 
         env_file = tmp_path / ".env"
-        env_file.write_text("SECRET=encrypted")
+        env_file.write_text("SECRET=encrypted:abc")
 
         class DummyVault:
             def ensure_authenticated(self) -> None:
@@ -2298,18 +2299,19 @@ class TestVaultVerification:
                 """Report dotenvx as installed."""
                 return True
 
-            def decrypt(
+            def check_decryption(
                 self,
                 env_path: Path,
                 env_keys_file: object = None,
                 env: dict[str, str] | None = None,
                 cwd: object = None,
-            ) -> None:
+            ) -> int:
                 """Record the suffix-less key var and cwd the verify passes in."""
                 assert env is not None
                 captured["env_var"] = env.get("DOTENV_PRIVATE_KEY")
                 captured["cwd"] = cwd
                 assert env_path.exists()
+                return 1  # one encrypted value decrypted
 
         monkeypatch.setattr("envdrift.vault.get_vault_client", lambda *_, **__: DummyVault())
         monkeypatch.setattr(

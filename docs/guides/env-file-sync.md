@@ -530,6 +530,10 @@ Exit `0` if the vault key can decrypt the file, `1` if it can't — with repair 
    `--vault-url` / `--region` / `--project-id` when you passed them)
 3. `envdrift encrypt .env.production`
 
+A file with no encrypted value (plaintext, or decrypted locally) gives the vault
+key nothing to decrypt, so the check exits `1` and says the key could not be
+verified, rather than reporting the keys in sync.
+
 See [`decrypt`](../cli/decrypt.md) for the full verify-vault behavior.
 
 ## CI/CD integration

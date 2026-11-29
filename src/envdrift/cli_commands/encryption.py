@@ -749,7 +749,9 @@ def _verify_decryption_with_vault(
         config_path (Path | None): Resolved TOML config path to preserve in the repair hint when known.
 
     Returns:
-        bool: `True` if the vault key successfully decrypts a temporary copy of `env_file`, `False` otherwise.
+        bool: `True` if the vault key decrypts every encrypted value of a temporary copy of
+        `env_file`, `False` otherwise, including when the file holds no encrypted value: then no
+        key was tested (#1023).
     """
     import os
     import shutil
@@ -858,12 +860,24 @@ def _verify_decryption_with_vault(
             shutil.copyfile(env_file, tmp_path)
 
             try:
-                dotenvx.decrypt(
+                # Decrypts the ciphertexts and discards them: nothing is written or
+                # evaluated, and the count says whether any key was tested at all.
+                decrypted = dotenvx.check_decryption(
                     tmp_path,
                     env_keys_file=None,
                     env=dotenvx_env,
                     cwd=temp_dir_path,
                 )
+                if not decrypted:
+                    # Nothing to decrypt tests no key: a plaintext file, or one that
+                    # dotenvx decrypted and that keeps its public-key header, passed
+                    # with any vault value at all (#1023).
+                    print_error(
+                        f"✗ {env_file} holds no encrypted value, so the vault key could "
+                        "not be verified. Encrypt the file, or run --verify-vault on the "
+                        "encrypted version of it."
+                    )
+                    return False
                 print_success("✓ Vault key can decrypt this file - keys are in sync!")
                 return True
             except DotenvxError as e:

@@ -200,7 +200,7 @@ def test_verify_vault_failure_names_the_real_file_and_keeps_dotenvx_s_message(
         raise DotenvxError(failure)
 
     monkeypatch.setattr(DotenvxWrapper, "is_installed", lambda _self: True)
-    monkeypatch.setattr(DotenvxWrapper, "decrypt", refuse)
+    monkeypatch.setattr(DotenvxWrapper, "check_decryption", refuse)
     _use_vault(monkeypatch, {"app-key": "DOTENV_PRIVATE_KEY_PRODUCTION=" + "b" * 64})
     shown = Path("svc[bold]") / ".env.production"
 

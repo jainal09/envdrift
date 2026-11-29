@@ -154,16 +154,16 @@ def test_verify_vault_temp_copy_is_byte_exact(
     from envdrift.integrations.dotenvx import DotenvxWrapper
 
     captured: dict[str, bytes] = {}
-    real_decrypt = DotenvxWrapper.decrypt
+    real_check = DotenvxWrapper.check_decryption
 
-    def capturing_decrypt(self, env_file, **kwargs):
+    def capturing_check(self, env_file, **kwargs):
         # Pass-through spy: snapshot the temp copy's bytes, then run the REAL
-        # dotenvx decrypt unchanged. The temp dir is deleted when verify
+        # dotenvx check unchanged. The temp dir is deleted when verify
         # returns, so this is the only point the copy is observable.
         captured["copy"] = Path(env_file).read_bytes()
-        return real_decrypt(self, env_file, **kwargs)
+        return real_check(self, env_file, **kwargs)
 
-    monkeypatch.setattr(DotenvxWrapper, "decrypt", capturing_decrypt)
+    monkeypatch.setattr(DotenvxWrapper, "check_decryption", capturing_check)
 
     try:
         verified = _verify_decryption_with_vault(

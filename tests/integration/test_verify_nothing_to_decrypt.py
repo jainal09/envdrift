@@ -4,7 +4,7 @@ When a file holds no ``encrypted:`` value, dotenvx has nothing to decrypt and ex
 so ``decrypt --verify-vault`` (#1023) and ``sync --check-decryption`` (#1024) reported
 success without ever using the key. These run the real dotenvx binary, and
 ``--verify-vault`` runs against the live HashiCorp Vault container. Each test asserts
-the right verdict, and is an expected failure until its issue is fixed.
+the right verdict.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,13 +33,6 @@ pytestmark = [
 ]
 
 PRODUCTION = "DOTENV_PRIVATE_KEY_PRODUCTION"
-
-
-class _KnownFalsePassError(AssertionError):
-    """The false verdict its issue reports: only this one makes a test an expected failure.
-
-    A Vault, CLI or setup failure is still a real failure, never mistaken for the bug.
-    """
 
 
 @dataclass
@@ -72,16 +66,11 @@ def vault_cli(
 
 @pytest.mark.vault
 @pytest.mark.skipif(importlib.util.find_spec("hvac") is None, reason="hvac not installed")
-@pytest.mark.xfail(
-    strict=False,
-    raises=_KnownFalsePassError,
-    reason="verify-vault passes a file with no encrypted value (see #1023)",
-)
 @pytest.mark.parametrize("header", [False, True], ids=["plaintext", "decrypted-dotenvx-file"])
 def test_verify_vault_fails_a_file_with_no_encrypted_value(
     vault_cli: _VaultCli, work_dir: Path, header: bool
 ) -> None:
-    """The vault's key was never used, so the check must not say the keys are in sync.
+    """The vault's key was never used, so the check must not say the keys are in sync (#1023).
 
     A file that dotenvx decrypted keeps its ``DOTENV_PUBLIC_KEY_PRODUCTION`` header,
     so it still looks like a dotenvx file. The vault holds the key of another pair,
@@ -92,7 +81,8 @@ def test_verify_vault_fails_a_file_with_no_encrypted_value(
     (_, public), (other_private, _) = DOTENVX_KEY_PAIRS[0], DOTENVX_KEY_PAIRS[1]
     lines = [f'DOTENV_PUBLIC_KEY_PRODUCTION="{public}"'] if header else []
     (work_dir / ".env.production").write_text("\n".join([*lines, "API_TOKEN=value", ""]))
-    path = f"test/verify-nothing-to-decrypt-{'header' if header else 'plain'}"
+    kind = "header" if header else "plain"
+    path = f"test/verify-nothing-to-decrypt-{kind}-{uuid.uuid4().hex[:12]}"
     kv = vault_cli.client.secrets.kv.v2
     kv.create_or_update_secret(
         path=path, secret={"value": f"{PRODUCTION}={other_private}"}, mount_point="secret"
@@ -104,8 +94,6 @@ def test_verify_vault_fails_a_file_with_no_encrypted_value(
             kv.delete_metadata_and_all_versions(path=path, mount_point="secret")
 
     output = " ".join((result.stdout + result.stderr).split())
-    if "keys are in sync" in output and result.returncode == 0:
-        raise _KnownFalsePassError(output)
     assert "keys are in sync" not in output, output
     assert result.returncode == 1, output
     assert "no encrypted value" in output.lower(), output
