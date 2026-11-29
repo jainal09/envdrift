@@ -72,15 +72,93 @@ class TestInjectHookBlock:
         assert updated is True
         assert new_content.startswith("# >>> envdrift hook: pre-commit")
 
-    def test_appends_when_missing_trailing_newline(self):
+    def test_keeps_a_last_line_without_newline(self):
         content = "#!/bin/sh\n\necho ok"
         new_content, updated = hook_check._inject_hook_block(
             content, hook_check._PRE_COMMIT_HOOK_LINES
         )
 
         assert updated is True
-        assert new_content.endswith("\n")
-        assert "# >>> envdrift hook: pre-commit" in new_content
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        assert new_content == "#!/bin/sh\n" + block + "\necho ok"
+
+    def test_goes_before_a_final_exec(self):
+        """Appended after an ``exec``, the block never ran, yet counted as installed (#940)."""
+        content = '#!/usr/bin/env bash\nexec true "$@"\n'
+        new_content, updated = hook_check._inject_hook_block(
+            content, hook_check._PRE_COMMIT_HOOK_LINES
+        )
+
+        assert updated is True
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        assert new_content == "#!/usr/bin/env bash\n" + block + 'exec true "$@"\n'
+
+    def test_moves_a_block_an_older_envdrift_appended(self):
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        content = '#!/bin/sh\nexec true "$@"\n' + block
+
+        new_content, updated = hook_check._inject_hook_block(
+            content, hook_check._PRE_COMMIT_HOOK_LINES
+        )
+
+        assert updated is True
+        assert new_content == "#!/bin/sh\n" + block + 'exec true "$@"\n'
+
+    def test_a_block_after_comments_already_runs_first(self):
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        content = "#!/bin/sh\n# a hook\n\n" + block + "exec true\n"
+
+        assert hook_check._inject_hook_block(content, hook_check._PRE_COMMIT_HOOK_LINES) == (
+            content,
+            False,
+        )
+
+    def test_a_shebang_without_newline_gets_one(self):
+        new_content, _ = hook_check._inject_hook_block(
+            "#!/bin/sh", hook_check._PRE_COMMIT_HOOK_LINES
+        )
+
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        assert new_content == "#!/bin/sh\n" + block
+
+    @pytest.mark.parametrize(
+        "first_line",
+        ["#!/usr/bin/env python3", "#!/usr/bin/node", "#!/usr/bin/env -S perl -w"],
+    )
+    def test_refuses_a_hook_that_is_not_a_shell_script(self, first_line: str):
+        """A shell block in a Python hook is a SyntaxError that refuses every commit."""
+        with pytest.raises(hook_check.HookScriptError, match="not a shell"):
+            hook_check._inject_hook_block(
+                f"{first_line}\nprint(1)\n", hook_check._PRE_COMMIT_HOOK_LINES
+            )
+
+    @pytest.mark.parametrize(
+        "first_line",
+        ["#!/bin/sh", "#!/bin/bash -e", "#!/usr/bin/env bash", "#!/usr/bin/env -S zsh -f", "#!"],
+    )
+    def test_accepts_every_shell(self, first_line: str):
+        new_content, updated = hook_check._inject_hook_block(
+            f"{first_line}\necho ok\n", hook_check._PRE_COMMIT_HOOK_LINES
+        )
+
+        assert updated is True
+        assert new_content.startswith(f"{first_line}\n# >>> envdrift hook: pre-commit\n")
+
+    def test_accepts_a_hook_without_a_shebang(self):
+        """git runs such a hook with sh."""
+        new_content, updated = hook_check._inject_hook_block(
+            "echo ok\n", hook_check._PRE_COMMIT_HOOK_LINES
+        )
+
+        assert updated is True
+        assert new_content.startswith("# >>> envdrift hook: pre-commit\n")
+        assert new_content.endswith("echo ok\n")
+
+    def test_refuses_a_block_without_its_end(self):
+        content = "#!/bin/sh\necho ok\n# >>> envdrift hook: pre-commit\necho half\n"
+
+        with pytest.raises(hook_check.HookScriptError, match="cannot tell where its checks end"):
+            hook_check._inject_hook_block(content, hook_check._PRE_COMMIT_HOOK_LINES)
 
 
 class TestEnsureHookFile:
@@ -286,13 +364,53 @@ class TestCheckDirectHooks:
     def test_detects_envdrift_hooks(self, tmp_path: Path):
         hooks_dir = tmp_path / "hooks"
         hooks_dir.mkdir()
-        _write_hook(hooks_dir / "pre-commit", "#!/bin/sh\nenvdrift encrypt --check\n")
-        _write_hook(hooks_dir / "pre-push", "#!/bin/sh\nenvdrift lock --check\n")
+        pre_commit = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        pre_push = hook_check._format_hook_block(hook_check._PRE_PUSH_HOOK_LINES)
+        _write_hook(hooks_dir / "pre-commit", f"#!/bin/sh\n# user hook\n{pre_commit}exec true\n")
+        _write_hook(hooks_dir / "pre-push", f"#!/usr/bin/env bash\n\n{pre_push}")
 
         result = check_direct_hooks(hooks_dir)
 
         assert result["pre-commit"] is True
         assert result["pre-push"] is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            # Mentioning envdrift is not running its checks.
+            "#!/bin/sh\nenvdrift encrypt --check\n",
+            # The checks after an exec never run (#940).
+            '#!/usr/bin/env bash\nexec true "$@"\n{block}',
+            # Nor after the pre-commit framework's if/exec/fi.
+            "#!/usr/bin/env bash\nif true; then\n    exec true\nfi\n{block}",
+            # A Python hook cannot run shell lines.
+            "#!/usr/bin/env python3\n{block}",
+            # The block without its end line.
+            "#!/bin/sh\n# >>> envdrift hook: pre-commit\n",
+        ],
+        ids=["mentions-envdrift", "after-exec", "after-if-exec", "python", "no-end-line"],
+    )
+    def test_checks_that_cannot_run_are_not_installed(self, tmp_path: Path, content: str):
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        _write_hook(hooks_dir / "pre-commit", content.format(block=block))
+
+        assert check_direct_hooks(hooks_dir)["pre-commit"] is False
+
+    def test_the_error_says_why_each_hook_does_not_count(self, tmp_path: Path):
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        _write_hook(hooks_dir / "pre-commit", f"#!/bin/sh\nexec true\n{block}")
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path, auto_fix=False)
+
+        assert errors == [
+            f"Missing envdrift git hook(s) in {hooks_dir.resolve()}: pre-commit (envdrift's "
+            "checks come after commands that can end the hook before them), pre-push (not found)"
+        ]
 
     def test_missing_envdrift_hooks(self, tmp_path: Path):
         hooks_dir = tmp_path / "hooks"
@@ -313,7 +431,8 @@ class TestCheckDirectHooks:
         hooks_dir = tmp_path / "hooks"
         hooks_dir.mkdir()
         hook_path = hooks_dir / "pre-commit"
-        hook_path.write_text("#!/bin/sh\nenvdrift encrypt --check\n")
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        hook_path.write_text(f"#!/bin/sh\n{block}")
         hook_path.chmod(0o600)
 
         result = check_direct_hooks(hooks_dir)
@@ -436,6 +555,22 @@ class TestEnsureGitHookSetup:
 
         assert errors
         assert "failed to update git hooks" in errors[0].lower()
+
+    def test_direct_refuses_a_hook_it_cannot_run_in(self, tmp_path: Path):
+        """Fail loudly instead of counting a Python hook as installed (#940)."""
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        original = "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n"
+        _write_hook(hooks_dir / "pre-commit", original)
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path)
+
+        hook = hooks_dir.resolve() / "pre-commit"
+        assert len(errors) == 1
+        assert errors[0].startswith(f"Failed to update git hooks in {hooks_dir.resolve()}: ")
+        assert f"{hook}: it runs with python3, not a shell" in errors[0]
+        assert (hooks_dir / "pre-commit").read_text() == original
 
     def test_direct_missing_hooks_without_autofix(self, tmp_path: Path):
         hooks_dir = tmp_path / ".git" / "hooks"

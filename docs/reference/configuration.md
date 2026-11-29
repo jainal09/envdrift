@@ -399,6 +399,16 @@ method = "direct git hook"
 The installed pre-commit enforcement runs `envdrift guard --staged --native-only --ci`,
 so custom `[vault.sync].mappings.env_file` names are checked before commit.
 
+With `method = "direct git hook"`, envdrift puts its checks in the `pre-commit` and
+`pre-push` hooks of the repository (`.git/hooks`, or the `core.hooksPath` folder). In
+an existing hook they go right after the `#!` line, before the hook's own commands, so
+they run even when the hook ends in an `exec`, as the pre-commit framework's hook does.
+A block of envdrift checks further down the hook, where an older envdrift appended it,
+is moved up. A hook counts as installed only when envdrift's checks come before every
+command in it: one that only mentions envdrift does not. When the existing hook is not
+a shell script (a Python hook, say), envdrift adds nothing to it and the command exits 1:
+run that program from a shell hook, or use `method = "precommit.yaml"`.
+
 ### [partial_encryption] — Partial Encryption Settings
 
 Configuration for the partial encryption feature. Two modes are supported — see the

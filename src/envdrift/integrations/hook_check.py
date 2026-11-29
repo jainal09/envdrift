@@ -35,6 +35,9 @@ _DIRECT_METHODS = {
     "git hooks",
 }
 _ENVDRIFT_HOOK_MARKER = "# >>> envdrift hook"
+# The programs that run envdrift's block as it is written, in POSIX shell syntax. git runs a
+# hook that has no ``#!`` line with sh.
+_SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh", "mksh", "zsh"})
 _PRE_COMMIT_HOOK_LINES = [
     "# >>> envdrift hook: pre-commit",
     "if ! command -v envdrift >/dev/null 2>&1; then",
@@ -67,6 +70,15 @@ _PRE_PUSH_HOOK_LINES = [
     "fi",
     "# <<< envdrift hook: pre-push",
 ]
+_HOOK_BLOCKS = {"pre-commit": _PRE_COMMIT_HOOK_LINES, "pre-push": _PRE_PUSH_HOOK_LINES}
+
+
+class HookScriptError(OSError):
+    """A git hook that envdrift cannot put its checks in where they would run.
+
+    An OSError, so ``ensure_git_hook_setup``, which stops on a hook it cannot write,
+    stops on this too instead of counting the hook as installed (#940).
+    """
 
 
 def normalize_hook_method(value: str | None) -> str | None:
@@ -97,29 +109,93 @@ def _format_hook_block(lines: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _inject_hook_block(content: str, block_lines: list[str]) -> tuple[str, bool]:
-    if _ENVDRIFT_HOOK_MARKER in content:
-        return content, False
+def _program_name(word: str) -> str:
+    """The file name of the program ``word`` names, without a Windows ``.exe``."""
+    name = word.replace("\\", "/").rsplit("/", 1)[-1]
+    return name[:-4] if name.lower().endswith(".exe") else name
 
+
+def _hook_interpreter(first_line: str) -> str | None:
+    """The program a hook's first line, ``#!...``, runs it with; None when it names none.
+
+    For ``#!/usr/bin/env bash`` that is the program env runs (``bash``), past env's own
+    options (``-S``) and variable assignments.
+    """
+    if not first_line.startswith("#!"):
+        return None
+    words = first_line[2:].split()
+    if words and _program_name(words[0]) == "env":
+        words = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
+    return _program_name(words[0]) if words else None
+
+
+def _non_shell_interpreter(lines: list[str]) -> str | None:
+    """The program the hook ``lines`` runs with when it is not a shell, else None."""
+    interpreter = _hook_interpreter(lines[0]) if lines else None
+    return None if interpreter is None or interpreter in _SHELLS else interpreter
+
+
+def _block_span(lines: list[str], block_lines: list[str]) -> tuple[int, int | None] | None:
+    """Where envdrift's block is in the hook ``lines``: the index of its first and last line.
+
+    None when the block is not there; the last is None when its end line is missing.
+    """
+    begin, end = block_lines[0], block_lines[-1]
+    for start, line in enumerate(lines):
+        if line.strip() == begin:
+            stop = next((i for i in range(start + 1, len(lines)) if lines[i].strip() == end), None)
+            return start, stop
+    return None
+
+
+def _runs_first(lines: list[str], start: int) -> bool:
+    """Whether only the ``#!`` line, comments and blank lines come before line ``start``.
+
+    Then no command of the hook (an ``exec``, an ``exit``, a sourced script that exits)
+    can end it before that line runs.
+    """
+    return all(not line.strip() or line.lstrip().startswith("#") for line in lines[:start])
+
+
+def _inject_hook_block(content: str, block_lines: list[str]) -> tuple[str, bool]:
+    """``content``, the text of a hook, with envdrift's block where it runs, and whether it changed.
+
+    The block goes right after the ``#!`` line, before every command of the hook. Appended
+    after them, it never ran in a hook that ended first: in an ``exec``, as the pre-commit
+    framework's hook does, in an ``exit``, or in a sourced script that exits (#940). A block
+    that an older envdrift appended there is moved up.
+
+    Raises:
+        HookScriptError: the hook is not run with a shell, or its envdrift block has no end.
+    """
     block = _format_hook_block(block_lines)
     if not content:
         return block, True
-
     lines = content.splitlines(keepends=True)
-    last_nonempty = None
-    for idx in range(len(lines) - 1, -1, -1):
-        if lines[idx].strip():
-            last_nonempty = idx
-            break
-
-    if last_nonempty is not None and lines[last_nonempty].strip() == "exit 0":
-        new_lines = [*lines[:last_nonempty], block, *lines[last_nonempty:]]
-        return "".join(new_lines), True
-
-    if content.endswith("\n"):
-        return content + block, True
-
-    return content + "\n" + block, True
+    interpreter = _non_shell_interpreter(lines)
+    if interpreter is not None:
+        raise HookScriptError(
+            f"it runs with {interpreter}, not a shell, so envdrift cannot add its checks, "
+            "which are shell commands, to it. Run that program from a shell hook, or set "
+            'git_hook_check.method to "precommit.yaml".'
+        )
+    span = _block_span(lines, block_lines)
+    if span is not None:
+        start, stop = span
+        if stop is None:
+            raise HookScriptError(
+                f"it has the line '{block_lines[0]}' but no '{block_lines[-1]}' after it, "
+                "so envdrift cannot tell where its checks end. Delete that line and run "
+                "envdrift again."
+            )
+        if _runs_first(lines, start):
+            return content, False
+        del lines[start : stop + 1]
+    head = 1 if lines and lines[0].startswith("#!") else 0
+    if head and not lines[0].endswith(("\n", "\r")):
+        lines[0] += "\n"
+    lines.insert(head, block)
+    return "".join(lines), True
 
 
 def _ensure_hook_file(path: Path, block_lines: list[str]) -> bool:
@@ -132,7 +208,10 @@ def _ensure_hook_file(path: Path, block_lines: list[str]) -> bool:
         # by another tool with non-UTF-8 bytes (e.g. a cp1252 0xE9) round-trip
         # byte-exactly instead of raising UnicodeDecodeError.
         content = path.read_text(encoding="utf-8", errors="surrogateescape")
-        new_content, updated = _inject_hook_block(content, block_lines)
+        try:
+            new_content, updated = _inject_hook_block(content, block_lines)
+        except HookScriptError as exc:
+            raise HookScriptError(f"{path}: {exc}") from None
     else:
         new_content = "#!/bin/sh\n\n" + _format_hook_block(block_lines)
         updated = True
@@ -280,26 +359,49 @@ def _resolve_commondir(git_dir: Path, commondir_file: Path) -> Path | None:
     return common_dir
 
 
-def _hook_contains_envdrift(hook_path: Path) -> bool:
+def _hook_problem(hook_path: Path, block_lines: list[str]) -> str | None:
+    """Why envdrift's checks do not run in the git hook ``hook_path``; None when they do.
+
+    They run when the hook is an executable shell script whose envdrift block comes before
+    every command in it. A hook that only mentions envdrift does not count, nor one whose
+    block comes after a command that can end the hook first, such as an ``exec`` (#940).
+    """
+    if not hook_path.is_file():
+        return "not found"
+    if not os.access(hook_path, os.X_OK):
+        return "not executable"
     try:
-        content = hook_path.read_text(errors="ignore")
-    except OSError:
-        return False
-    return "envdrift" in content
+        lines = hook_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError as exc:
+        return f"cannot be read: {exc.strerror or exc}"
+    interpreter = _non_shell_interpreter(lines)
+    if interpreter is not None:
+        return f"it runs with {interpreter}, not a shell"
+    span = _block_span(lines, block_lines)
+    if span is None or span[1] is None:
+        return "envdrift's checks are not in it"
+    if not _runs_first(lines, span[0]):
+        return "envdrift's checks come after commands that can end the hook before them"
+    return None
+
+
+def _direct_hook_problems(hooks_dir: Path | None) -> dict[str, str]:
+    """Why envdrift's checks do not run, by the name of each hook in ``hooks_dir`` concerned."""
+    problems: dict[str, str] = {}
+    for hook_name, block_lines in _HOOK_BLOCKS.items():
+        if not hooks_dir or not hooks_dir.exists():
+            problems[hook_name] = "not found"
+            continue
+        problem = _hook_problem(hooks_dir / hook_name, block_lines)
+        if problem is not None:
+            problems[hook_name] = problem
+    return problems
 
 
 def check_direct_hooks(hooks_dir: Path | None) -> dict[str, bool]:
-    """Check direct git hook scripts for envdrift usage."""
-    hook_status = {"pre-commit": False, "pre-push": False}
-    if not hooks_dir or not hooks_dir.exists():
-        return hook_status
-
-    for hook_name in hook_status:
-        hook_path = hooks_dir / hook_name
-        if hook_path.is_file() and os.access(hook_path, os.X_OK):
-            hook_status[hook_name] = _hook_contains_envdrift(hook_path)
-
-    return hook_status
+    """Whether envdrift's checks run in each direct git hook (``_hook_problem``)."""
+    problems = _direct_hook_problems(hooks_dir)
+    return {hook_name: hook_name not in problems for hook_name in _HOOK_BLOCKS}
 
 
 def check_precommit_hooks(
@@ -387,10 +489,9 @@ def ensure_git_hook_setup(
         except OSError as e:
             return [f"Failed to update git hooks in {hooks_dir}: {e}"]
 
-    installed = check_direct_hooks(hooks_dir)
-    missing = [hook_name for hook_name, ok in installed.items() if not ok]
-    if missing:
-        hooks_list = ", ".join(missing)
+    problems = _direct_hook_problems(hooks_dir)
+    if problems:
+        hooks_list = ", ".join(f"{name} ({problem})" for name, problem in problems.items())
         return [f"Missing envdrift git hook(s) in {hooks_dir}: {hooks_list}"]
 
     return []

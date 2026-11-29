@@ -44,21 +44,22 @@ class TestResolvePrecommitConfigPathAbsolute:
 
 
 class TestInjectHookBlockNewlineEnding:
-    """Cover the content-ends-with-newline append branch (line 129)."""
+    """Cover the insertion right after the ``#!`` line."""
 
-    def test_appends_block_when_content_ends_with_newline_no_exit(self):
+    def test_inserts_block_right_after_the_shebang(self):
         content = "#!/bin/sh\n\necho hello\n"
         new_content, updated = hook_check._inject_hook_block(
             content, hook_check._PRE_COMMIT_HOOK_LINES
         )
 
         assert updated is True
-        # No "exit 0" present, content already ends with newline, so the block
-        # is appended directly with no extra inserted newline.
-        assert new_content == content + hook_check._format_hook_block(
-            hook_check._PRE_COMMIT_HOOK_LINES
+        # Before every command of the hook, which could end it first (#940).
+        assert (
+            new_content
+            == "#!/bin/sh\n"
+            + hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+            + "\necho hello\n"
         )
-        assert "# >>> envdrift hook: pre-commit" in new_content
 
 
 class TestEnsureHookFileExisting:
@@ -259,19 +260,21 @@ class TestResolveCommondir:
         assert result == (git_dir / "../..").resolve()
 
 
-class TestHookContainsEnvdriftOSError:
-    """Cover the OSError-on-read branch (lines 283-284)."""
+class TestHookProblemOSError:
+    """Cover the OSError-on-read branch of _hook_problem."""
 
-    def test_unreadable_hook_returns_false(self, monkeypatch, tmp_path: Path):
+    def test_unreadable_hook_is_not_installed(self, monkeypatch, tmp_path: Path):
         hook_path = tmp_path / "pre-commit"
         hook_path.write_text("envdrift encrypt --check\n")
+        hook_path.chmod(0o755)
 
         def boom(self, *a, **k):
             raise OSError("permission denied")
 
         monkeypatch.setattr(Path, "read_text", boom)
 
-        assert hook_check._hook_contains_envdrift(hook_path) is False
+        problem = hook_check._hook_problem(hook_path, hook_check._PRE_COMMIT_HOOK_LINES)
+        assert problem == "cannot be read: permission denied"
 
 
 class TestCheckDirectHooksMissingDir:
