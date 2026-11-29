@@ -80,6 +80,12 @@ you paste it. A word that needs quotes gets them: single quotes on Linux and mac
 path that starts with `-` gets a leading `./` (`.\` on Windows), so the command does not
 read it as an option.
 
+No command fails on a character its output cannot encode. Linux lets a file name hold a
+byte that is not UTF-8, such as `caf\xe9` (`café` in Latin-1). In a UTF-8 locale such a
+byte is printed as its escape, `caf\udce9/.env`, and the command still reports its real
+result and exit code; the C and C.UTF-8 locales write the byte back as it is. A suggested
+command that names such a path shows the escape too, so type that name yourself.
+
 ## Quick Examples
 
 ```bash

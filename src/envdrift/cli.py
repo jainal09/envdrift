@@ -26,25 +26,45 @@ from envdrift.cli_commands.version import version as version_cmd
 
 
 def _force_utf8_output() -> None:
-    """Make stdout/stderr UTF-8 so the CLI never crashes on Windows.
+    """Make stdout/stderr write every character, so the CLI never crashes on output.
 
     Windows defaults stdout/stderr to cp1252, which cannot encode the glyphs
     envdrift prints (``→``, ``✓``, ``⚠``, the ``⠋`` progress spinner). When output
     is captured — a pipe, a subprocess, CI — Python raises ``UnicodeEncodeError``
     and the command dies mid-write. Reconfiguring the streams to UTF-8 (with
-    ``errors="replace"`` as a final safety net) fixes that; Linux/macOS, already
-    UTF-8, are untouched.
+    ``errors="replace"`` as a final safety net) fixes that.
+
+    Linux and macOS keep their encoding, see :func:`_escape_unencodable_output`.
     """
     if sys.platform != "win32":
+        _escape_unencodable_output()
         return
-    # Windows-only; the coverage runner is Linux, so this body is unreachable
-    # there. It is really exercised by the Windows job in
-    # cross-platform-integration.yml, hence the pragma rather than a fake test.
-    for stream in (sys.stdout, sys.stderr):  # pragma: no cover
+    # Windows. The unit tests reach this body on any platform by standing in for
+    # it; the Windows job in cross-platform-integration.yml runs it for real.
+    for stream in (sys.stdout, sys.stderr):
         # A captured stream (pytest) may not be a TextIOWrapper; skip those.
         if isinstance(stream, io.TextIOWrapper):
             with contextlib.suppress(ValueError, OSError):
                 stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _escape_unencodable_output() -> None:
+    """Have a stream write a character it cannot encode as its escape, not raise.
+
+    A file name can hold a byte that is not UTF-8, which Python reads as a lone
+    surrogate (``\\udce9``). stdout raises on it in a UTF-8 locale
+    (``errors="strict"``), so printing such a path raised ``UnicodeEncodeError``
+    after the command had done its work: a traceback and exit 1 instead of the
+    command's result (#1017). A strict stream now writes the backslash escape
+    (``caf\\udce9``), as Python's stderr always does. A stream that already
+    writes every such character, as ``surrogateescape`` does (the C and C.UTF-8
+    locales), keeps its handler.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        # A captured stream (pytest) may not be a TextIOWrapper; skip those.
+        if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+            with contextlib.suppress(ValueError, OSError):
+                stream.reconfigure(errors="backslashreplace")
 
 
 _force_utf8_output()
