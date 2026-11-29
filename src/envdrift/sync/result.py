@@ -117,7 +117,10 @@ class SyncResult:
 
     @property
     def schema_skipped(self) -> int:
-        """Number of services --validate-schema validated nothing for (no env file)."""
+        """Number of services --validate-schema validated nothing for, for any reason.
+
+        No schema given, no env file found, or several found: ``schema_skip_reason`` says.
+        """
         return sum(1 for s in self.services if s.schema_skip_reason)
 
     @property
