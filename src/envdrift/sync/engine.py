@@ -607,9 +607,9 @@ class SyncEngine:
         Returns:
             DecryptionTestResult.PASSED if every ciphertext of the copy decrypts.
             DecryptionTestResult.FAILED if decryption fails, the file cannot be
-            read, or an unexpected error occurs.
-            DecryptionTestResult.SKIPPED if no suitable env file exists, the
-            file holds no encrypted value, or ``dotenvx`` is not available.
+            read, ``dotenvx`` cannot be run, or an unexpected error occurs.
+            DecryptionTestResult.SKIPPED if no suitable env file exists, or the
+            file holds no encrypted value.
         """
         from envdrift.integrations.dotenvx import DotenvxWrapper
 
@@ -635,9 +635,13 @@ class SyncEngine:
         if not ciphertext_values(content.replace("\r\n", "\n").replace("\r", "\n")):
             return DecryptionTestResult.SKIPPED
 
+        # sync refuses to start without dotenvx (#473). One that is gone by now (the
+        # binary was removed) tests no key, which is a failed check, never a skip that
+        # let --ci pass a file whose key was never tried (#1089).
         dotenvx = DotenvxWrapper()
         if not dotenvx.is_installed():
-            return DecryptionTestResult.SKIPPED
+            logger.warning("Decryption check for %s failed: dotenvx cannot be found", target_file)
+            return DecryptionTestResult.FAILED
 
         environment = detection.environment or mapping.effective_environment
         return self._verify_decryption_on_copy(
@@ -706,10 +710,11 @@ class SyncEngine:
                         env=child_env,
                         cwd=temp_dir_path,
                     )
-                except DotenvxNotFoundError:
-                    # dotenvx vanished since it was found. Nothing was
-                    # verified — and nothing in the working tree was touched.
-                    return DecryptionTestResult.SKIPPED
+                except DotenvxNotFoundError as exc:
+                    # dotenvx vanished since it was found. Nothing was verified, so
+                    # the check failed (#1089); nothing in the working tree was touched.
+                    logger.warning("Decryption check for %s failed: %s", target_file, exc)
+                    return DecryptionTestResult.FAILED
                 except DotenvxError as exc:
                     logger.debug("Decryption test failed for %s: %s", target_file, exc)
                     return DecryptionTestResult.FAILED

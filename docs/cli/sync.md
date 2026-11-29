@@ -147,7 +147,9 @@ fail `envdrift pull`.
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1
-instead of silently succeeding.
+instead of silently succeeding. A test that cannot run dotenvx once sync has
+started (the binary was removed meanwhile, say) tested no key either, so its
+row says `Decryption: FAILED` and the run exits 1; it is never counted as skipped.
 
 ### `--validate-schema`
 

@@ -8,6 +8,8 @@ runs the CLI against the HashiCorp Vault container and the real dotenvx.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import MagicMock
@@ -349,3 +351,57 @@ def test_a_mapping_whose_key_matches_says_it_needed_nothing(project: Path) -> No
 
     assert result.exit_code == 0, result.output
     assert "= svc (app-key, env: production) - skipped Values match - no update needed" in out
+
+
+# --- #1089: a decryption check that could not run dotenvx fails --------------------------
+
+
+class _VaultThatOutlivesDotenvx(_Vault):
+    """The vault stand-in, which deletes ``binary`` as sync fetches the mapping's key.
+
+    That is after sync checked at start-up that dotenvx is installed, and before it tests
+    the mapping's key with it.
+    """
+
+    def __init__(self, secrets: dict[str, str], binary: Path) -> None:
+        super().__init__(secrets)
+        self.binary = binary
+
+    def get_secret(self, name: str) -> SecretValue:
+        self.binary.unlink(missing_ok=True)
+        return super().get_secret(name)
+
+
+def test_sync_ci_fails_a_decryption_check_that_could_not_run_dotenvx(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #1089 repro: dotenvx was removed mid-run, so the mapping's key was never tested.
+
+    The row read "Decryption: skipped (no encrypted file)", and --ci exited 0. dotenvx is a
+    file on PATH, the only one envdrift can find; it is removed before it would ever run.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    binary = bin_dir / ("dotenvx.exe" if os.name == "nt" else "dotenvx")
+    binary.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    binary.chmod(0o755)
+    path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    others = [d for d in path if shutil.which("dotenvx", path=d) is None]
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), *others]))
+    monkeypatch.setattr("envdrift.integrations.dotenvx.get_dotenvx_path", lambda: binary)
+    vault = _VaultThatOutlivesDotenvx({"app-key": f"{PRODUCTION}={_VAULT_KEY}"}, binary)
+    monkeypatch.setattr("envdrift.vault.get_vault_client", lambda *_a, **_k: vault)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    assert vault.asked == ["app-key"]
+    assert not binary.exists()
+    assert result.exit_code == 1, result.output
+    assert "Decryption: FAILED" in out
+    assert "Decryption Tests: Passed: 0 Failed: 1" in out
+    assert "Sync completed with errors" in out
+    assert "skipped (no encrypted file)" not in out

@@ -337,9 +337,10 @@ class TestDecryptionTestEdgeCases:
         env_file.write_text('DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n')
         return ServiceMapping(secret_name="k", folder_path=tmp_path, environment="production")
 
-    def test_skipped_when_dotenvx_not_installed(
+    def test_failed_when_dotenvx_not_installed(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """No dotenvx tests no key: a failed check, not a skip --ci passes (#1089)."""
         from envdrift.integrations.dotenvx import DotenvxNotFoundError, DotenvxWrapper
 
         mapping = self._encrypted_mapping(tmp_path)
@@ -354,7 +355,7 @@ class TestDecryptionTestEdgeCases:
             vault_client=mock_vault_client,
             mode=SyncMode(),
         )
-        assert engine._test_decryption(mapping) == DecryptionTestResult.SKIPPED
+        assert engine._test_decryption(mapping) == DecryptionTestResult.FAILED
 
     def test_passing_check_never_reencrypts(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -384,10 +385,10 @@ class TestDecryptionTestEdgeCases:
         assert env_file.read_text() == original
         assert not env_file.with_suffix(".backup_decryption_test").exists()
 
-    def test_skipped_on_file_not_found(
+    def test_failed_on_file_not_found(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """dotenvx gone missing during the run -> SKIPPED."""
+        """dotenvx gone missing during the run -> FAILED: no key was tested (#1089)."""
         from envdrift.integrations.dotenvx import DotenvxNotFoundError, DotenvxWrapper
 
         mapping = self._encrypted_mapping(tmp_path)
@@ -407,7 +408,7 @@ class TestDecryptionTestEdgeCases:
         )
         result = engine._test_decryption(mapping)
 
-        assert result == DecryptionTestResult.SKIPPED
+        assert result == DecryptionTestResult.FAILED
         assert not (tmp_path / ".env.production").with_suffix(".backup_decryption_test").exists()
 
     def test_failed_on_generic_exception_file_untouched(
