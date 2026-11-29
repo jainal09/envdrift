@@ -18,6 +18,7 @@ from envdrift.cli import app
 from envdrift.core.encryption import EncryptionDetector, EncryptionReport
 from envdrift.core.partial_encryption import (
     PartialEncryptionError,
+    file_has_assignment,
     has_plaintext_secret_value,
     is_fully_encrypted,
     plaintext_secret_names,
@@ -255,6 +256,18 @@ class TestValuesDotenvxLeavesPlaintext:
 
         assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
         assert plaintext_secret_names(env_file, plain_keys=True) == ["API_KEY", "KEY"]
+
+    @pytest.mark.parametrize(
+        "content", ["KEY\n=value1\n", "KEY: value1\n"], ids=["equals-on-the-next-line", "colon"]
+    )
+    def test_a_file_of_an_assignment_only_dotenvx_reads_has_one(
+        self, tmp_path: Path, content: str
+    ) -> None:
+        """encrypt refused these as "Nothing to encrypt", though dotenvx loads ``KEY=value1``."""
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(content.encode("utf-8"))
+
+        assert file_has_assignment(env_file)
 
     def test_a_name_whose_equals_follows_a_unicode_line_separator_is_plaintext(
         self, tmp_path: Path
