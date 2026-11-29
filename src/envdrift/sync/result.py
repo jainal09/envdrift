@@ -44,6 +44,9 @@ class ServiceSyncResult:
     schema_valid: bool | None = None
     error: str | None = None
     vault_key_value: str | None = None  # For ephemeral mode: actual key value
+    # Why --validate-schema validated nothing here (``schema_valid`` is None then), so
+    # the row says "not validated" instead of reporting the check as passed (#958).
+    schema_skip_reason: str | None = None
 
 
 @dataclass
@@ -111,6 +114,11 @@ class SyncResult:
     def schema_failed(self) -> int:
         """Number of services whose env file failed schema validation."""
         return sum(1 for s in self.services if s.schema_valid is False)
+
+    @property
+    def schema_skipped(self) -> int:
+        """Number of services --validate-schema validated nothing for (no env file)."""
+        return sum(1 for s in self.services if s.schema_skip_reason)
 
     @property
     def has_errors(self) -> bool:

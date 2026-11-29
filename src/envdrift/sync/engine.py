@@ -160,9 +160,27 @@ class SyncEngine:
             # Schema validation if enabled
             if self.mode.validate_schema and service_result.action != SyncAction.ERROR:
                 self._progress(f"Validating schema: {mapping.folder_path}")
-                service_result.schema_valid = self._validate_schema(mapping)
+                self._record_schema_check(mapping, service_result)
 
         return result
+
+    def _record_schema_check(
+        self, mapping: ServiceMapping, service_result: ServiceSyncResult
+    ) -> None:
+        """Validate the mapping's env file; a file that was not validated says why.
+
+        A check that validated nothing used to count as valid, so sync printed
+        "Schema: valid" with no schema given, or with no env file to read (#958).
+        """
+        service_result.schema_valid = self._validate_schema(mapping)
+        if service_result.schema_valid is not None:
+            return
+        if not self.mode.schema_path:
+            service_result.schema_skip_reason = "no schema given"
+        elif resolve_mapping_env_file(mapping).status == "multiple_found":
+            service_result.schema_skip_reason = "several env files found"
+        else:
+            service_result.schema_skip_reason = "no env file found"
 
     def _sync_service(self, mapping: ServiceMapping) -> ServiceSyncResult:
         """Sync a single service."""
@@ -680,10 +698,14 @@ class SyncEngine:
             )
             return DecryptionTestResult.FAILED
 
-    def _validate_schema(self, mapping: ServiceMapping) -> bool:
-        """Run schema validation for the service."""
+    def _validate_schema(self, mapping: ServiceMapping) -> bool | None:
+        """Run schema validation for the service.
+
+        Returns None when nothing was validated: no schema was given, or the
+        mapping has no env file to read. Neither is a pass (#958).
+        """
         if not self.mode.schema_path:
-            return True
+            return None
 
         try:
             from envdrift.core.parser import EnvParser
@@ -692,7 +714,7 @@ class SyncEngine:
 
             detection = resolve_mapping_env_file(mapping)
             if detection.status != "found" or detection.path is None:
-                return True  # No file to validate
+                return None  # No file to validate
             env_file_path = detection.path
 
             # Load schema

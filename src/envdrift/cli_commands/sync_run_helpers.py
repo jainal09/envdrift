@@ -60,6 +60,13 @@ def _require_decryption_tool(request: SyncRequest, runtime: SyncRuntime) -> None
         raise typer.Exit(code=1)
 
 
+def _require_schema(request: SyncRequest) -> None:
+    # Without a schema nothing is validated, yet every mapping read "Schema: valid" (#958).
+    if request.validate_schema and not request.schema:
+        print_error("--validate-schema requires --schema: without a schema nothing is validated")
+        raise typer.Exit(code=1)
+
+
 def _raise_hook_errors(config_file: Path | None) -> None:
     from envdrift.integrations.hook_check import ensure_git_hook_setup
 
@@ -196,6 +203,7 @@ def execute_sync(request: SyncRequest, runtime: SyncRuntime) -> None:
     """Run the sync workflow while keeping the Typer command as an adapter."""
 
     _require_decryption_tool(request, runtime)
+    _require_schema(request)
     context = _load_sync_context(request, runtime)
     engine = _new_sync_engine(request, context)
     _print_sync_header(request, context)

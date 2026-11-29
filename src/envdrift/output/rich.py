@@ -423,6 +423,13 @@ def print_service_sync_status(result: ServiceSyncResult) -> None:
             console.print("    [green]Schema: valid[/green]")
         else:
             console.print("    [red]Schema: invalid[/red]")
+    elif result.schema_skip_reason:
+        # Nothing was validated: never reported as valid (#958).
+        console.print(
+            styled_text(
+                "    [yellow]Schema: not validated ({})[/yellow]", result.schema_skip_reason
+            )
+        )
 
 
 def print_sync_result(result: SyncResult) -> None:
@@ -458,12 +465,15 @@ def print_sync_result(result: SyncResult) -> None:
         if skipped > 0:
             lines.append(f"  [dim]Skipped:[/dim] {skipped}")
 
-    # A failed schema validation fails the run (#944): the summary says so.
-    if result.schema_validated > 0:
+    # A failed schema validation fails the run (#944): the summary says so, and
+    # counts the files that were not validated apart from the valid ones (#958).
+    if result.schema_validated > 0 or result.schema_skipped > 0:
         lines.append("")
         lines.append("[bold]Schema Validation:[/bold]")
         lines.append(f"  [green]Valid:[/green] {result.schema_passed}")
         lines.append(f"  [red]Invalid:[/red] {result.schema_failed}")
+        if result.schema_skipped > 0:
+            lines.append(f"  [yellow]Not validated:[/yellow] {result.schema_skipped}")
 
     console.print(Panel("\n".join(lines), title="Sync Summary"))
 

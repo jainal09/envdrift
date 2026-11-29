@@ -300,11 +300,11 @@ _CheckDecryptionOption = Annotated[
 ]
 _ValidateSchemaOption = Annotated[
     bool,
-    typer.Option("--validate-schema", help="Run schema validation after sync"),
+    typer.Option("--validate-schema", help="Run schema validation after sync (needs --schema)"),
 ]
 _SchemaOption = Annotated[
     str | None,
-    typer.Option("--schema", "-s", help="Schema path for validation"),
+    typer.Option("--schema", "-s", help="Schema path for validation (with --validate-schema)"),
 ]
 _ServiceDirOption = Annotated[
     Path | None,

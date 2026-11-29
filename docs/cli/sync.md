@@ -143,9 +143,16 @@ A file that fails validation is an error: its row says `Schema: invalid`, the su
 counts it under `Schema Validation`, the run ends with `Sync completed with errors`,
 and `--ci` (or `--verify`) exits 1, as `envdrift validate --ci` does for the same file.
 
+`--validate-schema` needs `--schema`. Without a schema nothing could be validated, so
+sync refuses to start and exits 1 instead of reporting every mapping as valid. A
+mapping whose env file is not created yet (or that has several candidate files) is
+skipped by sync, and nothing is validated for it either: its row says
+`Schema: not validated (no env file found)`, or `(several env files found)`, and the
+summary counts it under `Not validated`, never under `Valid`.
+
 ### `--schema`, `-s`
 
-Schema path for validation (used with `--validate-schema`).
+Schema path for validation. Required with `--validate-schema`.
 
 ### `--service-dir`, `-d`
 
@@ -469,12 +476,14 @@ the services whose keys were fetched but deliberately not stored locally:
 ```
 
 With `--validate-schema`, the summary adds the schema results. An invalid file
-makes the run end with `Sync completed with errors`:
+makes the run end with `Sync completed with errors`. A `Not validated:` line counts
+the mappings that had no env file to validate, and appears only when there are any:
 
 ```text
 │ Schema Validation:                   │
 │   Valid: 1                           │
 │   Invalid: 1                         │
+│   Not validated: 1                   │
 ╰──────────────────────────────────────╯
 Sync completed with errors
 ```
@@ -488,6 +497,7 @@ Sync completed with errors
 | 1    | `--ci`: any per-mapping error, including a `folder_path` that does not exist |
 | 1    | `--ci` without `--force`: a local key differs from the vault (not updated) |
 | 1    | `--ci --validate-schema`: an env file failed schema validation              |
+| 1    | `--validate-schema` without `--schema` (nothing would be validated)         |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
 

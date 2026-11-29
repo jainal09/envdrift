@@ -33,6 +33,7 @@ class _Vault:
 
     def __init__(self, secrets: dict[str, str]) -> None:
         self._secrets = secrets
+        self.asked: list[str] = []
 
     def authenticate(self) -> None:
         return None
@@ -44,16 +45,21 @@ class _Vault:
         return True
 
     def get_secret(self, name: str) -> SecretValue:
+        self.asked.append(name)
         if name not in self._secrets:
             raise SecretNotFoundError(f"Secret '{name}' not found")
         return SecretValue(name=name, value=self._secrets[name])
 
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def vault() -> _Vault:
+    return _Vault({"app-key": f"{PRODUCTION}={_VAULT_KEY}"})
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vault: _Vault) -> Path:
     """A project with one mapping, ``svc`` / production, whose vault holds ``_VAULT_KEY``."""
     monkeypatch.chdir(tmp_path)
-    vault = _Vault({"app-key": f"{PRODUCTION}={_VAULT_KEY}"})
     monkeypatch.setattr("envdrift.vault.get_vault_client", lambda *_a, **_k: vault)
     (tmp_path / "envdrift.toml").write_text(
         '[vault]\nprovider = "aws"\n\n[vault.aws]\nregion = "us-east-1"\n\n'
@@ -223,3 +229,66 @@ def test_a_failed_schema_validation_counts_as_an_error(
 
     assert result.has_errors is errors
     assert result.exit_code == (1 if errors else 0)
+
+
+# --- #958: a schema check that validated nothing is not reported as valid ----------------
+
+
+def test_validate_schema_without_a_schema_is_refused_before_anything_runs(
+    project: Path, vault: _Vault
+) -> None:
+    """The #958 repro: no --schema, and every mapping read "Schema: valid"."""
+    result, out = _sync("--force", "--ci", "--validate-schema")
+
+    assert result.exit_code == 1, result.output
+    assert "--validate-schema requires --schema" in out
+    assert "Schema: valid" not in out
+    assert vault.asked == []
+    assert not (project / "svc" / ".env.keys").exists()
+
+
+@pytest.mark.parametrize(
+    ("env_files", "reason"),
+    [
+        ([], "no env file found"),
+        # Two candidates for the production mapping: sync cannot tell which one it is.
+        (["api.env.production", "web.env.production"], "several env files found"),
+    ],
+    ids=["no-env-file", "several-env-files"],
+)
+def test_a_mapping_with_no_env_file_to_validate_is_reported_not_validated(
+    project: Path, env_files: list[str], reason: str
+) -> None:
+    """The #958 repro: a mapping whose env file is not found was reported valid."""
+    (project / "svc" / ".env.production").unlink()
+    for name in env_files:
+        (project / "svc" / name).write_text("API_TOKEN=value\n", encoding="utf-8")
+    schema = _schema(project, f"g4_unchecked_settings_{len(env_files)}")
+
+    result, out = _sync(
+        "--force", "--ci", "--validate-schema", "--schema", schema, "--service-dir", "svc"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Schema: valid" not in out
+    assert f"Schema: not validated ({reason})" in out
+    assert "Schema Validation: Valid: 0 Invalid: 0 Not validated: 1" in out
+
+
+def test_the_engine_reports_a_schema_check_with_no_schema_as_not_validated(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env.production").write_text("NAME=x\n", encoding="utf-8")
+    client = MagicMock()
+    client.get_secret.return_value = SecretValue(name="app-key", value=_VAULT_KEY)
+    mapping = ServiceMapping(secret_name="app-key", folder_path=tmp_path, environment="production")
+    engine = SyncEngine(
+        config=SyncConfig(mappings=[mapping]),
+        vault_client=client,
+        mode=SyncMode(force_update=True, validate_schema=True, schema_path=None),
+    )
+
+    service = engine.sync_all().services[0]
+
+    assert service.schema_valid is None
+    assert service.schema_skip_reason == "no schema given"

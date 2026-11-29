@@ -161,3 +161,39 @@ def test_sync_ci_fails_when_schema_validation_fails(project: _Project) -> None:
     assert code == 0, out
     assert "Schema: valid" in out
     assert "All services synced successfully" in out
+
+
+# --- #958 -------------------------------------------------------------------------------
+
+
+def test_sync_validate_schema_without_a_schema_is_refused(project: _Project) -> None:
+    """Without --schema nothing is validated, and each mapping used to read "Schema: valid"."""
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    (project.svc / ".env.production").write_text("API_TOKEN=value\n", encoding="utf-8")
+
+    code, out = project.run("sync", "--force", "--ci", "--validate-schema")
+
+    assert code == 1, out
+    assert "--validate-schema requires --schema" in out
+    assert "Schema: valid" not in out
+    assert not (project.svc / ".env.keys").exists()
+
+
+def test_sync_reports_a_mapping_without_an_env_file_as_not_validated(project: _Project) -> None:
+    """A mapping whose env file is not created yet is a benign skip, but it is not valid."""
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    (project.svc / "g4_e2e_unchecked.py").write_text(
+        "from pydantic_settings import BaseSettings\n\n"
+        "class Settings(BaseSettings):\n    REQUIRED_VAR: str\n",
+        encoding="utf-8",
+    )
+    schema = ["--schema", "g4_e2e_unchecked:Settings", "--service-dir", "svc"]
+
+    code, out = project.run("sync", "--force", "--ci", "--validate-schema", *schema)
+
+    assert code == 0, out
+    assert "Schema: valid" not in out
+    assert "Schema: not validated (no env file found)" in out
+    assert "Not validated: 1" in out

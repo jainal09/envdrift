@@ -1248,10 +1248,16 @@ class TestSyncEngineSchemaValidation:
     def test_validate_schema_uses_detected_env_file(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
-        """Validation should use detected .env.* files when expected env is missing."""
+        """Validation reads the env file detection finds when ``.env.<env>`` is missing.
+
+        This used to be a lone ``.env.staging``, which a production mapping no
+        longer adopts (#395): nothing was validated, and the check still said
+        True (#958). A plain ``.env`` is what detection finds for it.
+        """
         service_dir = tmp_path / "service"
         service_dir.mkdir()
-        (service_dir / ".env.staging").write_text("NAME=envdrift\n")
+        env_file = service_dir / ".env"
+        env_file.write_text("NAME=envdrift\n")
 
         module_path = service_dir / "service_settings.py"
         module_path.write_text(
@@ -1275,11 +1281,14 @@ class TestSyncEngineSchemaValidation:
         )
 
         assert engine._validate_schema(mapping) is True
+        # The file's content decides: the check really read it.
+        env_file.write_text("OTHER=envdrift\n")
+        assert engine._validate_schema(mapping) is False
 
-    def test_validate_schema_returns_true_without_env_file(
+    def test_validate_schema_validates_nothing_without_env_file(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
-        """Validation should skip when no env file exists."""
+        """No env file is not a pass: nothing was validated (#958)."""
         service_dir = tmp_path / "service"
         service_dir.mkdir()
 
@@ -1292,7 +1301,7 @@ class TestSyncEngineSchemaValidation:
             mode=SyncMode(schema_path="service_settings:Settings"),
         )
 
-        assert engine._validate_schema(mapping) is True
+        assert engine._validate_schema(mapping) is None
 
 
 class TestNormalizeVaultKeyValue:

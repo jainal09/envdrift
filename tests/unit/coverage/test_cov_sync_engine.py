@@ -431,9 +431,10 @@ class TestDecryptionTestEdgeCases:
 class TestValidateSchema:
     """_validate_schema branches (lines 363-364, 394-395)."""
 
-    def test_returns_true_when_no_schema_path(
+    def test_validates_nothing_when_no_schema_path(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
+        """No schema is not a pass: nothing was validated (#958)."""
         service_dir = tmp_path / "service"
         service_dir.mkdir()
         (service_dir / ".env.production").write_text("NAME=x\n")
@@ -444,7 +445,7 @@ class TestValidateSchema:
             vault_client=mock_vault_client,
             mode=SyncMode(validate_schema=True, schema_path=None),
         )
-        assert engine._validate_schema(mapping) is True
+        assert engine._validate_schema(mapping) is None
 
     def test_returns_false_on_schema_load_error(
         self, mock_vault_client: MagicMock, tmp_path: Path
