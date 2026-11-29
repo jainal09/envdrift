@@ -9,6 +9,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from envdrift.utils.text import git_lines, split_lines
+
 if TYPE_CHECKING:
     import subprocess  # nosec B404
 
@@ -35,6 +37,23 @@ FINDINGS_EXIT_CODES = frozenset(
         EXIT_LOW_FINDINGS,
     }
 )
+
+# The scanners that break a line at a lone ``\r``, as ``split_lines`` does: the native scanner,
+# and detect-secrets, which reads a file in Python's text mode. The others count lines at
+# ``\n`` only, as git does, so a lone ``\r`` stays in its line: gitleaks 8.30.1, trufflehog
+# 3.100.1, trivy 0.76.2, Infisical 0.43.135 and git-secrets, as their real output shows
+# (#1049). Talisman reports no line, and Kingfisher is taken to count as git does.
+LONE_CR_LINE_SCANNERS = frozenset({"native", "detect-secrets"})
+
+
+def finding_lines(scanner: str, text: str) -> list[str]:
+    """The lines of ``text`` as ``scanner`` counts them: its line N is the item at N - 1.
+
+    In a file with a lone ``\\r``, a line number counted one way names another line counted
+    the other, so an ignore comment or an encrypted value on that other line dropped the
+    finding (#1049).
+    """
+    return split_lines(text) if scanner in LONE_CR_LINE_SCANNERS else git_lines(text)
 
 
 class FindingSeverity(Enum):

@@ -149,8 +149,10 @@ _ASSIGNMENT_VALUE_RE = re.compile(r"\s*[\"']?([^\"'\s=]{16,})[\"']?")
 # The value of an assignment, as far as its first whitespace (and closing quote).
 _VALUE_TOKEN_RE = re.compile(r"\s*[\"']?[^\s\"']*[\"']?")
 # Where str.splitlines() breaks a line and git does not. A line counts to its line break (#937),
-# but an assignment can start after one of these, as at the start of the line.
-_NON_GIT_LINE_BREAK_RE = re.compile("[\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# but an assignment can start after one of these, as at the start of the line. A lone \r is one
+# of them: a line that git, and a scanner counting as it does, numbers can hold one, and
+# dotenvx starts a line after it (#1049).
+_NON_GIT_LINE_BREAK_RE = re.compile("[\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
 def _segments(line: str) -> list[tuple[int, str]]:

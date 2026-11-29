@@ -47,7 +47,7 @@ from envdrift.scanner.platform_utils import (
 )
 from envdrift.utils.deadline import run_tool
 from envdrift.utils.git import without_git_location
-from envdrift.utils.text import split_lines
+from envdrift.utils.text import git_lines
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -701,8 +701,10 @@ class TrivyScanner(ScannerBackend):
         if line_cache is not None and file_path in line_cache:
             return line_cache[file_path]
         try:
-            lines: list[str] | None = split_lines(
-                file_path.read_text(encoding="utf-8", errors="replace")
+            # trivy counts lines at \n only, as git does: a lone \r stays in its line (#1049).
+            # Decoded as it is: text mode would turn that \r into \n.
+            lines: list[str] | None = git_lines(
+                file_path.read_bytes().decode("utf-8", errors="replace")
             )
         except OSError:
             lines = None
@@ -732,7 +734,7 @@ class TrivyScanner(ScannerBackend):
         Args:
             file_path: The scanned file the finding points at.
             secret: Secret data from trivy output.
-            line_cache: Optional shared cache of :func:`split_lines` results
+            line_cache: Optional shared cache of :func:`git_lines` results
                 (``None`` for unreadable files) so several findings in one
                 file cost a single read.
         """

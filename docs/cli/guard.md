@@ -1014,10 +1014,16 @@ The comment applies to the line a scanner reports the finding on. guard counts l
 the scanners do: a line ends at a line break only, not at a form feed, a vertical tab or a Unicode
 line separator. Earlier releases also ended a line there, so after one the native scanner reported
 a finding a line lower than gitleaks did, and a comment on the finding's line did not suppress
-other scanners' findings ([#937](https://github.com/jainal09/envdrift/issues/937)). One exception
-remains: guard also ends a line at a lone carriage return (`\r` with no `\n` after it), as its
-`.env` parser does, and git and the external scanners do not. In a file with such line endings,
-their line numbers differ from guard's.
+other scanners' findings ([#937](https://github.com/jainal09/envdrift/issues/937)).
+
+A lone carriage return (`\r` with no `\n` after it) is the one place the scanners disagree. The
+native scanner ends a line there, as guard's `.env` parser does, and so does detect-secrets.
+git, gitleaks, trufflehog, trivy, Infisical and git-secrets do not. So in a file with such line
+endings the native scanner reports a key a line lower than gitleaks does. guard reads each
+finding's line as its own scanner counts it, for the ignore comment and for the encrypted-value
+check alike. Before, it read every line the native way: an ignore comment or an encrypted value
+on another line dropped gitleaks' finding, and a comment on its own line was missed
+([#1049](https://github.com/jainal09/envdrift/issues/1049)).
 
 ### TOML Configuration
 
