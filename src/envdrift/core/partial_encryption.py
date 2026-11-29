@@ -19,12 +19,11 @@ from envdrift.config import PartialEncryptionEnvironmentConfig
 from envdrift.env_files import _is_excluded_env_file
 from envdrift.integrations.dotenvx import DotenvxError, DotenvxFilenameError, DotenvxWrapper
 from envdrift.integrations.dotenvx_keys import (
-    colon_assignments,
-    comment_cut_names,
     dotenvx_reads_name,
     is_plain_key,
     multiline_value_spans,
     plain_keys_apply,
+    written_assignments,
 )
 from envdrift.sync.operations import atomic_write
 from envdrift.utils.git import git_location_for, literal_pathspec_env
@@ -529,7 +528,9 @@ def plaintext_secret_names(file_path: Path, *, plain_keys: bool = False) -> list
     for line in _own_lines(content):
         if _line_has_plaintext_secret(line, plain_keys=plain_keys):
             names[_bare_name(_secret_assignment(line))] = None
-    names.update(dict.fromkeys(_colon_plaintext_names(content, plain_keys)))
+    names.update(
+        dict.fromkeys(_plaintext_names_across_lines(content, plain_keys, colon_only=False))
+    )
     return list(names)
 
 
@@ -557,27 +558,29 @@ def values_dotenvx_leaves_plaintext(
             unreadable.append(_bare_name(assignment))
         elif _COLON_ASSIGNMENT_RE.match(_assignment_text(line)):
             colon.append(_bare_name(assignment))
-    colon.extend(name for name in _colon_plaintext_names(content, plain_keys) if name not in colon)
+    across = _plaintext_names_across_lines(content, plain_keys, colon_only=True)
+    colon.extend(name for name in across if name not in colon)
     return colon, unreadable
 
 
-def _colon_plaintext_names(content: str, plain_keys: bool) -> list[str]:
-    """The names of the plaintext ``KEY: value`` values in ``content``, read as dotenvx reads it.
+def _plaintext_names_across_lines(content: str, plain_keys: bool, *, colon_only: bool) -> list[str]:
+    """The names of the plaintext values in ``content`` that one-line checks cannot read.
 
-    dotenvx's colon takes any whitespace after it, a line break included, so it loads
-    ``DB_PASSWORD:`` and a value on the next line as one assignment, and its encrypt
-    leaves that value as written (#1050). A check that reads one line at a time sees no
-    assignment there, so these come from dotenvx's own reading (``colon_assignments``).
-    Each value is judged as ``_line_has_plaintext_secret`` judges one on a single line,
-    with the ``#`` dotenvx cut it at, if it cut one (``comment_cut_names``): the rest of
-    that line stays plaintext, after ciphertext as well (#947).
+    dotenvx loads a ``KEY: value`` line, but its encrypt leaves it as written (#1050). It
+    also reads a value on a later line than its name, as one assignment: whitespace around
+    its ``=``, or after its ``:``, can hold a line break, so ``DB_PASSWORD:`` and the next
+    line, or ``KEY`` and an ``=value`` line after it, are one assignment. A check that reads
+    one line at a time misreads both, so these come from dotenvx's own reading
+    (``written_assignments``): each colon value, and, unless ``colon_only``, each value on a
+    later line than its name. Each is judged as ``_line_has_plaintext_secret`` judges a
+    single line, with its quotes and any ``#`` after it as written (#947).
     """
-    cut = set(comment_cut_names(content, colon_only=True))
     names: list[str] = []
-    for name, value in colon_assignments(content):
-        line = f"{name}={value}#" if name in cut else f"{name}={value}"
-        if _line_has_plaintext_secret(line, plain_keys=plain_keys):
-            names.append(name)
+    for found in written_assignments(content):
+        if not (found.colon or (found.split and not colon_only)):
+            continue
+        if _line_has_plaintext_secret(f"{found.name}={found.value}", plain_keys=plain_keys):
+            names.append(found.name)
     return names
 
 
@@ -625,7 +628,7 @@ def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> 
     return any(
         _line_has_plaintext_secret(raw_line, plain_keys=plain_keys)
         for raw_line in _own_lines(content)
-    ) or bool(_colon_plaintext_names(content, plain_keys))
+    ) or bool(_plaintext_names_across_lines(content, plain_keys, colon_only=False))
 
 
 def file_has_assignment(file_path: Path) -> bool:

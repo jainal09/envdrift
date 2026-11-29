@@ -260,6 +260,43 @@ def colon_assignments(text: str) -> list[tuple[str, str]]:
     ]
 
 
+@dataclass(frozen=True)
+class WrittenAssignment:
+    """One assignment dotenvx reads, with its value as written.
+
+    ``value`` runs from the value's first character to the end of the line it ends on, so
+    it keeps its quotes and any ``#`` text after it, as a ``KEY=value`` line shows them.
+    """
+
+    name: str
+    value: str
+    colon: bool  # written as ``KEY: value``
+    split: bool  # the value starts on a later line than the name
+
+
+def written_assignments(text: str) -> list[WrittenAssignment]:
+    """Return each assignment with a value that dotenvx reads in ``text``, in file order.
+
+    A check that reads one line at a time misreads two kinds: a ``KEY: value`` line, which
+    python-dotenv does not load (#1050), and a value on a later line than its name, which
+    dotenvx reads because the whitespace around its ``=``, or after its ``:``, can hold a
+    line break, as in ``DB_PASSWORD:`` or ``KEY`` with the value on the next line.
+    """
+    flat = re.sub(r"\r\n?", "\n", text)
+    found: list[WrittenAssignment] = []
+    for match in _LINE_RE.finditer(flat):
+        raw = match.group(2)
+        if raw is None:
+            continue
+        start = match.start(2) + len(raw) - len(raw.lstrip(_JS_SPACE_CHARS))
+        line_end = flat.find("\n", match.end(2))
+        value = flat[start : len(flat) if line_end < 0 else line_end].rstrip(_JS_SPACE_CHARS)
+        colon = flat[match.end(1)] == ":"
+        split = "\n" in flat[match.end(1) : start]
+        found.append(WrittenAssignment(match.group(1), value, colon, split))
+    return found
+
+
 def comment_cut_names(text: str, *, colon_only: bool = False) -> list[str]:
     """Return the names whose unquoted value dotenvx ends at a ``#`` touching it (#947).
 
@@ -332,24 +369,24 @@ def ciphertext_values(text: str) -> list[CiphertextValue]:
 
 
 def multiline_value_spans(text: str) -> list[tuple[int, int]]:
-    """The ``(start, end)`` of each value of ``text`` that holds a line break (#1048).
+    """The ``(start, end)`` of each assignment of ``text`` whose value runs past its name's line.
 
     A quoted value can span lines, and dotenvx reads a line inside one, such as
-    ``TOKEN=hello``, as part of the value, never as an assignment of its own. The
-    positions are those of the value, quotes included, in ``text``. A ``KEY:`` value
-    on the next line is one too, and its span starts at the colon: dotenvx's colon
-    takes the line break as the whitespace after it, so it reads ``DB_PASSWORD:`` and
-    the line after it as one assignment (#1050). ``text`` is read with ``\\n`` line
-    ends, as dotenvx reads it: with ``\\r\\n`` ones, the colon would take the ``\\r``
-    alone and miss the value on the next line.
+    ``TOKEN=hello``, as part of the value, never as an assignment of its own (#1048). A
+    value can also start on a later line than its name: the whitespace around dotenvx's
+    ``=``, or after its ``:``, can hold a line break, so it reads ``DB_PASSWORD:`` and the
+    line after it, or ``KEY`` and an ``=value`` line after it, as one assignment (#1050).
+    Each span runs from the end of the name to the end of the value, quotes included, so
+    every line of the value after the name's own line starts inside it. ``text`` is read
+    with ``\\n`` line ends, as dotenvx reads it: with ``\\r\\n`` ones, a colon would take
+    the ``\\r`` alone and miss the value on the next line. The positions are in ``text``.
     """
     flat = text.replace("\r\n", "\n")
     # Where ``flat`` holds a "\n" that was "\r\n": a position after it is one further in ``text``.
     joined = [match.start() - index for index, match in enumerate(re.finditer("\r\n", text))]
     spans: list[tuple[int, int]] = []
     for match in _LINE_RE.finditer(flat):
-        start = match.end(1) if flat[match.end(1)] == ":" else match.start(2)
-        end = match.end(2)
+        start, end = match.end(1), match.end(2)
         if match.group(2) is not None and any(eol in flat[start:end] for eol in "\n\r\u2028\u2029"):
             spans.append((start + bisect_left(joined, start), end + bisect_left(joined, end)))
     return spans

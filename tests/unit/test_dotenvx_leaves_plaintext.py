@@ -26,7 +26,12 @@ from envdrift.core.partial_encryption import (
 from envdrift.core.schema import FieldMetadata, SchemaMetadata
 from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
 from envdrift.integrations.dotenvx import DotenvxValueError, DotenvxWrapper
-from envdrift.integrations.dotenvx_keys import colon_assignments, dotenvx_reads_name
+from envdrift.integrations.dotenvx_keys import (
+    WrittenAssignment,
+    colon_assignments,
+    dotenvx_reads_name,
+    written_assignments,
+)
 
 # Built by concatenation so push protection never sees a whole secret literal.
 _STRIPE_LIVE = "sk_" + "live_" + "0" * 24
@@ -60,6 +65,29 @@ class TestColonAssignments:
             ("DB_PASSWORD", "hunter2"),
             ("TOKEN", "quoted value"),
             ("NOTE", ""),
+        ]
+
+
+class TestWrittenAssignments:
+    def test_each_value_as_written_with_its_form(self) -> None:
+        """The value keeps its quotes and any ``#`` text, as a ``KEY=value`` line shows it."""
+        text = (
+            "A=1\n"
+            'B: "x #y"\n'
+            "C:\nencrypted:Z#t\n"
+            "D\n=v # note\n"
+            'E=\n"q"\n'
+            "F: # only a comment\n"
+            'G="line one\nline two"\n'
+        )
+
+        assert written_assignments(text) == [
+            WrittenAssignment("A", "1", colon=False, split=False),
+            WrittenAssignment("B", '"x #y"', colon=True, split=False),
+            WrittenAssignment("C", "encrypted:Z#t", colon=True, split=True),
+            WrittenAssignment("D", "v # note", colon=False, split=True),
+            WrittenAssignment("E", '"q"', colon=False, split=True),
+            WrittenAssignment("G", '"line one\nline two"', colon=False, split=False),
         ]
 
 
@@ -112,17 +140,20 @@ class TestValuesDotenvxLeavesPlaintext:
             f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT}#hunter2\n",
             f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT.rstrip('=')}#hunter2\n",
             f"API_KEY={_CIPHERTEXT}\r\nDB_PASSWORD:\r\n{_CIPHERTEXT}#hunter2\r\n",
+            f'API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n"{_CIPHERTEXT} #hunter2"\n',
         ],
-        ids=["padded", "unpadded", "crlf"],
+        ids=["padded", "unpadded", "crlf", "quoted"],
     )
     def test_next_line_colon_ciphertext_with_a_hash_tail_is_plaintext(
         self, tmp_path: Path, content: str
     ) -> None:
-        """dotenvx cuts the next line's value at the ``#``, so ``#hunter2`` stays plaintext.
+        """``#hunter2`` stays plaintext: dotenvx cuts the next line's value at a touching ``#``,
+        and in quotes a ``#`` is value text.
 
         The checks read the value's line as a line of its own: a padded ciphertext was a
         variable named after the text before its ``=``, and an unpadded one no variable, so
-        a push called the file fully encrypted.
+        a push called the file fully encrypted. A quoted value lost its quotes, so the text
+        after `` #`` passed for a comment.
         """
         env_file = tmp_path / ".env"
         env_file.write_bytes(content.encode("utf-8"))
@@ -140,6 +171,16 @@ class TestValuesDotenvxLeavesPlaintext:
         env_file.write_bytes(b"DB_PASSWORD:\npass=word\n")
 
         assert plaintext_secret_names(env_file, plain_keys=True) == ["DB_PASSWORD"]
+
+    def test_next_line_colon_ciphertext_alone_in_quotes_is_encrypted(self, tmp_path: Path) -> None:
+        """A quoted value that holds ciphertext alone is ciphertext, on the next line too."""
+        content = f'API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n"{_CIPHERTEXT}"\n'
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(content.encode("utf-8"))
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
+        assert not has_plaintext_secret_value(env_file, plain_keys=True)
+        assert is_fully_encrypted(env_file, plain_keys=True)
 
     def test_a_colon_line_under_a_name_dotenvx_cannot_read_is_named(self) -> None:
         """dotenvx skips ``CAFÉ: x`` as it skips ``CAFÉ=x``: the value stays plaintext."""
@@ -190,17 +231,20 @@ class TestValuesDotenvxLeavesPlaintext:
             ["CAFÉ_PLAIN"],
         )
 
-    def test_a_name_whose_equals_is_on_the_next_line_is_left_to_dotenvx(self) -> None:
-        """#1104: dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``, and encrypts it.
+    def test_a_name_whose_equals_is_on_the_next_line_is_left_to_dotenvx(
+        self, tmp_path: Path
+    ) -> None:
+        """dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``, and encrypts it (#1104).
 
-        The check reads ``=value1`` as a line of its own, under a name ``''`` that dotenvx
-        cannot read. The test xfails on that result alone, so any other one still fails it.
+        The check read ``=value1`` as a line of its own, under a name ``''`` dotenvx cannot
+        read, and refused the file. Until dotenvx runs, the value is plaintext all the same.
         """
-        found = values_dotenvx_leaves_plaintext("API_KEY=abc\nKEY\n=value1\n", plain_keys=True)
+        content = "API_KEY=abc\nKEY\n=value1\n"
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(content.encode("utf-8"))
 
-        if found == ([], [""]):
-            pytest.xfail("the check reads `=value1` as a line of its own (#1104)")
-        assert found == ([], [])
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
+        assert plaintext_secret_names(env_file, plain_keys=True) == ["API_KEY", "KEY"]
 
 
 def _no_dotenvx(*_args: object, **_kwargs: object) -> None:
@@ -266,6 +310,14 @@ class TestEncryptRefusesBeforeDotenvxRuns:
         message = self._refusal(tmp_path / ".env", "API_KEY=abc\nCAFÉ: secretvalue1\n")
 
         assert "dotenvx cannot read the name 'CAFÉ', so it skips that line" in message
+
+    def test_a_line_with_no_name_before_its_equals(self, tmp_path: Path) -> None:
+        """dotenvx skips ``=value1`` with no name before it; the refusal says so, not ``''``."""
+        message = self._refusal(tmp_path / ".env", "API_KEY=abc\n=value1\nCAFÉ=x\n")
+
+        assert "dotenvx cannot read the name 'CAFÉ', so it skips that line" in message
+        assert "underscores. dotenvx skips a line with no name before its `=`" in message
+        assert "''" not in message
 
     def test_a_plain_key_is_refused_where_an_envfile_has_dotenvx_encrypt_it(
         self, tmp_path: Path

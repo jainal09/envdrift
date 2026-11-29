@@ -100,11 +100,15 @@ exit code (dotenvx can exit `0` without encrypting):
   `KEY : value`, with a space before the colon, is no assignment, and the first colon
   ends a name, so `a:b: c` is none either. dotenvx's colon takes a line break as its
   whitespace, so `DB_PASSWORD:` with the value on the next line is refused as well, and
-  that line is no variable of its own. `encrypt --check` counts a `KEY: value` line as
-  plaintext too, and warns, even when its unquoted value is ciphertext with a `#`
-  touching its end: dotenvx ends the value there and keeps the rest of the line as
-  plaintext. `push` and `lock` count such a value as plaintext as well, on its own line
-  or the next, so they never skip the file as already encrypted.
+  that line is no variable of its own. Its `=` takes one too: `KEY` alone on a line, with
+  `=value` on the next, is `KEY=value` to dotenvx, which encrypts it, so it is not
+  refused. A line with nothing before its `=` is no variable to dotenvx, which leaves it
+  as it is, so it is refused. `encrypt --check` counts a `KEY: value` line as plaintext
+  too, and warns, even when its value is ciphertext with a `#` touching its unquoted end,
+  or with text after it in its quotes: dotenvx ends an unquoted value at that `#` and
+  keeps the rest of the line as plaintext, and in quotes a `#` is value text. `push` and
+  `lock` count such a value as plaintext as well, on its own line or the next, so they
+  never skip the file as already encrypted.
 - **Encrypts with the key the folder already holds.** dotenvx 2.x creates a brand-new
   key whenever a file has no `DOTENV_PUBLIC_KEY` header, even when `.env.keys` already
   holds the file's key, and the file then needs a key only this machine has. So before

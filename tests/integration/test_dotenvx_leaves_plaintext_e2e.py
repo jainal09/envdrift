@@ -214,6 +214,61 @@ def test_push_refuses_next_line_colon_ciphertext_with_a_hash_tail(
     assert not (git_repo / ".env.production").exists()
 
 
+def test_push_refuses_next_line_colon_ciphertext_with_plaintext_in_its_quotes(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+) -> None:
+    """In quotes a ``#`` is value text: push called ``"<ciphertext> #hunter2"`` ciphertext."""
+    (git_repo / "envdrift.toml").write_text(_PARTIAL_CONFIG, encoding="utf-8")
+    (git_repo / ".env.production.clear").write_text("APP=shop\n", encoding="utf-8")
+    secret = git_repo / ".env.production.secret"
+    secret.write_text(f"API_KEY={_API_KEY}\n", encoding="utf-8")
+    _dotenvx("encrypt", "-f", secret.name, "-fk", ".env.keys", cwd=git_repo)
+    text = secret.read_text(encoding="utf-8")
+    ciphertext = next(
+        line.split("=", 1)[1].strip('"') for line in text.splitlines() if line.startswith("API_")
+    )
+    content = f'{text}DB_PASSWORD:\n"{ciphertext} #hunter2"\n'
+    secret.write_text(content, encoding="utf-8")
+
+    push = _run_envdrift(
+        ["push"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(push)
+    assert push.returncode == 1, output
+    assert "dotenvx loads DB_PASSWORD, written as `KEY: value`" in output
+    assert "Push complete" not in output
+    assert secret.read_text(encoding="utf-8") == content
+    assert not (git_repo / ".env.production").exists()
+
+
+def test_encrypt_encrypts_a_name_whose_equals_is_on_the_next_line(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+) -> None:
+    """dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``; encrypt refused it (#1104)."""
+    env_file = git_repo / ".env"
+    env_file.write_text(f"API_KEY={_API_KEY}\nKEY\n=secretvalue1\n", encoding="utf-8")
+    # Premise: dotenvx loads it as one assignment.
+    got = _dotenvx("get", "KEY", "-f", ".env", cwd=git_repo)
+    assert got.stdout.strip() == "secretvalue1"
+
+    result = _run_envdrift(
+        ["encrypt", ".env"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(result)
+    assert result.returncode == 0, output
+    text = env_file.read_text(encoding="utf-8")
+    assert "KEY=encrypted:" in text
+    assert "secretvalue1" not in text and _API_KEY not in text
+
+
 def test_encrypt_reads_no_assignment_past_the_first_colon(
     git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
 ) -> None:

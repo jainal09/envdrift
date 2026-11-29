@@ -502,7 +502,7 @@ def _refuse_values_left_plaintext(env_file: Path, env_text: str, *, plain_keys: 
     ]
     if reasons:
         raise DotenvxValueError(
-            f"Refusing to encrypt {env_file}: {' '.join(reasons)}, then encrypt again. "
+            f"Refusing to encrypt {env_file}: {'. '.join(reasons)}, then encrypt again. "
             "Nothing was changed."
         )
 
@@ -531,17 +531,28 @@ def _colon_reason(names: list[str]) -> list[str]:
 
 
 def _unreadable_reason(names: list[str]) -> list[str]:
-    """The refusal's sentence for names dotenvx cannot read, if there are any."""
-    if not names:
-        return []
-    quoted = ", ".join(f"'{name}'" for name in names)
-    plural = len(names) > 1
-    return [
-        f"dotenvx cannot read the name{'s' if plural else ''} {quoted}, so it skips "
-        f"{'those lines' if plural else 'that line'} and would leave "
-        f"{'their values' if plural else 'its value'} in plaintext. Rename "
-        f"{'each' if plural else 'it'} with ASCII letters, digits and underscores"
-    ]
+    """The refusal's sentences for names dotenvx cannot read, if there are any.
+
+    An empty name is a line with nothing before its ``=``, such as ``=value``, which
+    dotenvx skips as well: it is described as such, not as a name.
+    """
+    named = [name for name in names if name]
+    reasons: list[str] = []
+    if named:
+        quoted = ", ".join(f"'{name}'" for name in named)
+        plural = len(named) > 1
+        reasons.append(
+            f"dotenvx cannot read the name{'s' if plural else ''} {quoted}, so it skips "
+            f"{'those lines' if plural else 'that line'} and would leave "
+            f"{'their values' if plural else 'its value'} in plaintext. Rename "
+            f"{'each' if plural else 'it'} with ASCII letters, digits and underscores"
+        )
+    if len(named) < len(names):
+        reasons.append(
+            "dotenvx skips a line with no name before its `=` and would leave its value in "
+            "plaintext. Put the variable's name before the `=`"
+        )
+    return reasons
 
 
 def _stand_in_values(output: bytes, stand_in: str, count: int) -> list[str] | None:
