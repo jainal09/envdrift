@@ -338,6 +338,67 @@ class TestCustomEnvFileHeaderPutBack:
         assert "DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT" not in keys_text
 
 
+PLAIN_ENV_CONFIG = (
+    CONFIG
+    + """
+[[vault.sync.mappings]]
+secret_name = "svc-key"
+folder_path = "svc"
+"""
+)
+
+
+class TestPlainEnvHeaderPutBack:
+    """#1026 for a plain ``.env``, whose key lock renames for its environment (#1015).
+
+    dotenvx names a plain ``.env`` file's keys ``DOTENV_PUBLIC_KEY`` and
+    ``DOTENV_PRIVATE_KEY``; lock renames both to the mapping environment's names before it
+    decides, so a file it does not finish must get dotenvx's names back.
+    """
+
+    def _project(self, root: Path) -> Path:
+        root.mkdir(parents=True)
+        (root / "envdrift.toml").write_text(PLAIN_ENV_CONFIG, encoding="utf-8")
+        svc = root / "svc"
+        svc.mkdir()
+        (svc / ".env").write_text("API_TOKEN=secret-a\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", ".env"], svc)
+        _dotenvx(["decrypt", "-f", ".env"], svc)
+        return svc
+
+    def test_declined_file_keeps_both_key_names(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        svc = self._project(tmp_path / "project")
+        before = ((svc / ".env").read_bytes(), (svc / ".env.keys").read_bytes())
+        assert b"DOTENV_PUBLIC_KEY=" in before[0]
+        assert b"DOTENV_PRIVATE_KEY=" in before[1]
+
+        result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
+
+        out = _norm(result)
+        assert "svc/.env - skipped (user declined)" in out
+        assert ((svc / ".env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
+
+    def test_encrypted_file_gets_the_environment_names(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """When lock finishes the file, the rename stays (#1015)."""
+        svc = self._project(tmp_path / "project")
+
+        result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "y\n")
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        env_text = (svc / ".env").read_text(encoding="utf-8")
+        keys_text = (svc / ".env.keys").read_text(encoding="utf-8")
+        assert "encrypted:" in env_text
+        assert "DOTENV_PUBLIC_KEY_PRODUCTION=" in env_text
+        assert "DOTENV_PUBLIC_KEY=" not in env_text
+        assert "DOTENV_PRIVATE_KEY_PRODUCTION=" in keys_text
+        assert "DOTENV_PRIVATE_KEY=" not in keys_text
+
+
 def _git(repo: Path, env: dict[str, str], *args: str) -> str:
     """Run the real git in ``repo``, failing the test when it fails."""
     result = subprocess.run(
