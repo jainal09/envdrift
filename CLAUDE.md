@@ -101,7 +101,8 @@ issue** — don't silently leave it. Cite `file:line` and evidence in the issue.
   `BEGIN_COMMIT_OVERRIDE` and `END_COMMIT_OVERRIDE` lines. release-please then writes a
   changelog line for each fix. It reads only the override then, so a `Release-As:` footer
   the batch needs goes inside the override block too, and so does a `BREAKING CHANGE:`
-  footer a fix carries, right under that fix's header.
+  footer a fix carries, right under that fix's header. Put a blank line between one fix
+  and the next: without it, release-please gives a footer to the batch's first fix.
 - **Batch review fixes into one commit/push**, resolve threads online on GitHub,
   and wait for CodeRabbit + other bots to finish before pushing again.
 - **Keep docs in sync** — update `docs/` in the same PR as the behavior change.
