@@ -307,7 +307,8 @@ underlying issue with a regression test, then resolve — **never resolve-to-unb
   batch of fixes. List each fix's header between `BEGIN_COMMIT_OVERRIDE` and
   `END_COMMIT_OVERRIDE` lines in the PR body, so release-please writes a changelog line
   for each fix from the squash merge. It reads only the override then: a `Release-As:`
-  footer the batch needs goes inside the block too.
+  footer the batch needs goes inside the block too, and so does a `BREAKING CHANGE:`
+  footer a fix carries, right under that fix's header.
 - Keep `docs/` in sync in the same PR as the behavior change.
 - Any PR touching `pyproject.toml` must regenerate `uv.lock` in the same PR or
   `uv sync --locked` fails in CI.
