@@ -561,17 +561,13 @@ def test_a_class_may_have_a_name_the_module_evaluates(
     assert settings.model_dump() == {"PORT": 8080, "API_TOKEN": _STRIPE_LIVE}
 
 
-@pytest.mark.xfail(
-    strict=False,
-    raises=AssertionError,
-    reason="init checks a class name with field-name rules (#1095)",
-)
 @pytest.mark.parametrize("class_name", ["schema", "model_x", "_Settings"])
 def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_name: str) -> None:
     """#1095: a leading ``_`` or a pydantic attribute name is refused for a field only.
 
     ``class schema(BaseSettings)`` is valid and imports, but init refuses the name, and
-    calls it "not a valid Python identifier".
+    calls it "not a valid Python identifier". The test xfails on that refusal alone, so
+    any other failure, a class bound under another name included, still fails it.
     """
     env_file = tmp_path / ".env"
     env_file.write_text("X=1\n", encoding="utf-8")
@@ -581,6 +577,8 @@ def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_n
         app, ["init", str(env_file), "--output", str(output), "--class-name", class_name]
     )
 
+    if result.exit_code == 1 and "Invalid class name" in result.output:
+        pytest.xfail("init checks a class name with field-name rules (#1095)")
     assert result.exit_code == 0, result.output
     assert isinstance(getattr(_load(output), class_name), type)
 
