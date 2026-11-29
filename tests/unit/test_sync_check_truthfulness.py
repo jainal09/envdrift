@@ -292,3 +292,42 @@ def test_the_engine_reports_a_schema_check_with_no_schema_as_not_validated(
 
     assert service.schema_valid is None
     assert service.schema_skip_reason == "no schema given"
+
+
+# --- #1087: a skipped mapping says why it was skipped -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_files", "reason"),
+    [
+        ([], "No .env.production file found - skipping"),
+        (
+            ["api.env.production", "web.env.production"],
+            "Multiple env files found - skipping (set environment or env_file in the mapping)",
+        ),
+    ],
+    ids=["no-env-file", "several-env-files"],
+)
+def test_a_mapping_sync_could_not_check_says_why_it_was_skipped(
+    project: Path, env_files: list[str], reason: str
+) -> None:
+    """The #1087 repro: the row read only ``= svc (...) - skipped``."""
+    (project / "svc" / ".env.production").unlink()
+    for name in env_files:
+        (project / "svc" / name).write_text("API_TOKEN=value\n", encoding="utf-8")
+
+    result, out = _sync("--force")
+
+    assert result.exit_code == 0, result.output
+    assert f"= svc (app-key, env: production) - skipped {reason}" in out
+    assert not (project / "svc" / ".env.keys").exists()
+
+
+def test_a_mapping_whose_key_matches_says_it_needed_nothing(project: Path) -> None:
+    keys_file = project / "svc" / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--force")
+
+    assert result.exit_code == 0, result.output
+    assert "= svc (app-key, env: production) - skipped Values match - no update needed" in out

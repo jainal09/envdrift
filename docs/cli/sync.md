@@ -450,6 +450,9 @@ secrets for one service) stay distinguishable:
   + services/myapp (myapp-key, env: production) - created
   ~ services/auth (auth-key, env: production) - updated
   = services/api (api-key, env: production) - skipped
+    Values match - no update needed
+  = services/web (web-key, env: production) - skipped
+    No .env.production file found - skipping
   * services/ci (ci-key, env: production) - ephemeral (key not stored locally)
   x services/broken (broken-key, env: production) - error
 ```
@@ -461,6 +464,12 @@ Icons:
 - `=` - Skipped (values match, or env file not created yet)
 - `*` - Ephemeral (key fetched from vault, deliberately not stored locally)
 - `x` - Error occurred (vault error, or the mapping's `folder_path` does not exist)
+
+A skipped row says why on the line below it, so a mapping whose key needed nothing
+(`Values match - no update needed`) is told apart from one that sync could not check:
+`No .env.production file found - skipping`, or `Multiple env files found - skipping`
+when the folder holds several candidates. `pull` and `lock --sync-keys` print their
+rows the same way.
 
 ### Decryption Test Results
 

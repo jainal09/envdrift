@@ -397,6 +397,10 @@ def print_service_sync_status(result: ServiceSyncResult) -> None:
         console.print(styled_text("    [red]Error: {}[/red]", result.error))
     elif result.action == SyncAction.ERROR and result.message:
         console.print(styled_text("    [red]Error: {}[/red]", result.message))
+    elif result.action == SyncAction.SKIPPED and result.message:
+        # Why it was skipped: a mapping whose key matched needed nothing, while one
+        # with no env file was not checked at all, and both read "skipped" (#1087).
+        console.print(styled_text("    [dim]{}[/dim]", result.message))
 
     # Show mismatch preview
     if result.local_value_preview and result.vault_value_preview:
