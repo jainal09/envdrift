@@ -154,7 +154,8 @@ class DotenvxValueError(DotenvxError):
 
     Raised before dotenvx runs, so the file is left as it was: dotenvx ends an
     unquoted value at a ``#`` that touches it and would leave the rest of the
-    value in the file as a plaintext comment (#947).
+    value in the file as a plaintext comment (#947), and it leaves a ``KEY: value``
+    line (#1050) and a line whose name it cannot read (#1051) as they are.
     """
 
 
@@ -478,21 +479,67 @@ def _public_key_assignments(text: str) -> list[tuple[str, str]]:
     ]
 
 
-def _refuse_comment_cut_values(env_file: Path, env_text: str, *, plain_keys: bool) -> None:
-    """Refuse ``env_file`` before anything is written if dotenvx would cut a value at a ``#``.
+def _refuse_values_left_plaintext(env_file: Path, env_text: str, *, plain_keys: bool) -> None:
+    """Refuse ``env_file`` before anything is written if dotenvx would leave a value plaintext.
 
     dotenvx ends an unquoted value at a ``#`` that touches it and keeps the rest as a
-    plaintext comment (#947). A ``_PLAIN`` key is no such value where dotenvx leaves those
-    keys plain (``plain_keys``, as ``plain_keys_apply`` says): it encrypts none of it (#1048).
+    plaintext comment (#947). It loads a ``KEY: value`` line but encrypts only ``KEY=value``
+    ones (#1050), and it skips a line whose name it cannot read, such as ``CAFÉ=x`` (#1051).
+    Each would stay in the file as plaintext, and the check after dotenvx ran blamed the
+    key. A ``_PLAIN`` key is none of them where dotenvx leaves those keys plain
+    (``plain_keys``, as ``plain_keys_apply`` says): it encrypts none of it (#1048).
     """
+    from envdrift.core.partial_encryption import values_dotenvx_leaves_plaintext
+
     cut = [name for name in comment_cut_names(env_text) if not (plain_keys and is_plain_key(name))]
-    if cut:
+    colon, unreadable = values_dotenvx_leaves_plaintext(env_text, plain_keys=plain_keys)
+    reasons = [
+        *_cut_reason(cut),
+        *_colon_reason(colon),
+        *_unreadable_reason(unreadable),
+    ]
+    if reasons:
         raise DotenvxValueError(
-            f"Refusing to encrypt {env_file}: dotenvx ends an unquoted value at a `#` "
-            "that touches it and keeps the rest as a plaintext comment, so it would "
-            f"leave part of {', '.join(cut)} unencrypted. Put each of those values in "
-            "quotes (for example KEY='a#b'), then encrypt again. Nothing was changed."
+            f"Refusing to encrypt {env_file}: {' '.join(reasons)}, then encrypt again. "
+            "Nothing was changed."
         )
+
+
+def _cut_reason(names: list[str]) -> list[str]:
+    """The refusal's sentence for values dotenvx would cut at a ``#``, if there are any."""
+    if not names:
+        return []
+    return [
+        "dotenvx ends an unquoted value at a `#` that touches it and keeps the rest as a "
+        f"plaintext comment, so it would leave part of {', '.join(names)} unencrypted. Put "
+        "each of those values in quotes (for example KEY='a#b')"
+    ]
+
+
+def _colon_reason(names: list[str]) -> list[str]:
+    """The refusal's sentence for values written as ``KEY: value``, if there are any."""
+    if not names:
+        return []
+    them = "it" if len(names) == 1 else "them"
+    return [
+        f"dotenvx loads {', '.join(names)}, written as `KEY: value`, but encrypts only a "
+        f"`KEY=value` line, so it would leave {them} in plaintext. Write {them} with `=` "
+        f"instead (for example {names[0]}=value)"
+    ]
+
+
+def _unreadable_reason(names: list[str]) -> list[str]:
+    """The refusal's sentence for names dotenvx cannot read, if there are any."""
+    if not names:
+        return []
+    quoted = ", ".join(f"'{name}'" for name in names)
+    plural = len(names) > 1
+    return [
+        f"dotenvx cannot read the name{'s' if plural else ''} {quoted}, so it skips "
+        f"{'those lines' if plural else 'that line'} and would leave "
+        f"{'their values' if plural else 'its value'} in plaintext. Rename "
+        f"{'each' if plural else 'it'} with ASCII letters, digits and underscores"
+    ]
 
 
 def _stand_in_values(output: bytes, stand_in: str, count: int) -> list[str] | None:
@@ -1461,8 +1508,9 @@ class DotenvxWrapper:
             DotenvxFilenameError: If the filename is not compatible with dotenvx.
             DotenvxKeyError: If the keys file cannot tell which key to use, or
                 dotenvx did not use it. Both files are left as they were.
-            DotenvxValueError: If dotenvx would end an unquoted value at a ``#``
-                and leave the rest of it in plaintext. Nothing is changed.
+            DotenvxValueError: If dotenvx would leave a value in plaintext: one it would
+                end at a ``#``, one written as ``KEY: value``, or one under a name it
+                cannot read. Nothing is changed.
             DotenvxError: If a file cannot be read or the encryption command fails.
         """
         env_file = Path(env_file)
@@ -1545,7 +1593,7 @@ class DotenvxWrapper:
                 f"replace its undecodable bytes. Nothing was changed."
             ) from None
         env_text = env_text.replace("\r\n", "\n").replace("\r", "\n")
-        _refuse_comment_cut_values(env_file, env_text, plain_keys=plain_keys_apply(cwd))
+        _refuse_values_left_plaintext(env_file, env_text, plain_keys=plain_keys_apply(cwd))
         env_text = self._clean_mismatched_header_text(env_text, env_file.name, environment)
         if environment:
             key_name = f"DOTENV_PRIVATE_KEY_{environment.upper()}"

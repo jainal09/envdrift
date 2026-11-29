@@ -16,6 +16,7 @@ from envdrift.core.parser import EncryptionStatus, EnvFile, EnvParser, strip_bac
 from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
+from envdrift.integrations.dotenvx_keys import colon_assignments
 
 if TYPE_CHECKING:
     pass
@@ -236,6 +237,38 @@ class EncryptionDetector:
             report.detected_backend = next(iter(detected_backends))
 
         return report
+
+    def add_colon_assignments(
+        self, report: EncryptionReport, text: str, schema: SchemaMetadata | None = None
+    ) -> None:
+        """Count each ``KEY: value`` line of ``text`` that dotenvx loads into ``report`` (#1050).
+
+        The parser follows python-dotenv, which drops such a line, but dotenvx loads it, and
+        its encrypt leaves the line as written. So the value is plaintext in the file, and the
+        check called a file fully encrypted while a secret written that way stayed plaintext.
+        It counts as any plaintext value does, and a warning says how to write it instead.
+        """
+        schema_sensitive = set(schema.sensitive_fields) if schema else set()
+        for name, value in colon_assignments(text):
+            if not value:
+                report.empty_vars.add(name)
+                continue
+            if value.startswith((*self.DOTENVX_ENCRYPTED_PREFIXES, self.SOPS_ENC_VALUE_MARKER)):
+                report.encrypted_vars.add(name)
+                continue
+            report.plaintext_vars.add(name)
+            report.warnings.append(
+                f"'{name}' is written as `{name}: value`, which dotenvx loads but never "
+                f"encrypts: write it as {name}=value"
+            )
+            if (
+                self.is_value_suspicious(value)
+                or self.is_name_sensitive(name)
+                or name in schema_sensitive
+            ):
+                report.plaintext_secrets.add(name)
+        if report.plaintext_vars:
+            report.is_fully_encrypted = False
 
     def should_block_commit(self, report: EncryptionReport) -> bool:
         """

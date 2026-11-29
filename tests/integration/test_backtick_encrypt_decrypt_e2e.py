@@ -136,24 +136,28 @@ class TestBacktickQuotedValueRoundTrip:
         assert f"API_KEY=`{_API_KEY}`" in env_file.read_text(encoding="utf-8")
 
 
-class TestFailedEncryptStillProtectsTheKeyDotenvxWrote:
-    """#950: a key dotenvx minted is gitignored even when encrypt then reports a failure."""
+class TestFailedEncryptLeavesNoKeyToStage:
+    """#950: a failed encrypt leaves no private key for ``git add .`` to stage.
 
-    def test_key_written_during_a_failed_encrypt_is_gitignored(
+    dotenvx encrypted API_KEY with a key it had just created and left CAFÉ plaintext, so
+    encrypt failed, and the new key was not gitignored. Since #1051 such a file is refused
+    before dotenvx runs, so no key is created at all. A key written before some other
+    failure is still gitignored: test_failed_encrypt_still_gitignores_the_key_it_wrote, in
+    tests/unit/test_backtick_encryption_state.py, covers that.
+    """
+
+    def test_no_key_is_created_for_a_value_dotenvx_would_skip(
         self, git_repo: Path, envdrift: _Run
     ) -> None:
-        # python-dotenv loads CAFÉ, but dotenvx reads only ASCII names and leaves its value
-        # plaintext after it encrypted API_KEY with a key it just created, so encrypt fails.
-        # That key must not be left for ``git add .`` to stage.
-        (git_repo / ".env").write_text(f"API_KEY={_API_KEY}\nCAFÉ=hello\n", encoding="utf-8")
+        content = f"API_KEY={_API_KEY}\nCAFÉ=hello\n"
+        (git_repo / ".env").write_text(content, encoding="utf-8")
 
         result = envdrift(["encrypt", ".env"])
 
         assert result.returncode == 1, _flat(result)
-        assert (git_repo / ".env.keys").is_file(), _flat(result)
-        assert _is_ignored(git_repo, ".env.keys"), (
-            f"exit {result.returncode}, key left unprotected: {_flat(result)}"
-        )
+        assert "dotenvx cannot read the name 'CAFÉ'" in _flat(result), _flat(result)
+        assert not (git_repo / ".env.keys").exists(), _flat(result)
+        assert (git_repo / ".env").read_text(encoding="utf-8") == content
 
 
 class TestPullAndLockReadQuotedCiphertext:

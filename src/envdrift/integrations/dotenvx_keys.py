@@ -231,6 +231,35 @@ def has_encrypted_values(text: str) -> bool:
     )
 
 
+# A name as dotenvx reads it before a line's ``=``: an optional ``export``, then ASCII letters,
+# digits, ``_``, ``.`` and ``-`` only, as in ``_LINE_RE``.
+_READABLE_NAME_RE = re.compile(_S + "*(?:export" + _S + "+)?[A-Za-z0-9_.-]+" + _S + "*")
+
+
+def dotenvx_reads_name(name: str) -> bool:
+    """Return True if dotenvx reads ``name``, the text before a line's ``=``, as a name.
+
+    dotenvx skips a line whose name holds any other character, such as ``CAFÉ=x`` or
+    ``MY KEY=x``: it neither loads nor encrypts the value (#1051).
+    """
+    return _READABLE_NAME_RE.fullmatch(name) is not None
+
+
+def colon_assignments(text: str) -> list[tuple[str, str]]:
+    """Return each ``KEY: value`` assignment dotenvx reads in ``text``, as its name and value.
+
+    dotenvx loads such a line as it loads ``KEY=value``, but its encrypt rewrites only
+    ``KEY=value`` lines, so the value stays plaintext (#1050). python-dotenv, which
+    envdrift's parser follows, does not load it at all. The value is the one dotenvx stores.
+    """
+    flat = re.sub(r"\r\n?", "\n", text)
+    return [
+        (match.group(1), _clean_value(match.group(2)))
+        for match in _LINE_RE.finditer(flat)
+        if flat[match.end(1)] == ":"
+    ]
+
+
 def comment_cut_names(text: str) -> list[str]:
     """Return the names whose unquoted value dotenvx ends at a ``#`` touching it (#947).
 

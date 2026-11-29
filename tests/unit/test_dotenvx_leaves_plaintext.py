@@ -1,0 +1,275 @@
+"""Values dotenvx's encrypt leaves plaintext are refused up front and named (#1050, #1051).
+
+dotenvx 2.38.2 loads a ``KEY: value`` line but encrypts only ``KEY=value`` lines, and it
+skips a line whose name it cannot read, such as ``CAFÉ=x`` or ``MY KEY=x``. envdrift found
+such a value only after dotenvx ran, and blamed the key; ``encrypt --check`` did not see a
+``KEY: value`` line at all. The real binary is exercised in
+tests/integration/test_dotenvx_leaves_plaintext_e2e.py.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from envdrift.cli import app
+from envdrift.core.encryption import EncryptionDetector, EncryptionReport
+from envdrift.core.partial_encryption import (
+    PartialEncryptionError,
+    plaintext_secret_names,
+    values_dotenvx_leaves_plaintext,
+)
+from envdrift.core.schema import FieldMetadata, SchemaMetadata
+from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
+from envdrift.integrations.dotenvx import DotenvxValueError, DotenvxWrapper
+from envdrift.integrations.dotenvx_keys import colon_assignments, dotenvx_reads_name
+
+# Built by concatenation so push protection never sees a whole secret literal.
+_STRIPE_LIVE = "sk_" + "live_" + "0" * 24
+_CIPHERTEXT = "encrypted:" + "BJcmM3MTYm+PjK7upMiPNCU1mwz76onUbudP="
+
+
+class TestTheNamesDotenvxReads:
+    @pytest.mark.parametrize(
+        "name", ["API_KEY", "export API_KEY", "﻿API_KEY", "X-API-KEY", "app.port", "1PW"]
+    )
+    def test_readable(self, name: str) -> None:
+        assert dotenvx_reads_name(name)
+
+    @pytest.mark.parametrize("name", ["CAFÉ", "MY KEY", "$TOKEN", "KEY/2", ""])
+    def test_unreadable(self, name: str) -> None:
+        assert not dotenvx_reads_name(name)
+
+
+class TestColonAssignments:
+    def test_each_one_dotenvx_reads_with_its_value(self) -> None:
+        text = (
+            "API_KEY=abc\n"
+            "DB_PASSWORD: hunter2\n"
+            "export TOKEN: 'quoted value'\n"
+            "NOTE: # only a comment\n"
+            'CERT="line one\nINSIDE: the value\nend"\n'
+            "TIGHT:no-space\n"
+        )
+
+        assert colon_assignments(text) == [
+            ("DB_PASSWORD", "hunter2"),
+            ("TOKEN", "quoted value"),
+            ("NOTE", ""),
+        ]
+
+
+class TestValuesDotenvxLeavesPlaintext:
+    def test_names_each_kind(self) -> None:
+        content = (
+            "API_KEY=abc\n"
+            "DB_PASSWORD: hunter2\n"
+            "CAFÉ=secretvalue1\n"
+            "MY KEY=secretvalue2\n"
+            "export TOKEN: abc\n"
+        )
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (
+            ["DB_PASSWORD", "TOKEN"],
+            ["CAFÉ", "MY KEY"],
+        )
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "API_KEY=abc",
+            "DB_PASSWORD: # set in production",
+            'DB_PASSWORD: ""',
+            "CAFÉ=",
+            f"DB_PASSWORD: {_CIPHERTEXT}",
+            "NOTE_PLAIN: hello",
+            "CAFÉ_PLAIN=hello",
+            "# DB_PASSWORD: hunter2",
+        ],
+        ids=[
+            "encrypted-by-dotenvx",
+            "colon-only-a-comment",
+            "colon-empty",
+            "unreadable-but-empty",
+            "colon-ciphertext",
+            "colon-plain-key",
+            "unreadable-plain-key",
+            "comment",
+        ],
+    )
+    def test_names_none_of_these(self, line: str) -> None:
+        assert values_dotenvx_leaves_plaintext(f"{line}\n", plain_keys=True) == ([], [])
+
+    def test_a_plain_key_counts_where_an_envfile_has_dotenvx_encrypt_it(self) -> None:
+        content = "NOTE_PLAIN: hello\nCAFÉ_PLAIN=hello\n"
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=False) == (
+            ["NOTE_PLAIN"],
+            ["CAFÉ_PLAIN"],
+        )
+
+
+def _no_dotenvx(*_args: object, **_kwargs: object) -> None:
+    raise AssertionError("dotenvx must not run")
+
+
+class TestEncryptRefusesBeforeDotenvxRuns:
+    @pytest.fixture(autouse=True)
+    def _no_envfile(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)  # where dotenvx runs, and no Envfile there
+
+    def _refusal(self, env_file: Path, content: str) -> str:
+        env_file.write_text(content, encoding="utf-8")
+        wrapper = DotenvxWrapper(auto_install=False)
+        wrapper._run = _no_dotenvx  # type: ignore[method-assign]
+
+        with pytest.raises(DotenvxValueError) as excinfo:
+            wrapper.encrypt(env_file)
+
+        assert env_file.read_text(encoding="utf-8") == content
+        assert not (env_file.parent / ".env.keys").exists()
+        return " ".join(str(excinfo.value).split())
+
+    def test_a_colon_assignment(self, tmp_path: Path) -> None:
+        message = self._refusal(tmp_path / ".env", "API_KEY=abc\nDB_PASSWORD: hunter2\n")
+
+        assert message == (
+            f"Refusing to encrypt {tmp_path / '.env'}: dotenvx loads DB_PASSWORD, written as "
+            "`KEY: value`, but encrypts only a `KEY=value` line, so it would leave it in "
+            "plaintext. Write it with `=` instead (for example DB_PASSWORD=value), then "
+            "encrypt again. Nothing was changed."
+        )
+
+    def test_names_dotenvx_cannot_read(self, tmp_path: Path) -> None:
+        message = self._refusal(
+            tmp_path / ".env", "API_KEY=abc\nCAFÉ=secretvalue1\nMY KEY=secretvalue2\n"
+        )
+
+        assert "dotenvx cannot read the names 'CAFÉ', 'MY KEY', so it skips those lines" in message
+        assert "Rename each with ASCII letters, digits and underscores" in message
+        assert "encryption key" not in message
+
+    def test_every_kind_in_one_refusal(self, tmp_path: Path) -> None:
+        message = self._refusal(
+            tmp_path / ".env",
+            "DB_PASSWORD=hunter2#Spring\nTOKEN: abc\nCAFÉ=secretvalue1\nOTHER: def\n",
+        )
+
+        assert (
+            "leave part of DB_PASSWORD unencrypted. Put each of those values in quotes" in message
+        )
+        assert "dotenvx loads TOKEN, OTHER, written as `KEY: value`" in message
+        assert "leave them in plaintext. Write them with `=` instead" in message
+        assert "dotenvx cannot read the name 'CAFÉ', so it skips that line" in message
+        assert message.endswith(", then encrypt again. Nothing was changed.")
+
+    def test_a_plain_key_is_refused_where_an_envfile_has_dotenvx_encrypt_it(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "Envfile").write_text("", encoding="utf-8")
+
+        message = self._refusal(tmp_path / ".env", "NOTE_PLAIN: hello\n")
+
+        assert "dotenvx loads NOTE_PLAIN, written as `KEY: value`" in message
+
+
+class TestAnEncryptionThatLeftPlaintextNamesIt:
+    """dotenvx can exit 0 without encrypting (#443): the message names what is left (#1051)."""
+
+    def test_the_backend_names_the_values(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=abc\nDB_PASSWORD=hunter2\nNOTE_PLAIN=hi\n", encoding="utf-8")
+        backend = DotenvxEncryptionBackend()
+        monkeypatch.setattr(backend, "is_installed", lambda: True)
+        wrapper = DotenvxWrapper(auto_install=False)
+        wrapper.encrypt = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+        backend._wrapper = wrapper
+
+        result = backend.encrypt(env_file)
+
+        assert not result.success
+        assert result.message == (
+            f"Encryption did not take effect: {env_file} still contains plaintext values "
+            "(API_KEY, DB_PASSWORD). This usually means the encryption key was missing or "
+            "invalid."
+        )
+
+    def test_push_names_the_values(self, tmp_path: Path) -> None:
+        secret = tmp_path / ".env.production.secret"
+        secret.write_text(
+            f"export API_KEY=abc\nTOKEN={_CIPHERTEXT}\nAPI_KEY=def\n", encoding="utf-8"
+        )
+
+        error = PartialEncryptionError.encryption_did_not_take_effect(
+            secret, plaintext_secret_names(secret, plain_keys=True)
+        )
+
+        assert f"{secret} still contains plaintext values (API_KEY)." in str(error)
+
+    def test_a_file_that_cannot_be_read_has_no_names(self, tmp_path: Path) -> None:
+        assert plaintext_secret_names(tmp_path / "missing") == []
+        assert "plaintext values. This" in str(
+            PartialEncryptionError.encryption_did_not_take_effect(tmp_path / "missing", [])
+        )
+
+
+class TestEncryptCheckSeesAColonAssignment:
+    """python-dotenv drops ``KEY: value``, so ``encrypt --check`` called the file encrypted."""
+
+    def test_the_report_counts_it(self) -> None:
+        report = EncryptionReport(path=Path(".env"), is_fully_encrypted=True)
+        report.encrypted_vars.add("API_KEY")
+        text = (
+            f"API_KEY={_CIPHERTEXT}\nSTRIPE_KEY: {_STRIPE_LIVE}\nREGION: eu\nNOTE: # a note\n"
+            f"OLD: {_CIPHERTEXT}\n"
+        )
+
+        EncryptionDetector().add_colon_assignments(report, text)
+
+        assert not report.is_fully_encrypted
+        assert report.plaintext_vars == {"STRIPE_KEY", "REGION"}
+        assert report.plaintext_secrets == {"STRIPE_KEY"}
+        assert report.empty_vars == {"NOTE"}
+        assert report.encrypted_vars == {"API_KEY", "OLD"}
+        assert (
+            "'STRIPE_KEY' is written as `STRIPE_KEY: value`, which dotenvx loads but never "
+            "encrypts: write it as STRIPE_KEY=value"
+        ) in report.warnings
+
+    def test_a_schema_sensitive_name_is_a_secret(self) -> None:
+        region = FieldMetadata(
+            name="REGION",
+            required=True,
+            sensitive=True,
+            default=None,
+            description=None,
+            field_type=str,
+            annotation="str",
+        )
+        report = EncryptionReport(path=Path(".env"))
+        schema = SchemaMetadata(class_name="Settings", module_path="m", fields={"REGION": region})
+
+        EncryptionDetector().add_colon_assignments(report, "REGION: eu\n", schema)
+
+        assert report.plaintext_secrets == {"REGION"}
+
+    def test_the_cli_fails_the_check(self, tmp_path: Path) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            'DOTENV_PUBLIC_KEY="02a3f53b749aecd26bba2f2986a54e822a9dade9b09890167b"\n'
+            f"API_KEY={_CIPHERTEXT}\nSTRIPE_KEY: {_STRIPE_LIVE}\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+
+        output = " ".join(result.output.split())
+        assert result.exit_code == 1, output
+        assert "PLAINTEXT SECRETS DETECTED" in output
+        assert "'STRIPE_KEY' is written as `STRIPE_KEY: value`" in output
+        assert "Encryption ratio: 50%" in output

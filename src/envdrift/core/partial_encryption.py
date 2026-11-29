@@ -19,6 +19,7 @@ from envdrift.config import PartialEncryptionEnvironmentConfig
 from envdrift.env_files import _is_excluded_env_file
 from envdrift.integrations.dotenvx import DotenvxError, DotenvxFilenameError, DotenvxWrapper
 from envdrift.integrations.dotenvx_keys import (
+    dotenvx_reads_name,
     is_plain_key,
     multiline_value_spans,
     plain_keys_apply,
@@ -263,16 +264,19 @@ class PartialEncryptionError(Exception):
         )
 
     @classmethod
-    def encryption_did_not_take_effect(cls, path: Path) -> PartialEncryptionError:
+    def encryption_did_not_take_effect(
+        cls, path: Path, names: list[str] | None = None
+    ) -> PartialEncryptionError:
         """Create error for an encrypt run that left plaintext behind (#471).
 
         dotenvx exits 0 *without* encrypting when it cannot write or use the
         private key (e.g. ``.env.keys`` is read-only, a directory, or garbage) —
         it only prints a warning. The exit code alone must never be trusted.
+        ``names`` are the variables left in plaintext (``plaintext_secret_names``).
         """
         return cls(
             f"Encryption did not take effect: {path} still contains plaintext "
-            "values. This usually means the encryption key was missing or "
+            f"values{_named(names)}. This usually means the encryption key was missing or "
             "invalid (e.g. an unwritable or malformed .env.keys)."
         )
 
@@ -488,6 +492,59 @@ def _holds_sops_ciphertext(content: str) -> bool:
         if _unquote_value(stripped.partition("=")[2]).startswith(_SOPS_CIPHERTEXT_PREFIX):
             return True
     return False
+
+
+def _named(names: list[str] | None) -> str:
+    """`` (A, B)`` to put after "plaintext values" in a message; nothing without names."""
+    return f" ({', '.join(names)})" if names else ""
+
+
+def plaintext_secret_names(file_path: Path, *, plain_keys: bool = False) -> list[str]:
+    """Return the name of each value ``has_plaintext_secret_value`` counts, once, in file order.
+
+    A failed encryption names them, so the message points at the values left plaintext
+    instead of only at the key (#1051). A missing or unreadable file has none.
+    """
+    try:
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    plain_keys = _dotenvx_plain_keys(content, plain_keys)
+    names: dict[str, None] = {}
+    for line in _own_lines(content):
+        if _line_has_plaintext_secret(line, plain_keys=plain_keys):
+            names[_bare_name(_secret_assignment(line))] = None
+    return list(names)
+
+
+def values_dotenvx_leaves_plaintext(
+    content: str, *, plain_keys: bool
+) -> tuple[list[str], list[str]]:
+    """Return the plaintext values of ``content`` that dotenvx's encrypt leaves as they are.
+
+    The first list names the values written as ``KEY: value``: dotenvx loads such a line,
+    but encrypts only a ``KEY=value`` one (#1050). The second names the lines whose name
+    dotenvx cannot read, such as ``CAFÉ=x`` or ``MY KEY=x``: it skips them (#1051). Only a
+    value the outcome check counts as plaintext is named (``_line_has_plaintext_secret``),
+    so an empty value, ciphertext and, with ``plain_keys``, a ``_PLAIN`` key are not.
+    """
+    colon: list[str] = []
+    unreadable: list[str] = []
+    for line in _own_lines(content):
+        if not _line_has_plaintext_secret(line, plain_keys=plain_keys):
+            continue
+        assignment = _secret_assignment(line)
+        if _COLON_ASSIGNMENT_RE.match(line.strip()):
+            colon.append(_bare_name(assignment))
+        elif assignment is not None and not dotenvx_reads_name(assignment[0]):
+            unreadable.append(_bare_name(assignment))
+    return colon, unreadable
+
+
+def _bare_name(assignment: tuple[str, str] | None) -> str:
+    """The name of an assignment (``_secret_assignment``) without the ``export`` before it."""
+    name = assignment[0] if assignment else ""
+    return re.sub(r"^export\s+", "", name)
 
 
 def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> bool:
@@ -1200,8 +1257,11 @@ def _encrypt_and_verify(dotenvx: DotenvxWrapper, file: Path) -> None:
     except (DotenvxError, DotenvxFilenameError) as e:
         raise PartialEncryptionError.encrypt_failed(file, e) from e
     # dotenvx ran in the working directory, and leaves its _PLAIN keys plain (#1048).
-    if has_plaintext_secret_value(file, plain_keys=plain_keys_apply()):
-        raise PartialEncryptionError.encryption_did_not_take_effect(file)
+    plain_keys = plain_keys_apply()
+    if has_plaintext_secret_value(file, plain_keys=plain_keys):
+        raise PartialEncryptionError.encryption_did_not_take_effect(
+            file, plaintext_secret_names(file, plain_keys=plain_keys)
+        )
 
 
 def encrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> None:
