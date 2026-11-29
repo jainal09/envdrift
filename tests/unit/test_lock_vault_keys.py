@@ -9,13 +9,14 @@ end-to-end versions, against the real dotenvx binary and the Vault container, ar
 from __future__ import annotations
 
 import secrets
+import shutil
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from envdrift.cli import app
-from envdrift.integrations.dotenvx_keys import private_key_scalar
+from envdrift.integrations.dotenvx_keys import private_key_scalar, public_key_for, public_key_values
 from envdrift.output.rich import console, print_sync_result
 from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
@@ -142,3 +143,43 @@ class TestDeclinedKeyUpdate:
         out = _flat(capture.get())
         assert "1 update(s) declined: the local key was kept" in out
         assert "All services synced successfully" not in out
+
+
+needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
+
+
+@needs_dotenvx
+class TestEphemeralLock:
+    """#966: an ephemeral mapping is encrypted with the vault key, which never touches disk."""
+
+    @pytest.mark.parametrize(("args", "answers"), [(["--force"], None), ([], "y\n")])
+    def test_encrypts_with_the_vault_key_and_writes_no_keys_file(
+        self, lock_project, args: list[str], answers: str | None
+    ) -> None:
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}), ephemeral=True)
+        (svc / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", *args], input=answers)
+
+        out = _flat(result.output)
+        assert result.exit_code == 0, result.output
+        assert "will generate new key" not in out
+        text = (svc / ".env.production").read_text(encoding="utf-8")
+        assert "encrypted:" in text
+        assert public_key_values(text) == [public_key_for(vault_key)]
+        assert not (svc / ".env.keys").exists()
+
+    def test_a_vault_value_dotenvx_cannot_use_encrypts_nothing(self, lock_project) -> None:
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={'f' * 64}"}), ephemeral=True)
+        (svc / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "the vault key of svc-key is not a valid dotenvx key" in out
+        assert (svc / ".env.production").read_text(encoding="utf-8") == "API_TOKEN=plain\n"
+        assert not (svc / ".env.keys").exists()

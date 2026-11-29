@@ -282,3 +282,88 @@ class TestDeclinedKeyUpdate:
         env_file = project / "svc" / ".env.production"
         assert _decrypts_with(env_file, vault_key, "API_TOKEN", tmp_path) == "plain-secret"
         assert _decrypts_with(env_file, local_key, "API_TOKEN", tmp_path) is None
+
+
+class TestEphemeralLock:
+    """#966: with ``ephemeral_keys = true``, lock encrypts with the vault key it fetched."""
+
+    def _ephemeral_project(self, project: Path, vault_client, secret: str, vault_url: str) -> str:
+        """The vault holds a key; ``svc`` has no keys file and a plaintext env file."""
+        vault_key = _new_key()
+        _store(vault_client, secret, vault_key)
+        (project / "envdrift.toml").write_text(
+            _config_toml(secret, vault_url, "ephemeral_keys = true"), encoding="utf-8"
+        )
+        (project / "svc" / ".env.production").write_text(
+            "API_TOKEN=plain-secret\n", encoding="utf-8"
+        )
+        return vault_key
+
+    @pytest.mark.parametrize(
+        ("args", "answers"),
+        [(["--force"], None), ([], "y\n")],
+        ids=["force", "interactive"],
+    )
+    def test_plaintext_file_is_encrypted_with_the_vault_key(
+        self,
+        args: list[str],
+        answers: str | None,
+        project: Path,
+        tmp_path: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        """dotenvx used to find no key and create one, saved to .env.keys, that no one else had."""
+        secret = f"{vault_prefix}/svc-key"
+        vault_key = self._ephemeral_project(project, vault_client, secret, vault_endpoint)
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys", *args],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+            answers=answers,
+        )
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "ephemeral (key not stored locally)" in out
+        assert "will generate new key" not in out
+        assert "Lock complete" in out
+        env_file = project / "svc" / ".env.production"
+        assert "encrypted:" in env_file.read_text(encoding="utf-8")
+        assert _decrypts_with(env_file, vault_key, "API_TOKEN", tmp_path) == "plain-secret"
+        assert not (project / "svc" / ".env.keys").exists()
+
+    def test_vault_value_that_is_no_dotenvx_key_encrypts_nothing(
+        self,
+        project: Path,
+        vault_endpoint: str,
+        vault_client,
+        vault_prefix: str,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ) -> None:
+        """64 hex digits above the curve order: dotenvx cannot encrypt with it."""
+        secret = f"{vault_prefix}/svc-key"
+        self._ephemeral_project(project, vault_client, secret, vault_endpoint)
+        _store(vault_client, secret, "f" * 64)
+        env_file = project / "svc" / ".env.production"
+        before = env_file.read_bytes()
+
+        result = _run(
+            envdrift_cmd,
+            ["lock", "--sync-keys", "--force"],
+            project,
+            _child_env(vault_endpoint, integration_pythonpath),
+        )
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert f"the vault key of {secret} is not a valid dotenvx key" in out
+        assert "Lock complete" not in out
+        assert env_file.read_bytes() == before
+        assert not (project / "svc" / ".env.keys").exists()

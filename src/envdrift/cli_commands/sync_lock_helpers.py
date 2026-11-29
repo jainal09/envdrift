@@ -21,7 +21,7 @@ from .sync_helpers import (
     _load_command_context,
     _load_encryption_runtime,
 )
-from .sync_lock_keys import _verify_or_sync_lock_keys
+from .sync_lock_keys import EphemeralKeyId, _verify_or_sync_lock_keys, ephemeral_key_id
 from .sync_lock_partial import _LockPartialState, _process_lock_partial_encryption
 from .sync_lock_relabel import RelabelOutcome
 
@@ -68,6 +68,8 @@ class _EncryptTask:
     env_file: Path
     env_keys_file: Path
     effective_environment: str
+    # The vault key of an ephemeral mapping, kept in memory only (#966).
+    vault_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,8 @@ class _LockState:
     relabeled: int = 0
     # Files left in plaintext because encrypting them was declined at the prompt (#969).
     declined: list[Path] = field(default_factory=list)
+    # The vault key ``--sync-keys`` fetched for each ephemeral mapping, never on disk (#966).
+    ephemeral_keys: dict[EphemeralKeyId, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,9 @@ class _LockFile:
     env_file: Path
     keys_file: Path
     environment: str
+    # The vault key of an ephemeral mapping: lock encrypts with it and checks the
+    # file against it, in place of the keys file it never writes (#966).
+    vault_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -252,17 +259,27 @@ def _normalize_after_encrypt(
     return True
 
 
-def _lock_encrypt_kwargs(context: _LockEncryptContext, keys_file: Path, environment: str):
+def _lock_encrypt_kwargs(
+    context: _LockEncryptContext,
+    keys_file: Path,
+    environment: str,
+    vault_key: str | None = None,
+):
     """Per-file encrypt options: dotenvx gets the mapping's keys file and environment.
 
     SOPS gets only its own recipient options. dotenvx is pointed at the
     configured ``env_keys_filename`` (#943) and told the mapping environment,
     so it encrypts with the key the folder holds instead of creating one (#938).
+    An ephemeral mapping's folder holds no key: dotenvx is given the vault key
+    instead, and writes only its public key, into the file's header (#966).
     """
     from envdrift.encryption import EncryptionProvider
 
     if context.encryption.provider == EncryptionProvider.DOTENVX:
-        return {"keys_file": keys_file, "environment": environment}
+        kwargs: dict[str, Any] = {"keys_file": keys_file, "environment": environment}
+        if vault_key is not None:
+            kwargs["held_key"] = vault_key
+        return kwargs
     return context.sops_kwargs
 
 
@@ -495,7 +512,7 @@ def _encrypt_interactive_file(
     try:
         result = context.encryption.backend.encrypt(
             file.env_file.resolve(),
-            **_lock_encrypt_kwargs(context, file.keys_file, file.environment),
+            **_lock_encrypt_kwargs(context, file.keys_file, file.environment, file.vault_key),
         )
         if not result.success:
             _print_line("  [red]![/red] {} [red]- error: {}[/red]", file.env_file, result.message)
@@ -541,6 +558,7 @@ def _queue_or_encrypt_lock_file(
             env_file=file.env_file,
             env_keys_file=file.keys_file,
             effective_environment=file.environment,
+            vault_key=file.vault_key,
         )
     )
     if context.encryption.provider == EncryptionProvider.DOTENVX:
@@ -578,13 +596,17 @@ def _process_lock_mapping(
         )
         state.skipped += 1
         return
-    keys_file = _lock_keys_file(mapping, env_file, context, state)
+    vault_key = _ephemeral_vault_key(mapping, context, state)
+    keys_file = _lock_keys_file(mapping, env_file, context, state, vault_key)
     file = _LockFile(
         mapping=mapping,
         env_file=env_file,
         keys_file=keys_file,
         environment=environment,
+        vault_key=vault_key,
     )
+    if _unusable_vault_key(file, state):
+        return
     content = _read_lock_content(file, context, state)
     if content is None:
         return
@@ -597,16 +619,53 @@ def _process_lock_mapping(
     _queue_or_encrypt_lock_file(file, context, state)
 
 
+def _ephemeral_vault_key(
+    mapping: ServiceMapping, context: _LockEncryptContext, state: _LockState
+) -> str | None:
+    """The vault key ``--sync-keys`` fetched for an ephemeral dotenvx mapping, else None."""
+    from envdrift.encryption import EncryptionProvider
+
+    if context.encryption.provider != EncryptionProvider.DOTENVX:
+        return None
+    return state.ephemeral_keys.get(
+        ephemeral_key_id(mapping.secret_name, mapping.folder_path, mapping.effective_environment)
+    )
+
+
+def _unusable_vault_key(file: _LockFile, state: _LockState) -> bool:
+    """Fail a file whose ephemeral vault key is not a key dotenvx can encrypt with."""
+    from envdrift.integrations.dotenvx_keys import private_key_scalar
+
+    if file.vault_key is None or private_key_scalar(file.vault_key) is not None:
+        return False
+    _record_lock_key_error(
+        file.env_file,
+        f"the vault key of {file.mapping.secret_name} is not a valid dotenvx key, so "
+        f"nothing was encrypted with it. Fix the vault secret and lock again",
+        state,
+    )
+    return True
+
+
 def _lock_keys_file(
     mapping: ServiceMapping,
     env_file: Path,
     context: _LockEncryptContext,
     state: _LockState,
+    vault_key: str | None = None,
 ) -> Path:
+    """The mapping's keys file; warn when dotenvx will have to create a key in it.
+
+    An ephemeral mapping encrypts with its vault key, so no key is created (#966).
+    """
     from envdrift.encryption import EncryptionProvider
 
     keys_file = mapping.folder_path / (context.command.sync_config.env_keys_filename or ".env.keys")
-    if context.encryption.provider == EncryptionProvider.DOTENVX and not keys_file.exists():
+    if (
+        context.encryption.provider == EncryptionProvider.DOTENVX
+        and vault_key is None
+        and not keys_file.exists()
+    ):
         _print_line(
             "  [yellow]![/yellow] {} [yellow]- warning: no {} file, will generate new key[/yellow]",
             env_file,
@@ -635,7 +694,9 @@ def _encrypt_one(task: _EncryptTask, context: _LockEncryptContext, state: _LockS
         EncryptionProvider,
     )
 
-    kwargs = _lock_encrypt_kwargs(context, task.env_keys_file, task.effective_environment)
+    kwargs = _lock_encrypt_kwargs(
+        context, task.env_keys_file, task.effective_environment, task.vault_key
+    )
     try:
         if context.encryption.provider == EncryptionProvider.DOTENVX:
             lock = state.dotenvx_locks.get(task.env_keys_file.resolve())
@@ -680,7 +741,9 @@ def _record_lock_encrypt_result(
         state.error_count += 1
         return
     task = outcome.task
-    file = _LockFile(task.mapping, task.env_file, task.env_keys_file, task.effective_environment)
+    file = _LockFile(
+        task.mapping, task.env_file, task.env_keys_file, task.effective_environment, task.vault_key
+    )
     if not _normalize_after_encrypt(file, context, state):
         return
     _print_line("  [green]+[/green] {} [dim]- encrypted[/dim]", outcome.task.env_file)

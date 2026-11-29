@@ -219,12 +219,17 @@ def test_seed_public_key_keeps_a_shebang_first_and_names_a_custom_keys_file(tmp_
 # --- planning: reuse the held key or refuse (#938, B4) -------------------------
 
 
-def _plan(env_text: str, keys_text: str | None, tmp_path: Path, name: str = NAME):
-    return plan_key_reuse(
-        env_text,
-        keys_text,
-        KeyTarget(tmp_path / ".env.production", tmp_path / ".env.keys", name),
-    )
+def _plan(
+    env_text: str,
+    keys_text: str | None,
+    tmp_path: Path,
+    name: str = NAME,
+    held_key: str | None = None,
+):
+    target = KeyTarget(tmp_path / ".env.production", tmp_path / ".env.keys", name)
+    if held_key is None:
+        return plan_key_reuse(env_text, keys_text, target)
+    return plan_key_reuse(env_text, keys_text, target, held_key=held_key)
 
 
 def test_plan_without_a_held_key_changes_nothing(tmp_path: Path):
@@ -298,6 +303,34 @@ def test_plan_refuses_a_value_dotenvx_cannot_use(tmp_path: Path, value: str):
     """A garbage key fails with what is wrong, not with a "second value" (B2)."""
     with pytest.raises(KeyReuseError, match="is not a valid dotenvx key"):
         _plan("A=1\n", f"{NAME}={value}\n", tmp_path)
+
+
+# --- a key handed over in memory: ephemeral mode's vault key (#966) ------------
+
+
+def test_plan_seeds_a_given_key_without_a_keys_file(tmp_path: Path):
+    plan = _plan("A=1\n", None, tmp_path, held_key=K1)
+    assert plan.held_key == K1
+    assert plan.public_key == PUB1
+    assert public_key_values(plan.env_text) == [PUB1]
+
+
+def test_plan_uses_the_given_key_whatever_the_keys_file_holds(tmp_path: Path):
+    """The given key is the key: a stale keys file is not read for it."""
+    plan = _plan("A=1\n", f"{NAME}={K2}\n{NAME}={K1}\n", tmp_path, held_key=K1)
+    assert plan.public_key == PUB1
+    assert public_key_values(plan.env_text) == [PUB1]
+
+
+def test_plan_refuses_a_given_key_dotenvx_cannot_use(tmp_path: Path):
+    with pytest.raises(KeyReuseError, match=f"The key given for {NAME} is not a valid dotenvx"):
+        _plan("A=1\n", None, tmp_path, held_key="f" * 64)
+
+
+def test_plan_refuses_a_file_encrypted_under_another_key_than_the_given_one(tmp_path: Path):
+    text = f'DOTENV_PUBLIC_KEY_PRODUCTION="{PUB2}"\nA=encrypted:abc\nB=new\n'
+    with pytest.raises(KeyReuseError, match="encrypted with another public key"):
+        _plan(text, None, tmp_path, held_key=K1)
 
 
 def test_plan_refuses_a_header_it_cannot_rewrite(tmp_path: Path):

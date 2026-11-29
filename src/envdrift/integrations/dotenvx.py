@@ -1498,6 +1498,7 @@ class DotenvxWrapper:
         env: dict[str, str] | None = None,
         cwd: Path | str | None = None,
         environment: str | None = None,
+        held_key: str | None = None,
     ) -> None:
         """
         Encrypt the specified .env file in place, with the key the folder holds.
@@ -1524,6 +1525,9 @@ class DotenvxWrapper:
             cwd (Path | str | None): Optional working directory for the subprocess.
             environment (str | None): The mapping environment of a mapped file, whose
                 key the folder holds as ``DOTENV_PRIVATE_KEY_<ENVIRONMENT>``.
+            held_key (str | None): The key to encrypt with when the folder keeps it
+                off disk: ephemeral mode's vault key (#966). Only its public key is
+                written, into the file's header; the keys file is not read for it.
 
         Raises:
             DotenvxFilenameError: If the filename is not compatible with dotenvx.
@@ -1558,7 +1562,7 @@ class DotenvxWrapper:
         # Snapshot both files before anything changes, so every refusal or
         # failure below restores the exact original bytes (CRLF included).
         snapshot = _EncryptSnapshot.take(env_file, keys_file)
-        plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd)
+        plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd, held_key)
 
         # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
         # misparses them as flags and fabricates a different file (#474).
@@ -1598,13 +1602,14 @@ class DotenvxWrapper:
         snapshot: _EncryptSnapshot,
         environment: str | None,
         cwd: Path | str | None = None,
+        held_key: str | None = None,
     ) -> KeyReusePlan:
         """Prepare the text dotenvx will encrypt, refusing before anything is written.
 
         Line endings are normalized (CRLF/CR -> LF, so a file encrypted on
         Windows decrypts on Linux/macOS), another file's stale header is dropped
         when the file's own one is present, and the header is seeded or
-        corrected for the held key.
+        corrected for the held key: ``held_key`` when given, else the keys file's.
         """
         try:
             env_text = snapshot.env_bytes.decode("utf-8")
@@ -1622,7 +1627,7 @@ class DotenvxWrapper:
             key_name = dotenvx_key_names(env_file)[1]
         try:
             return plan_key_reuse(
-                env_text, snapshot.keys_text, KeyTarget(env_file, keys_file, key_name)
+                env_text, snapshot.keys_text, KeyTarget(env_file, keys_file, key_name), held_key
             )
         except KeyReuseError as exc:
             raise DotenvxKeyError(f"{exc} Nothing was changed.") from None

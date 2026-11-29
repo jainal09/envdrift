@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import typer
@@ -19,6 +20,17 @@ if TYPE_CHECKING:
     from .sync_lock_helpers import LockRequest, LockRuntime, _LockState
 
 
+# One mapping: its secret, folder and environment, as the sync engine reports them.
+EphemeralKeyId = tuple[str, Path, str | None]
+
+
+def ephemeral_key_id(
+    secret_name: str, folder_path: Path, environment: str | None
+) -> EphemeralKeyId:
+    """The id the vault key of an ephemeral mapping is kept under, for the encrypt step."""
+    return (secret_name, folder_path, environment)
+
+
 @dataclass(frozen=True)
 class _LocalLockKey:
     mapping: ServiceMapping
@@ -29,7 +41,13 @@ class _LocalLockKey:
     values: tuple[str, ...] = ()
 
 
-def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
+def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> dict[EphemeralKeyId, str]:
+    """Sync the keys from the vault; return the vault key of each ephemeral mapping.
+
+    An ephemeral mapping's key is fetched but never written to disk, so the encrypt
+    step must use it from memory: without it dotenvx found no key and created one
+    the vault does not hold (#966).
+    """
     from envdrift.output.rich import print_service_sync_status, print_sync_result
     from envdrift.sync.config import SyncConfigError
 
@@ -54,6 +72,18 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
         )
         raise typer.Exit(code=1)
     _stop_on_declined_update(sync_result)
+    return _ephemeral_vault_keys(sync_result)
+
+
+def _ephemeral_vault_keys(sync_result: Any) -> dict[EphemeralKeyId, str]:
+    """The fetched vault key of each ephemeral row, by its mapping."""
+    from envdrift.sync.result import SyncAction
+
+    return {
+        ephemeral_key_id(row.secret_name, row.folder_path, row.environment): row.vault_key_value
+        for row in sync_result.services
+        if row.action == SyncAction.EPHEMERAL and row.vault_key_value
+    }
 
 
 def _stop_on_declined_update(sync_result: Any) -> None:
@@ -275,6 +305,6 @@ def _verify_or_sync_lock_keys(
     console.print("[bold cyan]Step 1:[/bold cyan] Verifying keys with vault...")
     console.print()
     if request.sync_keys:
-        _sync_lock_keys(request, context)
+        state.ephemeral_keys = _sync_lock_keys(request, context)
     else:
         _verify_lock_keys(context, state, runtime)

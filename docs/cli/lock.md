@@ -131,6 +131,12 @@ Without `--force`, `lock` asks before it replaces a local key that differs from 
 vault's. Declining keeps a key the vault does not hold, so `lock` names the mapping and
 exits 1 **before** encrypting anything, as `--verify-vault` does for the same mismatch.
 
+With `ephemeral_keys = true`, the key fetched from the vault is never written to disk.
+`lock` writes its public key into the file's header and dotenvx encrypts with it, so the
+vault key decrypts the file and no keys file is created. A vault value that is not a
+dotenvx key is an error for that file, and nothing is encrypted with it. Run
+`lock --sync-keys` for an ephemeral mapping: plain `lock` does not fetch the vault key.
+
 ```bash
 envdrift lock --sync-keys
 ```
