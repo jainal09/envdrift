@@ -22,6 +22,7 @@ from envdrift.output import rich as rich_output
 from envdrift.scanner.base import EXIT_OPERATIONAL_ERROR
 from envdrift.sync.config import SyncConfig
 from envdrift.sync.result import ServiceSyncResult, SyncAction
+from envdrift.utils.shell import path_word
 
 runner = CliRunner()
 
@@ -178,7 +179,8 @@ def test_encrypt_check_report_shows_bracketed_paths_and_names(bracketed_folder: 
     assert f"Encryption Status: {env_file}" in out
     assert "* A[/x]_TOKEN" in out
     assert "* 'A[/x]_TOKEN' has a name suggesting sensitive data" in out
-    assert f"Run: envdrift encrypt {env_file}" in out
+    # The path as one shell word (#1000): a POSIX shell globs the brackets otherwise.
+    assert f"Run: envdrift encrypt {path_word(env_file)}" in out
 
 
 def test_sync_row_prints_names_paths_and_errors_as_they_are() -> None:

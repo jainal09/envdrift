@@ -19,6 +19,7 @@ from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
 from envdrift.integrations.dotenvx_keys import colon_assignments, comment_cut_names
+from envdrift.utils.shell import path_word
 
 if TYPE_CHECKING:
     pass
@@ -658,10 +659,12 @@ class EncryptionDetector:
                 f"{', '.join(sorted(report.plaintext_secrets))}"
             )
 
+            # One shell word, so the command runs as printed for a path with a space (#1000).
+            word = path_word(report.path)
             if backend == "sops":
-                recommendations.append(f"Run: envdrift encrypt --backend sops {report.path}")
+                recommendations.append(f"Run: envdrift encrypt --backend sops {word}")
             else:
-                recommendations.append(f"Run: envdrift encrypt {report.path}")
+                recommendations.append(f"Run: envdrift encrypt {word}")
 
         if not report.is_fully_encrypted and report.encrypted_vars:
             recommendations.append(

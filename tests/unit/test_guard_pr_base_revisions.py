@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from envdrift.cli import app
 from envdrift.scanner.base import EXIT_OPERATIONAL_ERROR
+from envdrift.utils.shell import shell_word
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git binary not available")
 
@@ -135,4 +136,6 @@ def test_a_base_shaped_like_a_fetch_option_runs_no_command(repo: Path, prefix: s
 
     assert not marker.exists()
     assert result.exit_code == EXIT_OPERATIONAL_ERROR, result.output
-    assert f"(e.g. 'git fetch origin --end-of-options {option}')" in " ".join(result.stderr.split())
+    # The base as one shell word (#1000): unquoted, the `;` ended the suggested fetch.
+    fetch = f"git fetch origin --end-of-options {shell_word(option)}"
+    assert f"(e.g. `{fetch}`)" in " ".join(result.stderr.split())

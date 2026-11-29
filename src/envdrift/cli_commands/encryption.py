@@ -7,7 +7,6 @@ Supports multiple encryption backends:
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -35,6 +34,7 @@ from envdrift.output.rich import (
     print_warning,
 )
 from envdrift.utils.git import ensure_gitignore_entries
+from envdrift.utils.shell import path_word, shell_word
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
 if TYPE_CHECKING:
@@ -323,7 +323,7 @@ def _refuse_cross_backend_encryption(
             f"{env_file} is already encrypted with {report_backend}, but the "
             f"{backend.value} backend was selected. Double-encrypting would nest "
             f"ciphertexts and break decryption. Decrypt it first with "
-            f"`envdrift decrypt {env_file} --backend {report_backend}` or re-run with "
+            f"`envdrift decrypt {path_word(env_file)} --backend {report_backend}` or re-run with "
             f"`--backend {report_backend}`."
         )
         raise typer.Exit(code=1)
@@ -901,23 +901,26 @@ def _verify_decryption_with_vault(
                 console.print("[yellow]The team's shared vault key won't work![/yellow]")
                 console.print()
                 console.print("[bold]To fix:[/bold]")
-                console.print(Text(f"  1. Restore the encrypted file: git restore {env_file}"))
+                # Each value is one word for the user's shell, so the commands run as
+                # printed: an unquoted path with a space split in two (#1000).
+                file_word = path_word(env_file)
+                console.print(Text(f"  1. Restore the encrypted file: git restore {file_word}"))
 
                 # Construct sync command with the same provider options
                 sync_cmd = "envdrift sync --force"
                 if config_path:
-                    sync_cmd += f" -c {shlex.quote(str(config_path))}"
-                sync_cmd += f" -p {shlex.quote(provider)}"
+                    sync_cmd += f" -c {path_word(config_path)}"
+                sync_cmd += f" -p {shell_word(provider)}"
                 if vault_url:
-                    sync_cmd += f" --vault-url {shlex.quote(vault_url)}"
+                    sync_cmd += f" --vault-url {shell_word(vault_url)}"
                 if region:
-                    sync_cmd += f" --region {shlex.quote(region)}"
+                    sync_cmd += f" --region {shell_word(region)}"
                 if project_id:
-                    sync_cmd += f" --project-id {shlex.quote(project_id)}"
+                    sync_cmd += f" --project-id {shell_word(project_id)}"
                 console.print(Text(f"  2. Restore vault key locally: {sync_cmd}"))
 
                 console.print(
-                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {env_file}")
+                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {file_word}")
                 )
                 return False
 

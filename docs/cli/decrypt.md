@@ -241,6 +241,10 @@ steps:
   values are appended after CLI/config/environment resolution.
 - `envdrift encrypt <file>` to re-encrypt with the vault key
 
+Each step names the file, the config path and each value as one shell word, quoted for
+your shell when it needs quotes, so the steps run as printed (see
+[Output Streams](index.md#output-streams)).
+
 !!! note "`--verify-vault` only verifies — it does not fetch the key"
     This is a **read-only CI check**: it fetches the vault key, tests decryption
     against a byte-for-byte copy of the file in a throwaway temp dir, and discards

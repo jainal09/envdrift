@@ -72,6 +72,14 @@ brackets and backslashes in them are never read as terminal styling, so
 `:name:` code in such text into an emoji, so `:fire:.env` is printed as written
 too.
 
+A command that envdrift suggests you run, such as the `Run:` line of `encrypt --check`,
+the repair steps of `decrypt --verify-vault`, the next step `init` prints or the fix in a
+`guard` finding, names each path and value as one shell word, so it runs as printed when
+you paste it. A word that needs quotes gets them: single quotes on Linux and macOS
+(`'my dir/.env.production'`), double quotes on Windows (`"my dir\.env.production"`). A
+path that starts with `-` gets a leading `./` (`.\` on Windows), so the command does not
+read it as an option.
+
 ## Quick Examples
 
 ```bash

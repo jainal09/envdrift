@@ -523,9 +523,9 @@ def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, wo
     ``subprocess.list2cmdline`` quoted only a space or a tab, so ``prod&secrets.env``
     split the printed recovery command in two under cmd.exe. None: left as it is.
     """
-    from envdrift.core.partial_encryption import _windows_word
+    from envdrift.utils.shell import windows_word
 
-    assert _windows_word(text) == (text if word is None else word)
+    assert windows_word(text) == (text if word is None else word)
 
 
 @pytest.mark.parametrize(
@@ -549,9 +549,10 @@ def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(name: st
     """
     import shlex
 
-    from envdrift.core.partial_encryption import _expansion_note, _windows_word
+    from envdrift.core.partial_encryption import _expansion_note
+    from envdrift.utils.shell import windows_word
 
-    note = _expansion_note(_windows_word(name), windows=True)
+    note = _expansion_note(windows_word(name), windows=True)
     assert ("can change even in double quotes" in note) is warned, note
     assert _expansion_note(shlex.quote(name), windows=False) == ""
 

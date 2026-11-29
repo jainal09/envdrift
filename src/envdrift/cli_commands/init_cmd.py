@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import keyword
-import shlex
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -16,6 +15,7 @@ from pydantic_settings import BaseSettings
 from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.utils.shell import path_word, shell_word
 from envdrift.utils.text import styled_text
 
 # Pydantic protects the ``model_`` attribute namespace: a BaseModel/BaseSettings
@@ -427,18 +427,19 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     isn't the default ``.env`` (otherwise the suggestion would validate the wrong
     file), and ``--service-dir <parent>`` when ``--output`` is in a subdirectory
     (``validate`` defaults ``--service-dir`` to the cwd, so a project-root schema
-    needs no flag; ``output.stem`` alone would drop the directory and fail). Path
-    arguments are shell-quoted so the command is copy/paste-safe with spaces. The
+    needs no flag; ``output.stem`` alone would drop the directory and fail). Each
+    argument is one word for the user's shell, so the command is copy/paste-safe:
+    an unquoted module name with a space split ``--schema`` in two (#1000). The
     command is printed as literal text: a path holding ``[/x]`` raised ``MarkupError``
     after the module was written, and ``cfg[bold]`` was named ``cfg`` (#1084).
     """
     cmd = "envdrift validate"
     if env_file != Path(".env"):
-        cmd += f" {shlex.quote(str(env_file))}"
-    cmd += f" --schema {output.stem}:{class_name}"
+        cmd += f" {path_word(env_file)}"
+    cmd += f" --schema {shell_word(f'{output.stem}:{class_name}')}"
     parent = output.parent
     if parent != Path():
-        cmd += f" --service-dir {shlex.quote(str(parent))}"
+        cmd += f" --service-dir {path_word(parent)}"
     console.print(
         styled_text("\n[bold]Next:[/bold] validate your .env against it — [cyan]{}[/cyan]", cmd)
     )

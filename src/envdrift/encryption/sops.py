@@ -24,6 +24,7 @@ from envdrift.encryption.base import (
     EncryptionResult,
     EncryptionStatus,
 )
+from envdrift.utils.shell import path_word
 
 
 class SOPSEncryptionBackend(EncryptionBackend):
@@ -375,6 +376,8 @@ class SOPSEncryptionBackend(EncryptionBackend):
         if not existing or not self._has_sops_metadata_block(existing):
             return None
 
+        # The commands below name the file as one shell word, so they run as printed (#1000).
+        word = path_word(env_file)
         plaintext_keys = self._plaintext_keys(existing)
         if plaintext_keys:
             keys = ", ".join(sorted(plaintext_keys))
@@ -384,9 +387,9 @@ class SOPSEncryptionBackend(EncryptionBackend):
                     f"{env_file} carries SOPS metadata but still contains plaintext "
                     f"value(s): {keys}. sops refuses to re-encrypt a file with existing "
                     f"metadata, so these values are NOT protected. Recover with "
-                    f"`sops edit {env_file}`, or move the plaintext line(s) aside, run "
-                    f"`envdrift decrypt {env_file}`, re-add them, then re-run "
-                    f"`envdrift encrypt {env_file}`."
+                    f"`sops edit {word}`, or move the plaintext line(s) aside, run "
+                    f"`envdrift decrypt {word}`, re-add them, then re-run "
+                    f"`envdrift encrypt {word}`."
                 ),
                 file_path=env_file,
             )
@@ -401,7 +404,7 @@ class SOPSEncryptionBackend(EncryptionBackend):
                     f"include the requested recipient(s): {recipients}. Re-running "
                     f"encrypt cannot add recipients; use `sops rotate --add-age "
                     f"<recipient> -i --input-type dotenv --output-type dotenv "
-                    f"{env_file}` (or `sops updatekeys` with an updated .sops.yaml), "
+                    f"{word}` (or `sops updatekeys` with an updated .sops.yaml), "
                     f"or decrypt and re-encrypt."
                 ),
                 file_path=env_file,

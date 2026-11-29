@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shlex
 import subprocess  # nosec B404
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -27,6 +26,7 @@ from envdrift.integrations.dotenvx_keys import (
 )
 from envdrift.sync.operations import atomic_write
 from envdrift.utils.git import git_location_for, literal_pathspec_env
+from envdrift.utils.shell import path_word
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -241,7 +241,7 @@ class PartialEncryptionError(Exception):
             # repository that tracks the file. Run from the superproject, the mark for a
             # file in a submodule failed: the superproject tracks only the gitlink.
             git, name = _git_for_written_file(path)
-            word = _command_word(str(path))
+            word = path_word(path)
             reason = (
                 "it still holds SOPS ciphertext. Partial encryption decrypts with "
                 "dotenvx, which does not read SOPS files. To move it to dotenvx, run "
@@ -1035,40 +1035,10 @@ def _git_for_written_file(path: Path) -> tuple[str, str]:
     """
     target = _written_file(path)
     folder = _shown(target.parent)
-    git = "git" if folder == Path() else f"git -C {_command_word(str(folder))}"
+    git = "git" if folder == Path() else f"git -C {path_word(folder)}"
     if folder == Path() and not _through_symlink(path):
-        return git, _command_word(str(path))
-    return git, _command_word(target.name)
-
-
-def _command_word(text: str) -> str:
-    """``text`` as one word of a command the user pastes into a shell.
-
-    A path with a space, ``secrets/my app/.env.a`` say, split into two arguments, so
-    the printed command failed or acted on the wrong file. POSIX shells read
-    ``shlex.quote``; Windows shells read ``_windows_word``. A word that starts with ``-``
-    is given a leading ``./`` (``.\\`` on Windows), the same file: git read ``-prod.env`` as
-    an option and refused the command, and envdrift's own commands would too.
-    """
-    if text.startswith("-"):
-        text = f"{os.curdir}{os.sep}{text}"  # not Path: it drops a leading "."
-    if os.name == "nt":
-        return _windows_word(text)
-    return shlex.quote(text)
-
-
-def _windows_word(text: str) -> str:
-    """``text`` as one word for cmd.exe and PowerShell alike.
-
-    A word of only letters, digits and ``_.:\\/~-`` means nothing else to either shell,
-    so it stays as it is (``C:\\Users\\RUNNER~1\\...``). Any other word is put in double
-    quotes, which both read: a space or ``&`` there split the command in two, and
-    ``|``, ``<``, ``>``, ``^``, ``(``, ``)``, ``;``, ``,`` and ``@`` are each special to one
-    of them. A Windows file name cannot hold a double quote, so none needs escaping.
-    """
-    if re.fullmatch(r"[\w.:\\/~-]+", text):
-        return text
-    return f'"{text}"'
+        return git, path_word(path)
+    return git, path_word(target.name)
 
 
 # Read even inside double quotes: cmd.exe expands %NAME% (and !NAME! with delayed expansion), and
@@ -1079,7 +1049,7 @@ _READ_IN_DOUBLE_QUOTES = frozenset("%!$`\u201c\u201d\u201e")
 def _expansion_note(*words: str, windows: bool = os.name == "nt") -> str:
     """A warning when a printed Windows command word holds what a shell still changes, else "".
 
-    Double quotes (``_windows_word``) keep a space or ``&`` in one word, but no quoting keeps
+    Double quotes (``windows_word``) keep a space or ``&`` in one word, but no quoting keeps
     ``%NAME%`` from cmd.exe and ``$NAME`` from PowerShell alike. A command that names such a file
     acts on another path: the SOPS advice's mark misses the file, and the decrypt after it leaves
     plaintext that `git add .` stages. POSIX words (``shlex.quote``) keep every character.
@@ -1209,7 +1179,7 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
     # The advice depends on why the mark failed: git checkout can restore
     # only a file git has a copy of.
     reason = unprotected_reason(path)
-    word = _command_word(str(path))
+    word = path_word(path)
     if reason.startswith("untracked"):
         return (
             f"{lead}, and git does not track it, so a plain `git add .` WILL stage "

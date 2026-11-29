@@ -265,6 +265,31 @@ class TestFindingPathDisplay:
             f"Run 'envdrift encrypt {Path('proj/a.env')}'. Not {raw}.bak, {other} or x{raw}."
         )
 
+    @pytest.mark.parametrize(
+        ("cwd_name", "folder"),
+        [("it's here", "proj"), ("plain", "-proj")],
+        ids=["quotes-dropped", "word-made"],
+    )
+    def test_a_command_names_the_shown_path_as_one_shell_word(
+        self, tmp_path: Path, cwd_name: str, folder: str
+    ):
+        """A command keeps naming the file as one shell word in its new name (#1000).
+
+        A quote in the cwd split the raw path's word, so the absolute temp path stayed in
+        the command; a shown path that starts with ``-`` was read as an option.
+        """
+        from envdrift.utils.shell import path_word
+
+        cwd = tmp_path / cwd_name
+        raw = cwd / folder / ".env"
+        finding = make_finding(raw, description=f"Run `envdrift encrypt {path_word(raw)}` now.")
+
+        shown = FindingPathDisplay([Path(folder)], cwd=cwd).finding(finding)
+
+        assert shown.file_path == Path(folder) / ".env"
+        expected = f"Run `envdrift encrypt {path_word(Path(folder) / '.env')}` now."
+        assert shown.description == expected
+
     def test_finding_already_in_display_form_is_returned_as_is(self, tmp_path: Path):
         finding = make_finding("proj/.env")
 

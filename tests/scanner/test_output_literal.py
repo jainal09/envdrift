@@ -30,6 +30,7 @@ from envdrift.scanner.base import (
 )
 from envdrift.scanner.engine import ScanEngine
 from envdrift.scanner.output import format_rich
+from envdrift.utils.shell import path_word
 
 runner = CliRunner()
 
@@ -62,7 +63,8 @@ def test_closing_tag_in_a_path_is_reported_instead_of_crashing(
 
     assert result.exit_code == EXIT_CRITICAL_FINDINGS, result.output
     assert isinstance(result.exception, SystemExit), repr(result.exception)
-    expected = "Run 'envdrift encrypt " + str(Path("cfg[/x]/a.env")) + "' before committing."
+    # The path as one shell word (#1000): a POSIX shell globs the brackets otherwise.
+    expected = f"Run `envdrift encrypt {path_word(Path('cfg[/x]/a.env'))}` before committing."
     assert expected in " ".join(result.output.split())
 
 
@@ -75,8 +77,8 @@ def test_known_tag_in_a_path_names_the_real_file(
     result = _guard(".", "--native-only", "--ci")
 
     assert result.exit_code == EXIT_CRITICAL_FINDINGS, result.output
-    real = str(Path("cfg[bold]/a.env"))
-    assert f"Run 'envdrift encrypt {real}' before committing." in result.output
+    real = path_word(Path("cfg[bold]/a.env"))
+    assert f"Run `envdrift encrypt {real}` before committing." in result.output
     assert "envdrift encrypt " + str(Path("cfg/a.env")) not in result.output
 
 

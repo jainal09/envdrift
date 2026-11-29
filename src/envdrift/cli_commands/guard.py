@@ -64,6 +64,7 @@ from envdrift.scanner.output import (
     format_sarif_error,
 )
 from envdrift.utils.git import without_git_location
+from envdrift.utils.shell import path_word, shell_word
 from envdrift.utils.text import strip_ansi, styled_text
 
 if TYPE_CHECKING:
@@ -333,10 +334,12 @@ def _remap_finding_paths(
     the per-scanner results embedded in the aggregate) must point at the real
     cwd-relative repo paths in every output mode, exactly like the other
     collection branches (#476). Descriptions are rewritten too: scanners embed
-    the scanned path in prose (e.g. native's "Run 'envdrift encrypt <path>'"),
+    the scanned path in prose (e.g. native's "Run `envdrift encrypt <path>`"),
     and a mirror temp path there is both a leak and a dead suggestion — the
     directory is deleted right after the scan. Scanner warnings are rewritten
     for the same reason: the native scanner names a file too big to scan in one.
+    A command names the path as one shell word, which is renamed first, to the
+    display path's word, so the command still runs as printed (#1000).
     """
 
     renames = _mirror_renames(display_paths)
@@ -351,8 +354,8 @@ def _remap_finding_paths(
             return finding
         description = finding.description
         for mirror_str in (str(finding.file_path), str(resolved)):
-            if mirror_str in description:
-                description = description.replace(mirror_str, str(display))
+            description = description.replace(path_word(mirror_str), path_word(display))
+            description = description.replace(mirror_str, str(display))
         return dataclasses.replace(finding, file_path=display, description=description)
 
     # dataclasses.replace carries every unlisted field forward, so a future
@@ -550,13 +553,14 @@ def _collect_pr_base_targets(pr_base: str, json_output: bool, sarif: bool) -> li
             # git ends some messages with a full stop and not others (``bad
             # revision 'x...HEAD'``): end the reason with exactly one. The
             # suggested fetch keeps a base that starts with ``-`` a ref, as
-            # the fetch above does.
+            # the fetch above does, and names it as one shell word (#1000).
             end_of_options = "--end-of-options " if base_ref.startswith("-") else ""
+            fetch = f"git fetch origin {end_of_options}{shell_word(base_ref)}"
             _emit_error(
                 json_output,
                 sarif,
                 f"--pr-base '{pr_base}' could not be diffed against: {reason.rstrip('.')}. "
-                f"Fetch or fix the base ref (e.g. 'git fetch origin {end_of_options}{base_ref}').",
+                f"Fetch or fix the base ref (e.g. `{fetch}`).",
             )
             # An unresolvable base ref is an operational failure, not a
             # critical finding: exit 6, never 1 (#526 contract).

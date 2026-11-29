@@ -14,6 +14,7 @@ from envdrift.core.diff import DiffResult, DiffType
 from envdrift.core.encryption import EncryptionReport
 from envdrift.core.schema import SchemaMetadata
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult
+from envdrift.utils.shell import path_word
 from envdrift.utils.text import styled_text
 
 if TYPE_CHECKING:
@@ -291,19 +292,18 @@ def print_encryption_report(report: EncryptionReport) -> None:
             console.print(styled_text("  [yellow]*[/yellow] {}", warning))
         console.print()
 
-    # Recommendation
+    # Recommendation: the path is one shell word, so the command runs as printed (#1000).
     if report.plaintext_secrets:
         console.print("[bold]Recommendation:[/bold]")
+        word = path_word(report.path)
         if report.detected_backend == "sops":
             console.print(
                 styled_text(
-                    "  Run: [cyan]envdrift encrypt --backend sops[/cyan] [dim]{}[/dim]", report.path
+                    "  Run: [cyan]envdrift encrypt --backend sops[/cyan] [dim]{}[/dim]", word
                 )
             )
         else:
-            console.print(
-                styled_text("  Run: [cyan]envdrift encrypt[/cyan] [dim]{}[/dim]", report.path)
-            )
+            console.print(styled_text("  Run: [cyan]envdrift encrypt[/cyan] [dim]{}[/dim]", word))
         console.print()
 
 

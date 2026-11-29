@@ -51,6 +51,7 @@ from envdrift.scanner.patterns import (
 )
 from envdrift.utils.deadline import run_tool
 from envdrift.utils.git import GitError, git_tracks, without_git_location
+from envdrift.utils.shell import path_word
 from envdrift.utils.text import line_and_column, split_lines
 
 # Encryption markers for dotenvx
@@ -922,7 +923,9 @@ class NativeScanner(ScannerBackend):
         # stages it (git_tracks reads the index, which covers both: the index of the
         # file's repository, not one a git hook exported). Either way it bypasses the
         # env-file/pattern checks below. When git cannot tell, git_tracks raises
-        # GitError and the scan fails (#1016).
+        # GitError and the scan fails (#1016). Each command names the file by its path,
+        # as one shell word, so it runs as printed: the name alone missed a key file in
+        # another folder, and a path with a space split in two (#1000).
         if self._is_private_key_file(file_path):
             if git_tracks(file_path, env=without_git_location()):
                 findings.append(
@@ -934,7 +937,7 @@ class NativeScanner(ScannerBackend):
                             f"Private key file '{file_path.name}' is tracked or staged "
                             "in git. Anyone with repository access can decrypt every "
                             "secret it protects. Do NOT encrypt it — remove it from git "
-                            f"('git rm --cached {file_path.name}'), rotate the exposed "
+                            f"(`git rm --cached {path_word(file_path)}`), rotate the exposed "
                             "key(s), and add '.env.keys' to .gitignore."
                         ),
                         severity=FindingSeverity.CRITICAL,
@@ -971,7 +974,7 @@ class NativeScanner(ScannerBackend):
                 rule_description = "Unencrypted Environment File"
                 description = (
                     f"Environment file '{file_path.name}' is not encrypted. "
-                    f"Run 'envdrift encrypt {file_path}' before committing."
+                    f"Run `envdrift encrypt {path_word(file_path)}` before committing."
                 )
                 severity = FindingSeverity.HIGH
             findings.append(
