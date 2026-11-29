@@ -743,7 +743,8 @@ class SyncEngine:
         if vault_key is None:
             env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
             return _stage_first_key(env_keys_path, key_name, temp_dir)
-        single, key = _one_key(vault_key, f"vault secret {mapping.secret_name!r}", key_name)
+        # Named by its folder: the warning must carry nothing read from the secret.
+        single, key = _one_key(vault_key, f"the vault for {mapping.folder_path}", key_name)
         if key is not None:
             child_env[key_name] = key
         return single
