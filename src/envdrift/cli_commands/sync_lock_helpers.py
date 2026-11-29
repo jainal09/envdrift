@@ -107,6 +107,8 @@ class _LockState:
     declined: list[Path] = field(default_factory=list)
     # The vault key ``--sync-keys`` fetched for each ephemeral mapping, never on disk (#966).
     ephemeral_keys: dict[EphemeralKeyId, str] = field(default_factory=dict, repr=False)
+    # The keys files lock wrote or used, which git must ignore (#1091).
+    keys_files: list[Path] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -650,6 +652,7 @@ def _process_lock_mapping(
     )
     if _unusable_vault_key(file, state):
         return
+    _note_keys_file(file, context, state)
     before = _metadata_bytes(file, context)
     content = _read_lock_content(file, context, state)
     file = replace(file, rewrites=_metadata_rewrites(file, before))
@@ -659,6 +662,36 @@ def _process_lock_mapping(
     if _settled_files(state) == settled:
         # Refused, declined or failed: the header rename was not asked for (#1026).
         _put_back_metadata(file, state)
+
+
+def _note_keys_file(file: _LockFile, context: _LockEncryptContext, state: _LockState) -> None:
+    """Keep the keys file lock reads and dotenvx may write, to make git ignore it after."""
+    from envdrift.encryption import EncryptionProvider
+
+    if context.request.check_only or context.encryption.provider != EncryptionProvider.DOTENVX:
+        return
+    if file.keys_file not in state.keys_files:
+        state.keys_files.append(file.keys_file)
+
+
+def _protect_lock_keys_files(state: _LockState) -> None:
+    """Make git ignore each keys file lock wrote or used; fail each git would still stage.
+
+    dotenvx writes a new private key to the keys file when the folder holds none, and
+    nothing gitignored it: the next `git add -A` staged the key while lock said the files
+    were ready to commit (#1091). This is encrypt's check (``protect_keys_file``): an entry
+    goes in .gitignore, and a file git still does not ignore (it tracks it, or a ``!`` rule
+    re-includes it) is an error that names the file and the fix.
+    """
+    from envdrift.cli_commands.encryption import protect_keys_file, unwritable_gitignore_message
+
+    for keys_file in state.keys_files:
+        try:
+            problem = protect_keys_file(keys_file)
+        except (OSError, UnicodeError) as exc:
+            problem = unwritable_gitignore_message(keys_file, exc)
+        if problem is not None:
+            _record_lock_key_error(keys_file, problem, state)
 
 
 def _lock_file_content(
@@ -915,6 +948,7 @@ def _encrypt_lock_files(
         _process_lock_mapping(mapping, context, state)
     if request.force and state.tasks:
         _run_lock_encrypt_tasks(context, state)
+    _protect_lock_keys_files(state)
 
 
 def _print_lock_summary(

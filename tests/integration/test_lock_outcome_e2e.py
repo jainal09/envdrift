@@ -9,7 +9,9 @@ real ``envdrift`` CLI as a subprocess with the real ``dotenvx`` binary on real f
 from __future__ import annotations
 
 import os
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -334,3 +336,117 @@ class TestCustomEnvFileHeaderPutBack:
         assert "DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT" not in env_text
         assert "DOTENV_PRIVATE_KEY_PRODUCTION=" in keys_text
         assert "DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT" not in keys_text
+
+
+def _git(repo: Path, env: dict[str, str], *args: str) -> str:
+    """Run the real git in ``repo``, failing the test when it fails."""
+    result = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        + list(args),
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+class TestKeysFileStaysUnstaged:
+    """#1091: lock never leaves the keys file it writes or uses for `git add -A` to stage.
+
+    dotenvx writes a new private key to ``svc/.env.keys`` when the folder holds none.
+    lock said the files were ready to commit, with no ``.gitignore`` at all, and the next
+    ``git add -A`` staged the key.
+    """
+
+    @pytest.fixture
+    def env(self, integration_env: dict[str, str]) -> dict[str, str]:
+        return {**_child_env(integration_env), "COLUMNS": "1000"}  # no command folded
+
+    @pytest.fixture
+    def repo(self, tmp_path: Path, env: dict[str, str]) -> Path:
+        root = tmp_path / "project"
+        _project(root, ["svc"])
+        _git(root, env, "init", "-q")
+        return root
+
+    @pytest.mark.parametrize(
+        ("args", "answers"), [(["--force"], None), ([], "y\n")], ids=["force", "interactive"]
+    )
+    def test_the_keys_file_lock_writes_is_gitignored(
+        self,
+        args: list[str],
+        answers: str | None,
+        repo: Path,
+        env: dict[str, str],
+        envdrift_cmd: list[str],
+    ) -> None:
+        result = _lock(envdrift_cmd, args, repo, env, answers)
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "ready to commit" in out
+        assert (repo / "svc" / ".env.keys").is_file()
+        assert "svc/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+        _git(repo, env, "check-ignore", "-q", "svc/.env.keys")
+
+    def test_a_custom_keys_filename_is_gitignored(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """lock writes ``[vault.sync] env_keys_filename``, not always ``.env.keys``."""
+        config = repo / "envdrift.toml"
+        config.write_text(
+            CONFIG
+            + '\n[vault.sync]\nenv_keys_filename = ".secrets.keys"\n'
+            + MAPPING.format(secret="svc-key", folder="svc"),
+            encoding="utf-8",
+        )
+
+        result = _lock(envdrift_cmd, ["--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert (repo / "svc" / ".secrets.keys").is_file()
+        assert not (repo / "svc" / ".env.keys").exists()
+        assert "svc/.secrets.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+
+    def test_a_tracked_keys_file_fails_closed(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """The key is in the history: lock names the file and how to untrack it."""
+        keys_file = repo / "svc" / ".env.keys"
+        keys_file.write_text(f"DOTENV_PRIVATE_KEY_PRODUCTION={_other_key()}\n", encoding="utf-8")
+        _git(repo, env, "add", "svc/.env.keys")
+        _git(repo, env, "commit", "-q", "-m", "keys")
+
+        result = _lock(envdrift_cmd, ["--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert "git tracks svc/.env.keys, which holds the private key" in out
+        assert "ready to commit" not in out
+        assert "Lock complete" not in out
+        untrack = re.search(r"Run `(git rm --cached -- [^`]+)`, commit that", out)
+        assert untrack, out
+        _git(repo, env, *shlex.split(untrack.group(1))[1:])
+        assert "svc/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+
+    def test_a_re_included_keys_file_fails_closed(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """A deeper ``!.env.keys`` beats the entry lock writes at the root."""
+        (repo / "svc" / ".gitignore").write_text("!.env.keys\n", encoding="utf-8")
+
+        result = _lock(envdrift_cmd, ["--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert (
+            "git does not ignore svc/.env.keys, which holds the private key: a rule in your "
+            "git ignore files re-includes it"
+        ) in out
+        assert "ready to commit" not in out
+        assert "svc/.env.keys" in _git(repo, env, "add", "-A", "--dry-run")

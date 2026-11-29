@@ -246,6 +246,18 @@ When a file was encrypted under another name (for example `.env.local` renamed t
 the expected name, renaming the header to match. Nothing is re-encrypted and the old key line
 is kept. `--check` reports it as `would re-key`.
 
+### The keys file stays out of git
+
+dotenvx writes a new private key to the keys file when the folder holds none. After it is
+done with the files, `lock` makes git ignore each keys file it wrote or used, as
+[`encrypt`](encrypt.md) does: it adds the file to the repository's `.gitignore` (saying so)
+and then asks git whether it ignores it. An entry has no effect on a file git already tracks,
+nor on one that a later `!` rule re-includes, so in those cases `lock` exits 1 and names the
+file, never saying the files are ready to commit. For a committed keys file it says to run
+`git rm --cached -- <file>`, commit that, and rotate the keys its history holds; for a `!`
+rule, to remove or narrow it. A `.gitignore` that cannot be read or written is an error too.
+`--check` changes nothing, so it adds no entry.
+
 ## Smart Encryption
 
 When `smart_encryption` is enabled in your configuration, the `lock` command will skip
@@ -512,6 +524,7 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | 1    | A key change was refused (two keys for one file, or dotenvx did not reuse the held key)   |
 | 1    | `--all`: a skipped secrets-only environment still holds plaintext (run `envdrift push`)    |
 | 1    | A file was left in plaintext because encrypting it was declined at the prompt             |
+| 1    | git would stage a keys file `lock` wrote or used (it tracks it, or a `!` rule re-includes it) |
 
 ## Configuration File Format
 
