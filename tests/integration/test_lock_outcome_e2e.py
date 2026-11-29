@@ -8,11 +8,16 @@ real ``envdrift`` CLI as a subprocess with the real ``dotenvx`` binary on real f
 
 from __future__ import annotations
 
+import os
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from envdrift.integrations.dotenvx_keys import private_key_scalar, public_key_for
+from envdrift.sync.operations import EnvKeysFile
 
 pytestmark = [
     pytest.mark.integration,
@@ -168,3 +173,164 @@ class TestDeclinedPrompt:
         assert "Lock complete! Your environment files are encrypted and ready to commit." in out
         assert "Not locked" not in out
         assert "encrypted:" in files["svc"].read_text(encoding="utf-8")
+
+
+CUSTOM_CONFIG = (
+    CONFIG
+    + """
+[[vault.sync.mappings]]
+secret_name = "svc-key"
+folder_path = "svc"
+environment = "production"
+env_file = "custom.env"
+"""
+)
+
+
+def _dotenvx(args: list[str], cwd: Path) -> None:
+    """Run the real dotenvx in ``cwd`` with no key from the environment."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_")}
+    result = subprocess.run(
+        ["dotenvx", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _other_key() -> str:
+    """A fresh dotenvx private key."""
+    while True:
+        key = secrets.token_hex(32)
+        if private_key_scalar(key) is not None:
+            return key
+
+
+class TestCustomEnvFileHeaderPutBack:
+    """#1026: a custom ``env_file`` lock does not finish keeps its dotenvx header as it was.
+
+    dotenvx names a ``custom.env`` key ``DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT`` and writes a
+    ``# custom.env`` line, so lock always has a rename to make before it decides.
+    """
+
+    def _project(self, root: Path) -> Path:
+        root.mkdir(parents=True)
+        (root / "envdrift.toml").write_text(CUSTOM_CONFIG, encoding="utf-8")
+        (root / "svc").mkdir()
+        return root / "svc"
+
+    def _encrypted_with_another_key(self, svc: Path) -> None:
+        """custom.env encrypted with key A plus a new plaintext value; .env.keys holds key B."""
+        (svc / "custom.env").write_text("API_TOKEN=secret-a\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", "custom.env"], svc)
+        (svc / ".env.keys").unlink()
+        with (svc / "custom.env").open("a", encoding="utf-8") as handle:
+            handle.write("NEW_TOKEN=plain-new\n")
+        (svc / ".env.keys").write_text(
+            f"DOTENV_PRIVATE_KEY_PRODUCTION={_other_key()}\n", encoding="utf-8"
+        )
+
+    def _snapshot(self, svc: Path) -> tuple[bytes, bytes]:
+        before = ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes())
+        assert b"DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT" in before[0]
+        assert b"# custom.env" in before[0]
+        return before
+
+    @pytest.mark.parametrize(
+        ("args", "answers"), [(["--force"], None), ([], "y\n")], ids=["force", "interactive"]
+    )
+    def test_refused_encryption_leaves_both_files_as_they_were(
+        self,
+        args: list[str],
+        answers: str | None,
+        tmp_path: Path,
+        integration_env: dict[str, str],
+        envdrift_cmd: list[str],
+    ) -> None:
+        svc = self._project(tmp_path / "project")
+        self._encrypted_with_another_key(svc)
+        before = self._snapshot(svc)
+
+        result = _lock(
+            envdrift_cmd, args, tmp_path / "project", _child_env(integration_env), answers
+        )
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert "encrypted with another public key" in out
+        assert "Nothing was changed." in out
+        assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
+
+    def test_declined_file_keeps_its_header(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        svc = self._project(tmp_path / "project")
+        self._encrypted_with_another_key(svc)
+        before = self._snapshot(svc)
+
+        result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
+
+        out = _norm(result)
+        assert "svc/custom.env - skipped (user declined)" in out
+        assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
+
+    def test_declined_file_decrypted_for_editing_keeps_both_key_names(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """Declining also renamed the private key in .env.keys, the user's own file."""
+        svc = self._project(tmp_path / "project")
+        (svc / "custom.env").write_text("API_TOKEN=secret-a\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", "custom.env"], svc)
+        _dotenvx(["decrypt", "-f", "custom.env"], svc)
+        before = self._snapshot(svc)
+        assert b"DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT=" in before[1]
+
+        result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
+
+        out = _norm(result)
+        assert "svc/custom.env - skipped (user declined)" in out
+        assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
+
+    def test_undone_re_label_leaves_both_files_as_they_were(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """Key A held as STAGING, plus a copied header line of a key that is not held."""
+        svc = self._project(tmp_path / "project")
+        (svc / "custom.env").write_text("API_TOKEN=secret-a\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", "custom.env"], svc)
+        key_a = EnvKeysFile(svc / ".env.keys").read_key("DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT")
+        assert key_a
+        text = (svc / "custom.env").read_text(encoding="utf-8")
+        copied = f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(_other_key())}"\n'
+        (svc / "custom.env").write_text(
+            text.replace("API_TOKEN=", copied + "API_TOKEN=", 1), encoding="utf-8"
+        )
+        (svc / ".env.keys").write_text(f"DOTENV_PRIVATE_KEY_STAGING={key_a}\n", encoding="utf-8")
+        before = self._snapshot(svc)
+
+        result = _lock(envdrift_cmd, ["--force"], tmp_path / "project", _child_env(integration_env))
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert "cannot re-label its key" in out
+        assert "nothing was changed" in out
+        assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
+
+    def test_encrypted_file_still_gets_the_canonical_names(
+        self, tmp_path: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """When lock finishes the file, the rename stays, as before."""
+        svc = self._project(tmp_path / "project")
+        (svc / "custom.env").write_text("API_TOKEN=secret-a\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", "custom.env"], svc)
+        _dotenvx(["decrypt", "-f", "custom.env"], svc)
+
+        result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "y\n")
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        env_text = (svc / "custom.env").read_text(encoding="utf-8")
+        keys_text = (svc / ".env.keys").read_text(encoding="utf-8")
+        assert "encrypted:" in env_text
+        assert "DOTENV_PUBLIC_KEY_PRODUCTION=" in env_text
+        assert "DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT" not in env_text
+        assert "DOTENV_PRIVATE_KEY_PRODUCTION=" in keys_text
+        assert "DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT" not in keys_text

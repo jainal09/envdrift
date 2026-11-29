@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -63,6 +63,15 @@ class LockRuntime:
 
 
 @dataclass(frozen=True)
+class _Rewrite:
+    """A file's bytes before and after lock renamed its dotenvx metadata (#1026)."""
+
+    path: Path
+    before: bytes = field(repr=False)
+    after: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
 class _EncryptTask:
     mapping: ServiceMapping
     env_file: Path
@@ -70,6 +79,8 @@ class _EncryptTask:
     effective_environment: str
     # The vault key of an ephemeral mapping, kept in memory only (#966).
     vault_key: str | None = field(default=None, repr=False)
+    # The header rename to undo if the encryption fails (#1026).
+    rewrites: tuple[_Rewrite, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -118,6 +129,9 @@ class _LockFile:
     # The vault key of an ephemeral mapping: lock encrypts with it and checks the
     # file against it, in place of the keys file it never writes (#966).
     vault_key: str | None = field(default=None, repr=False)
+    # What renaming a custom filename's dotenvx metadata changed, env file first,
+    # put back if lock does not finish the file (#1026).
+    rewrites: tuple[_Rewrite, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -589,6 +603,7 @@ def _queue_or_encrypt_lock_file(
             env_keys_file=file.keys_file,
             effective_environment=file.environment,
             vault_key=file.vault_key,
+            rewrites=file.rewrites,
         )
     )
     if context.encryption.provider == EncryptionProvider.DOTENVX:
@@ -614,8 +629,6 @@ def _encrypt_or_decline(file: _LockFile, context: _LockEncryptContext, state: _L
 def _process_lock_mapping(
     mapping: ServiceMapping, context: _LockEncryptContext, state: _LockState
 ) -> None:
-    from envdrift.cli_commands import encryption_helpers
-
     resolved = _resolve_lock_mapping_file(mapping, state)
     if resolved is None:
         return
@@ -637,9 +650,22 @@ def _process_lock_mapping(
     )
     if _unusable_vault_key(file, state):
         return
+    before = _metadata_bytes(file, context)
     content = _read_lock_content(file, context, state)
-    if content is None:
-        return
+    file = replace(file, rewrites=_metadata_rewrites(file, before))
+    settled = _settled_files(state)
+    if content is not None:
+        _lock_file_content(file, content, context, state)
+    if _settled_files(state) == settled:
+        # Refused, declined or failed: the header rename was not asked for (#1026).
+        _put_back_metadata(file, state)
+
+
+def _lock_file_content(
+    file: _LockFile, content: str, context: _LockEncryptContext, state: _LockState
+) -> None:
+    from envdrift.cli_commands import encryption_helpers
+
     encrypted = encryption_helpers.is_encrypted_content(
         context.encryption.provider, context.encryption.backend, content
     ) or _nothing_dotenvx_encrypts(content, context.encryption.provider)
@@ -647,6 +673,72 @@ def _process_lock_mapping(
     if _lock_content_handled(lock_content, context, state):
         return
     _queue_or_encrypt_lock_file(file, context, state)
+
+
+def _settled_files(state: _LockState) -> int:
+    """Files lock is done with: encrypted, already encrypted, re-labeled or queued."""
+    return state.encrypted + state.already_encrypted + state.relabeled + len(state.tasks)
+
+
+def _bytes_or_none(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _metadata_bytes(
+    file: _LockFile, context: _LockEncryptContext
+) -> tuple[bytes | None, bytes | None] | None:
+    """The env and keys file bytes before lock renames their dotenvx metadata.
+
+    None when it does not rename anything: a dry run, or a backend other than dotenvx.
+    """
+    from envdrift.encryption import EncryptionProvider
+
+    if context.request.check_only or context.encryption.provider != EncryptionProvider.DOTENVX:
+        return None
+    return _bytes_or_none(file.env_file), _bytes_or_none(file.keys_file)
+
+
+def _metadata_rewrites(
+    file: _LockFile, before: tuple[bytes | None, bytes | None] | None
+) -> tuple[_Rewrite, ...]:
+    """The files the rename changed, the env file first, with their bytes on each side."""
+    if before is None:
+        return ()
+    rewrites: list[_Rewrite] = []
+    for path, old in zip((file.env_file, file.keys_file), before, strict=True):
+        new = _bytes_or_none(path)
+        if old is not None and new is not None and new != old:
+            rewrites.append(_Rewrite(path, old, new))
+    return tuple(rewrites)
+
+
+def _put_back_metadata(file: _LockFile, state: _LockState) -> None:
+    """Undo lock's rename of a custom filename's dotenvx metadata in a file it did not finish.
+
+    lock renames the header (and the key in the keys file) before it decides
+    anything, so a refused, declined or failed file used to keep the rename while
+    lock said nothing was changed (#1026). A file goes back only while it still holds
+    the bytes the rename wrote, so nothing written since is lost: what dotenvx wrote,
+    or another mapping's rename of a shared keys file. The env file goes first, and
+    the keys file only once the env file is back.
+    """
+    from envdrift.sync.operations import atomic_write
+
+    for rewrite in file.rewrites:
+        try:
+            if _bytes_or_none(rewrite.path) != rewrite.after:
+                return
+            atomic_write(rewrite.path.resolve(), rewrite.before)
+        except OSError as exc:
+            _record_lock_key_error(
+                file.env_file,
+                f"could not put back the dotenvx header envdrift renamed in {rewrite.path}: {exc}",
+                state,
+            )
+            return
 
 
 def _ephemeral_vault_key(
@@ -757,27 +849,38 @@ def _run_lock_encrypt_tasks(context: _LockEncryptContext, state: _LockState) -> 
 def _record_lock_encrypt_result(
     outcome: _EncryptTaskOutcome, context: _LockEncryptContext, state: _LockState
 ) -> None:
-    if outcome.error is not None:
-        _print_line(
-            "  [red]![/red] {} [red]- error: {}[/red]", outcome.task.env_file, outcome.error
-        )
-        state.errors.append(f"{outcome.task.env_file}: encryption failed - {outcome.error}")
-        state.error_count += 1
-        return
-    if outcome.result is None or not outcome.result.success:
-        message = outcome.result.message if outcome.result else "unknown error"
-        _print_line("  [red]![/red] {} [red]- error: {}[/red]", outcome.task.env_file, message)
-        state.errors.append(f"{outcome.task.env_file}: encryption failed - {message}")
-        state.error_count += 1
-        return
     task = outcome.task
     file = _LockFile(
-        task.mapping, task.env_file, task.env_keys_file, task.effective_environment, task.vault_key
+        mapping=task.mapping,
+        env_file=task.env_file,
+        keys_file=task.env_keys_file,
+        environment=task.effective_environment,
+        vault_key=task.vault_key,
+        rewrites=task.rewrites,
     )
-    if not _normalize_after_encrypt(file, context, state):
+    failure = _lock_encrypt_failure(outcome)
+    if failure is not None:
+        _print_line("  [red]![/red] {} [red]- error: {}[/red]", task.env_file, failure)
+        state.errors.append(f"{task.env_file}: encryption failed - {failure}")
+        state.error_count += 1
+        _put_back_metadata(file, state)
         return
-    _print_line("  [green]+[/green] {} [dim]- encrypted[/dim]", outcome.task.env_file)
+    if not _normalize_after_encrypt(file, context, state):
+        _put_back_metadata(file, state)
+        return
+    _print_line("  [green]+[/green] {} [dim]- encrypted[/dim]", task.env_file)
     state.encrypted += 1
+
+
+def _lock_encrypt_failure(outcome: _EncryptTaskOutcome) -> object | None:
+    """Why a queued file's encryption failed, or None when it succeeded."""
+    if outcome.error is not None:
+        return outcome.error
+    if outcome.result is None:
+        return "unknown error"
+    if not outcome.result.success:
+        return outcome.result.message
+    return None
 
 
 def _encrypt_lock_files(

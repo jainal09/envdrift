@@ -225,6 +225,13 @@ renames it; `lock --check` changes nothing and reports that it would. Until then
 `lock --verify-vault` fails for that folder, because it checks the key under its canonical
 name before the encryption step renames anything: run a plain `lock` (or `pull`) once first.
 
+`lock` renames that metadata (the file's `DOTENV_PUBLIC_KEY_*` line, its `# <file>` line and
+the key's name in the keys file) before it decides what to do with the file. The rename stays
+when `lock` encrypts the file, re-labels its key or finds it already encrypted. When it refuses
+the file, undoes a re-label, fails the encryption or you decline the prompt, it puts both files
+back byte for byte, so "nothing was changed" holds. A file that something else changed in the
+meantime, such as a keys file another mapping shares, is left as it is.
+
 An already-encrypted file must be encrypted with the key held for it. When the key name
 holds two different keys, or the file's public key is not the held key's, the file is an
 error (also with `--check`), not "already encrypted". After `--sync-keys` replaces a local
