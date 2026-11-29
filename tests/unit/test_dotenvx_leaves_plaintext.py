@@ -90,6 +90,16 @@ class TestWrittenAssignments:
             WrittenAssignment("G", '"line one\nline two"', colon=False, split=False),
         ]
 
+    def test_a_unicode_line_separator_ends_a_line_as_a_line_break_does(self) -> None:
+        """dotenvx reads U+2028 and U+2029 as line ends, and as whitespace: so does this."""
+        text = "KEY\u2028=v\nC: a#b\u2029D=x\n"
+
+        assert written_assignments(text) == [
+            WrittenAssignment("KEY", "v", colon=False, split=True),
+            WrittenAssignment("C", "a#b", colon=True, split=False),
+            WrittenAssignment("D", "x", colon=False, split=False),
+        ]
+
 
 class TestValuesDotenvxLeavesPlaintext:
     def test_names_each_kind(self) -> None:
@@ -245,6 +255,16 @@ class TestValuesDotenvxLeavesPlaintext:
 
         assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
         assert plaintext_secret_names(env_file, plain_keys=True) == ["API_KEY", "KEY"]
+
+    def test_a_name_whose_equals_follows_a_unicode_line_separator_is_plaintext(
+        self, tmp_path: Path
+    ) -> None:
+        """dotenvx reads ``KEY``, U+2028, then ``=value1`` as ``KEY=value1``: it is plaintext."""
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(f"API_KEY={_CIPHERTEXT}\nKEY\u2028=value1\n".encode())
+
+        assert has_plaintext_secret_value(env_file, plain_keys=True)
+        assert plaintext_secret_names(env_file, plain_keys=True) == ["KEY"]
 
 
 def _no_dotenvx(*_args: object, **_kwargs: object) -> None:

@@ -73,6 +73,8 @@ _LINE_RE = re.compile(
     + _EOL
 )
 _SURROUNDING_QUOTES_RE = re.compile(_BOL + r"(['\"`])([\s\S]*)\1" + _EOL)
+# A line end in text with "\n" line ends, as ``_BOL`` and ``_EOL`` read one.
+_LINE_END_RE = re.compile(r"[\n\u2028\u2029]")
 # A value that is one token in a single pair of the quotes dotenvx reads.
 _QUOTED_TOKEN_RE = re.compile(r"(['\"`])[\s\S]*\1")
 
@@ -289,10 +291,10 @@ def written_assignments(text: str) -> list[WrittenAssignment]:
         if raw is None:
             continue
         start = match.start(2) + len(raw) - len(raw.lstrip(_JS_SPACE_CHARS))
-        line_end = flat.find("\n", match.end(2))
-        value = flat[start : len(flat) if line_end < 0 else line_end].rstrip(_JS_SPACE_CHARS)
+        line_end = _LINE_END_RE.search(flat, match.end(2))
+        value = flat[start : line_end.start() if line_end else len(flat)].rstrip(_JS_SPACE_CHARS)
         colon = flat[match.end(1)] == ":"
-        split = "\n" in flat[match.end(1) : start]
+        split = _LINE_END_RE.search(flat, match.end(1), start) is not None
         found.append(WrittenAssignment(match.group(1), value, colon, split))
     return found
 
