@@ -275,6 +275,24 @@ def test_a_mapping_with_no_env_file_to_validate_is_reported_not_validated(
     assert "Schema Validation: Valid: 0 Invalid: 0 Not validated: 1" in out
 
 
+def test_a_schema_without_validate_schema_is_refused_before_anything_runs(
+    project: Path, vault: _Vault
+) -> None:
+    """The #1088 repro: ``--schema`` alone synced, validated nothing and said nothing.
+
+    The env file fails the schema, so the run passed a check it never ran.
+    """
+    schema = _schema(project, "g4_unused_settings")
+
+    result, out = _sync("--force", "--ci", "--schema", schema, "--service-dir", "svc")
+
+    assert result.exit_code == 1, result.output
+    assert "--schema is used only with --validate-schema" in out
+    assert "All services synced successfully" not in out
+    assert vault.asked == []
+    assert not (project / "svc" / ".env.keys").exists()
+
+
 def test_the_engine_reports_a_schema_check_with_no_schema_as_not_validated(
     tmp_path: Path,
 ) -> None:

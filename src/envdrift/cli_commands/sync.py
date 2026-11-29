@@ -304,7 +304,7 @@ _ValidateSchemaOption = Annotated[
 ]
 _SchemaOption = Annotated[
     str | None,
-    typer.Option("--schema", "-s", help="Schema path for validation (with --validate-schema)"),
+    typer.Option("--schema", "-s", help="Schema path for validation (needs --validate-schema)"),
 ]
 _ServiceDirOption = Annotated[
     Path | None,
@@ -339,6 +339,8 @@ def sync(
     Exits with code 1 on vault or sync configuration errors, when run with --verify or --ci if
     any sync errors occurred, whenever a --check-decryption test fails (even without --ci), and
     when --check-decryption is requested but dotenvx is not installed (nothing can be verified).
+    --validate-schema without --schema, and --schema without --validate-schema, are refused
+    before anything runs: either way nothing would be validated.
     In verify mode a configured secret that is missing from the vault is an error even when the
     mapping has no local env file to compare against. --ci cannot prompt, so without --force a
     local key that differs from the vault is left as it is and is an error; so is an env file

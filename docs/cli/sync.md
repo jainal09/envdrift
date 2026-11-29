@@ -172,7 +172,9 @@ summary counts it under `Not validated`, never under `Valid`.
 
 ### `--schema`, `-s`
 
-Schema path for validation. Required with `--validate-schema`.
+Schema path for validation. Required with `--validate-schema`, and used only with it:
+`--schema` without `--validate-schema` validates nothing, so sync refuses to start and
+exits 1 instead of syncing as if the schema had been checked.
 
 ### `--service-dir`, `-d`
 
@@ -527,6 +529,7 @@ Sync completed with errors
 | 1    | `--ci` without `--force`: a local key differs from the vault (not updated) |
 | 1    | `--ci --validate-schema`: an env file failed schema validation              |
 | 1    | `--validate-schema` without `--schema` (nothing would be validated)         |
+| 1    | `--schema` without `--validate-schema` (the schema would not be used)       |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
 
