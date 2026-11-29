@@ -114,7 +114,8 @@ print(f"Generated: {output_path}")
 **Returns:** `Path` to generated file
 
 **Raises:** `ValueError` if `class_name` is not a valid Python identifier (or is a
-Python keyword), before any file is written.
+Python keyword), or if the generated module would not compile, before any file is
+written.
 
 **Non-identifier keys:** every `.env` key is kept — nothing is skipped and no
 warning is emitted. A key that cannot be a bare Python attribute (a leading

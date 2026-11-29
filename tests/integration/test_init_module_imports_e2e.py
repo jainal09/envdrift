@@ -2,11 +2,14 @@
 
 Drives the real ``envdrift`` CLI as a subprocess, then imports the module it
 wrote in another fresh interpreter, the way the application will, and validates
-the ``.env`` against it: a digit string too long for an ``int`` field (#1006).
+the ``.env`` against it: a digit string too long for an ``int`` field (#1006),
+and a ``.env`` path that ends the class docstring early (#1007).
 """
 
 from __future__ import annotations
 
+import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -92,5 +95,41 @@ class TestLongDigitValue:
         assert loaded.returncode == 0, _output(loaded)
         assert loaded.stdout.strip() == "True"
         validate = _validate(tmp_path, app_env)
+        assert validate.returncode == 0, _output(validate)
+        assert "Validation PASSED" in _output(validate)
+
+
+@pytest.mark.skipif(os.name == "nt", reason='a Windows file name cannot hold "')
+class TestTripleQuoteInTheEnvPath:
+    """#1007: a ``.env`` path holding ``\"\"\"`` stays inside the class docstring."""
+
+    @pytest.mark.parametrize(
+        "directory",
+        ['quote dir"""x', 'x"""\n    open("INJECTED", "w").close()\n    """'],
+        ids=["issue-path", "code-in-path"],
+    )
+    def test_the_module_imports_and_runs_no_code_from_the_path(
+        self, tmp_path: Path, integration_env: dict[str, str], directory: str
+    ) -> None:
+        """init exited 0 for a module that did not compile, or that ran the path as code."""
+        project = tmp_path / directory
+        project.mkdir()
+        env_file = project / ".env"
+        env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+        app_env = _app_env(integration_env, "APP_NAME")
+
+        init = _envdrift(["init", str(env_file), "--output", "settings.py"], project, app_env)
+
+        assert init.returncode == 0, _output(init)
+        loaded = _import_settings(
+            project, app_env, "repr((settings.Settings.__doc__, settings.Settings().APP_NAME))"
+        )
+        assert loaded.returncode == 0, _output(loaded)
+        assert ast.literal_eval(loaded.stdout.strip()) == (
+            f"Settings generated from {env_file}.",
+            "shop",
+        )
+        assert not (project / "INJECTED").exists()
+        validate = _validate(project, app_env)
         assert validate.returncode == 0, _output(validate)
         assert "Validation PASSED" in _output(validate)

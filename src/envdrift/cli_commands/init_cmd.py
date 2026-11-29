@@ -204,19 +204,43 @@ def _render_field_line(
     return f"    {field_name}: {type_hint}"
 
 
+def _docstring_text(text: str) -> str:
+    """Escape ``text`` so the generated triple-quoted docstring holds it as is.
+
+    A backslash is escaped, or a Windows path (``C:\\Users\\…``) would make
+    ``\\U``/``\\x`` look like a string escape and the module would fail to
+    compile ("truncated \\UXXXXXXXX escape"). A double quote is escaped, or a
+    path holding three of them would end the docstring early: the module would
+    not compile, or would run the rest of the path as code (#1007). A character
+    that is not printable is written as its escape sequence, since Python reads
+    a carriage return in source as a newline. A lone surrogate (an undecodable
+    byte in a file name) cannot be in a class docstring at all: ``type()``
+    encodes the docstring as UTF-8 and the import fails. Its escape is written
+    as text instead, as ``repr()`` shows it.
+    """
+    escaped: list[str] = []
+    for char in text:
+        if char in '\\"':
+            escaped.append(f"\\{char}")
+        elif char.isprintable():
+            escaped.append(char)
+        elif unicodedata.category(char) == "Cs":
+            escaped.append(f"\\{repr(char)[1:-1]}")
+        else:
+            escaped.append(repr(char)[1:-1])
+    return "".join(escaped)
+
+
 def _module_header(class_name: str, env_file: Path) -> list[str]:
     """Build the static import/class/model_config preamble for the module.
 
     The ``env_file`` path is emitted with ``repr()`` so it survives as a correct
     Python literal: a Windows path (``C:\\new\\test``) or one containing quotes
-    would otherwise be mangled by string-escape interpretation.
+    would otherwise be mangled by string-escape interpretation. The class
+    docstring embeds the same path, escaped by ``_docstring_text``.
     """
     env_file_literal = repr(str(env_file))
-    # The docstring embeds the path inside a triple-quoted string, so its
-    # backslashes must be escaped too: a Windows path (``C:\\Users\\…``) would
-    # otherwise make ``\\U``/``\\x`` look like a string escape and the generated
-    # module would fail to compile ("truncated \\UXXXXXXXX escape").
-    env_file_doc = str(env_file).replace("\\", "\\\\")
+    env_file_doc = _docstring_text(str(env_file))
     return [
         '"""Auto-generated Pydantic Settings class."""',
         "",
@@ -287,7 +311,9 @@ def generate_settings_module(
         non-ASCII identifier (``CAFÉ``) becomes a bare field unchanged.
 
     Raises:
-        ValueError: If ``class_name`` is not a valid Python identifier.
+        ValueError: If ``class_name`` is not a valid Python identifier, or the
+            rendered module does not compile. It is then never returned, so no
+            caller writes it.
     """
     if _needs_sanitizing(class_name):
         raise ValueError(f"Invalid class name: {class_name!r} is not a valid Python identifier")
@@ -301,13 +327,33 @@ def generate_settings_module(
 
     field_lines, aliased_count = _render_fields(all_values, sensitive_vars)
     lines = [*_module_header(class_name, env_file), *field_lines, ""]
+    source = "\n".join(lines)
+    _require_compilable(source)
 
     return SettingsGeneration(
-        source="\n".join(lines),
+        source=source,
         sensitive_vars=sensitive_vars,
         aliased_count=aliased_count,
         unparsed_lines=env.unparsed_lines.copy(),
     )
+
+
+def _require_compilable(source: str) -> None:
+    """Raise ``ValueError`` unless the rendered module ``source`` compiles (#1007).
+
+    Fail closed: a module that does not compile can never be imported, so it
+    must never be written and reported as generated. ``dont_inherit`` keeps this
+    module's own ``__future__`` imports out, so the source compiles as it will
+    on import.
+    """
+    try:
+        compile(source, "<generated settings module>", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as exc:
+        # SyntaxError: invalid code; ValueError: e.g. a character UTF-8 cannot
+        # encode, which ``write_text`` would also refuse after creating the file.
+        raise ValueError(
+            f"The generated settings module does not compile, so it was not written: {exc}"
+        ) from exc
 
 
 def _print_generation_summary(result: SettingsGeneration) -> None:
@@ -355,8 +401,9 @@ def _generate_or_exit(
 ) -> SettingsGeneration:
     """Validate the env file exists and render the module, or exit nonzero.
 
-    Surfaces a missing file and an invalid class name (which would produce a
-    SyntaxError module) as clean CLI errors instead of writing a broken file.
+    Surfaces a missing file, an invalid class name (which would produce a
+    SyntaxError module) and a rendered module that does not compile as clean CLI
+    errors instead of writing a broken file.
     """
     if not env_file.exists():
         print_error(f"ENV file not found: {env_file}")
@@ -365,7 +412,8 @@ def _generate_or_exit(
         return generate_settings_module(env_file, class_name, detect_sensitive)
     except (IsADirectoryError, ValueError) as exc:
         # IsADirectoryError: a directory passed instead of a file; ValueError: an
-        # invalid class name or a non-UTF-8 / binary env file (#24, #25).
+        # invalid class name, a non-UTF-8 / binary env file (#24, #25), or a
+        # rendered module that does not compile (#1007).
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 

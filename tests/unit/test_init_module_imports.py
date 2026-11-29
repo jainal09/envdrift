@@ -3,13 +3,14 @@
 Every test runs the real ``init`` (the CLI, and where it matters the public
 ``envdrift.api.init``) and then imports the module it wrote, so the checks are
 about what the application gets: a digit string too long for an ``int`` field
-(#1006).
+(#1006), and a ``.env`` path that ends the class docstring early (#1007).
 """
 
 from __future__ import annotations
 
 import importlib.util
 import itertools
+import os
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -20,6 +21,7 @@ from typer.testing import CliRunner
 
 from envdrift.api import init as api_init
 from envdrift.cli import app
+from envdrift.cli_commands.init_cmd import _module_header
 
 runner = CliRunner()
 
@@ -42,6 +44,16 @@ def _generate(env_file: Path, output: Path, entrypoint: str) -> None:
         assert result.exit_code == 0, result.output
     else:
         assert api_init(env_file, output) == output
+
+
+def _class_from_header(env_file: Path) -> type:
+    """Compile and run the module preamble rendered for ``env_file``; return its class."""
+    source = "\n".join([*_module_header("Settings", env_file), "    FOO: str", ""])
+    namespace: dict[str, object] = {}
+    exec(compile(source, "<generated>", "exec", dont_inherit=True), namespace)  # noqa: S102
+    settings_cls = namespace["Settings"]
+    assert isinstance(settings_cls, type)
+    return settings_cls
 
 
 @pytest.fixture
@@ -141,3 +153,173 @@ def test_disabled_python_digit_limit_still_writes_a_module_that_compiles(
     assert result.exit_code == 0, result.output
     assert "    BIG_NUMBER: str\n" in output.read_text(encoding="utf-8")
     assert value == _load(output).Settings().BIG_NUMBER
+
+
+# --- #1007: the .env path in the class docstring ------------------------------------
+
+_POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason='a Windows file name cannot hold "')
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("entrypoint", ["cli", "api"])
+@pytest.mark.parametrize(
+    "directory",
+    ['quote dir"""x', 'x"""\n    open("INJECTED", "w").close()\n    """'],
+    ids=["issue-path", "code-in-path"],
+)
+def test_triple_quotes_in_the_env_path_stay_inside_the_docstring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, directory: str
+) -> None:
+    """#1007: ``\"\"\"`` in the path ended the class docstring, and init still exited 0.
+
+    The module did not compile, or, for a directory name that holds code, ran
+    that code when the application imported it.
+    """
+    monkeypatch.chdir(tmp_path)  # where the code in the name would leave its file
+    monkeypatch.delenv("APP_NAME", raising=False)
+    env_file = tmp_path / directory / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, entrypoint)
+
+    settings_cls = _load(output).Settings
+    assert settings_cls.__doc__ == f"Settings generated from {env_file}."
+    assert settings_cls.model_config["env_file"] == str(env_file)
+    assert settings_cls().APP_NAME == "shop"
+    assert not (tmp_path / "INJECTED").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["C:\\Users\\x\\.env", 'q"""uote.env', "car\rret.env", "new\nline.env", "ta\tb.env"],
+    ids=["backslashes", "triple-quote", "carriage-return", "newline", "tab"],
+)
+def test_the_docstring_holds_the_env_path_as_written(name: str) -> None:
+    """#1007: Python reads the path in the docstring back unchanged.
+
+    A carriage return was written as is, and Python reads one in source as a
+    newline. No file is created, so every platform runs every name.
+    """
+    settings_cls = _class_from_header(Path(name))
+
+    assert settings_cls.__doc__ == f"Settings generated from {Path(name)}."
+    assert settings_cls.model_config["env_file"] == str(Path(name))
+
+
+def test_an_undecodable_byte_in_the_env_path_keeps_the_class_importable() -> None:
+    """#1007: a lone surrogate, an undecodable byte in a file name, cannot be in a docstring.
+
+    ``type()`` encodes a class docstring as UTF-8, so the class would not build;
+    its escape is shown as text instead, and ``env_file`` keeps the exact path.
+    """
+    settings_cls = _class_from_header(Path("bad\udcffbyte.env"))
+
+    assert settings_cls.__doc__ == "Settings generated from bad\\udcffbyte.env."
+    assert settings_cls.model_config["env_file"] == "bad\udcffbyte.env"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows file name is Unicode, never undecodable")
+def test_api_init_writes_an_importable_module_for_an_undecodable_env_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1007: init crashed with UnicodeEncodeError and left an empty settings.py.
+
+    Through the API, which prints nothing, so only the module is checked.
+    """
+    monkeypatch.delenv("APP_NAME", raising=False)
+    directory = tmp_path / os.fsdecode(b"bad\xffbyte")  # holds the surrogate "\udcff"
+    try:
+        directory.mkdir()
+    except OSError:
+        pytest.skip("this file system refuses a file name that is not UTF-8")
+    env_file = directory / ".env"
+    env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    assert api_init(env_file, output) == output
+
+    settings_cls = _load(output).Settings
+    assert settings_cls.model_config["env_file"] == str(env_file)
+    assert settings_cls().APP_NAME == "shop"
+
+
+def _field_line_that_does_not_compile(*_args: object) -> str:
+    """Stand in for any generator bug: a field line Python cannot compile."""
+    return "    PORT: int = Field("
+
+
+@pytest.mark.parametrize("existing", [None, "KEEP = 1\n"], ids=["new-output", "force-over-file"])
+def test_cli_never_writes_a_module_that_does_not_compile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: str | None
+) -> None:
+    """#1007: fail closed. init exits 1, prints no ``[OK]``, and leaves no broken module.
+
+    Only the field renderer is replaced, to produce source that cannot compile;
+    the check under test is the real one. ``--force`` keeps the existing file.
+    """
+    monkeypatch.setattr(
+        "envdrift.cli_commands.init_cmd._render_field_line", _field_line_that_does_not_compile
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("PORT=8080\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+    if existing is not None:
+        output.write_text(existing, encoding="utf-8")
+
+    result = runner.invoke(app, ["init", str(env_file), "--output", str(output), "--force"])
+
+    assert result.exit_code == 1, result.output
+    out = " ".join(result.output.split())
+    assert "The generated settings module does not compile, so it was not written" in out
+    assert "[OK]" not in out
+    if existing is None:
+        assert not output.exists()
+    else:
+        assert output.read_text(encoding="utf-8") == existing
+
+
+def test_api_init_raises_instead_of_writing_a_module_that_does_not_compile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1007: ``envdrift.api.init`` raises ``ValueError`` and writes nothing."""
+    monkeypatch.setattr(
+        "envdrift.cli_commands.init_cmd._render_field_line", _field_line_that_does_not_compile
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("PORT=8080\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    with pytest.raises(ValueError, match="does not compile, so it was not written"):
+        api_init(env_file, output)
+
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["A\u0f33", "B\u2e2f", "X\u00b2"],
+    ids=["tibetan-half-zero", "vertical-tilde", "superscript-two"],
+)
+def test_init_writes_a_module_that_imports_or_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """#1007: for any key, init writes a module that imports, or exits 1 and writes nothing.
+
+    No identifier may hold these characters, yet the sanitizer kept them: init
+    wrote a module with a SyntaxError and exited 0.
+    """
+    monkeypatch.delenv("APP_NAME", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{key}=1\nAPP_NAME=shop\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    result = runner.invoke(app, ["init", str(env_file), "--output", str(output)])
+
+    if result.exit_code == 0:
+        assert _load(output).Settings().APP_NAME == "shop"
+    else:
+        assert result.exit_code == 1, result.output
+        assert "does not compile" in " ".join(result.output.split())
+        assert not output.exists()

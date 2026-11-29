@@ -220,6 +220,17 @@ The generated module is always valid, importable Python:
   non-zero exit code instead of writing a module that would raise `SyntaxError`
   on import.
 
+- **The module is compiled before it is written.** The `.env` path in the class
+  docstring is escaped, so a path holding `"""`, a backslash or a control
+  character stays in the docstring as written and never runs as code. If the
+  generated module would not compile anyway, `init` errors with a non-zero exit
+  code instead of reporting `[OK]`, and writes nothing: an existing output file
+  stays as it was, even with `--force`.
+
+  ```text
+  [ERROR] The generated settings module does not compile, so it was not written: ...
+  ```
+
 ## Sensitive Detection
 
 Variables are marked sensitive if their **name** matches:
