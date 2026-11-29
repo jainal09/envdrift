@@ -444,6 +444,45 @@ def test_names_are_checked_and_sanitized_as_python_folds_them(name: str, sanitiz
     assert _sanitize_identifier(name) == sanitized
 
 
+# --- #1082: a key named after a name the generated class body uses -------------------
+
+# Built by concatenation so push protection never sees a whole secret literal.
+_STRIPE_LIVE = "sk_" + "live_" + "0" * 24
+
+
+@pytest.mark.parametrize(
+    ("content", "values"),
+    [
+        ("Field=1\nSECRET_KEY=abc\n", {"Field": 1, "SECRET_KEY": "abc"}),
+        ("int=5\nPORT=8080\n", {"int": 5, "PORT": 8080}),
+        ("bool=true\nDEBUG=false\n", {"bool": True, "DEBUG": False}),
+        (f"str={_STRIPE_LIVE}\nAPP_NAME=shop\n", {"str": _STRIPE_LIVE, "APP_NAME": "shop"}),
+        (f"{_fullwidth('int')}=5\nPORT=8080\n", {_fullwidth("int"): 5, "PORT": 8080}),
+    ],
+    ids=["Field", "int", "bool", "sensitive-str", "fullwidth-int"],
+)
+def test_a_key_named_after_a_name_the_module_evaluates_keeps_it_importable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, values: dict[str, object]
+) -> None:
+    """#1082: ``Field: int = 1`` or ``int: int = 5`` rebound a name the class body uses.
+
+    The module has no ``from __future__ import annotations``, so a later field's
+    ``Field(...)`` call, or its ``int``/``bool``/``str`` annotation, read the value:
+    the import failed ("'int' object is not callable", "unevaluable-type-annotation")
+    while init exited 0.
+    """
+    for name in values:
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(content, encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, "cli")
+
+    settings = _load(output).Settings()
+    assert settings.model_dump(by_alias=True) == values
+
+
 # --- #1083: a key holding a character no identifier may hold -------------------------
 
 

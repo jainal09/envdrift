@@ -39,6 +39,12 @@ _RESERVED_ATTRIBUTES = frozenset(
 # ``sys.get_int_max_str_digits()`` allows. It is also CPython's default limit.
 _PYDANTIC_INT_MAX_DIGITS = 4300
 
+# The names the generated class body evaluates: the ``Field(...)`` call and each
+# type hint ``_infer_type`` writes. The module evaluates annotations as it runs, so
+# a field bound under one of them (``int: int = 5``) would replace it for every
+# field after it, and the import would fail (#1082).
+_MODULE_NAMES = frozenset({"Field", "bool", "int", "str"})
+
 
 def _is_pydantic_reserved(name: str) -> bool:
     """True when ``name`` collides with pydantic's reserved attribute namespace.
@@ -80,12 +86,13 @@ def _sanitize_identifier(name: str) -> str:
     round-trips against the real environment variable. The key is NFKC-folded
     first, as Python folds the name it binds, so these checks see that name
     (#1011): ``class`` written in fullwidth letters becomes ``class_``, not a
-    field named ``class``.
+    field named ``class``. A name the module itself evaluates (``Field``, ``int``,
+    …) gets the ``field_`` prefix as well (#1082).
     """
     sanitized = _identifier_text(_nfkc(name))
     if not sanitized.isidentifier() or sanitized.startswith("_"):
         sanitized = f"field_{sanitized}"
-    if _is_pydantic_reserved(sanitized):
+    if _is_pydantic_reserved(sanitized) or sanitized in _MODULE_NAMES:
         sanitized = f"field_{sanitized}"
     while keyword.iskeyword(sanitized) or keyword.issoftkeyword(sanitized):
         sanitized = f"{sanitized}_"
@@ -98,7 +105,8 @@ def _needs_sanitizing(name: str) -> bool:
     Flags non-identifiers, a leading underscore (a valid Python identifier but
     one Pydantic rejects — "Fields must not use names with leading underscores"),
     Python keywords, and names colliding with pydantic's reserved attribute
-    namespace (``model_`` prefix or a BaseSettings/BaseModel member) — all of
+    namespace (``model_`` prefix or a BaseSettings/BaseModel member), and the
+    names the generated module evaluates (``Field``, ``int``, …; #1082) — all of
     which produce a broken or non-importable module if emitted as a bare field
     annotation. Python NFKC-folds an identifier when it compiles it, so all but
     the identifier check look at the folded name: written bare, ``model_config``
@@ -110,6 +118,7 @@ def _needs_sanitizing(name: str) -> bool:
         or folded.startswith("_")
         or keyword.iskeyword(folded)
         or _is_pydantic_reserved(folded)
+        or folded in _MODULE_NAMES
     )
 
 

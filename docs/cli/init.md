@@ -202,6 +202,15 @@ The generated module is always valid, importable Python:
   letters and numbers Unicode keeps out of identifiers, such as `ⸯ` (U+2E2F) or `༳`
   (U+0F33): the key `A༳` becomes `A_: int = Field(alias='A༳', default=1)`.
 
+- **Names the module itself uses get an alias.** The generated module calls
+  `Field(...)` and writes the type hints `str`, `int` and `bool`. Written bare, a key
+  with one of those names would replace it for every field after it, and the module
+  would not import, so it is renamed and aliased:
+
+  ```python
+  field_int: int = Field(alias='int', default=5)
+  ```
+
 - **Valid non-ASCII identifiers are kept verbatim.** A key that passes
   `str.isidentifier()`, does not start with `_`, and is already NFKC-normalized
   (e.g. `CAFÉ`, `ΑΛΦΑ`) becomes a bare field with no alias. Python folds
