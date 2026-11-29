@@ -8,6 +8,7 @@ Supports multiple encryption backends:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,6 +39,17 @@ def is_dotenvx_public_key_var(var_name: str) -> bool:
     return var_name == DOTENVX_PUBLIC_KEY_PREFIX or var_name.startswith(
         f"{DOTENVX_PUBLIC_KEY_PREFIX}_"
     )
+
+
+def _colon_variables(text: str) -> Iterator[tuple[str, str]]:
+    """The ``KEY: value`` assignments dotenvx loads from ``text``, as variables (#1050).
+
+    The dotenvx public key and SOPS metadata are skipped, as ``analyze`` skips them
+    among the parsed variables, for the same reasons.
+    """
+    for name, value in colon_assignments(text):
+        if not (is_dotenvx_public_key_var(name) or _is_sops_metadata_key(name)):
+            yield name, value
 
 
 @dataclass
@@ -249,10 +261,7 @@ class EncryptionDetector:
         It counts as any plaintext value does, and a warning says how to write it instead.
         """
         schema_sensitive = set(schema.sensitive_fields) if schema else set()
-        for name, value in colon_assignments(text):
-            # The artifacts ``analyze`` skips among the parsed variables, for the same reasons.
-            if is_dotenvx_public_key_var(name) or _is_sops_metadata_key(name):
-                continue
+        for name, value in _colon_variables(text):
             if not value:
                 report.empty_vars.add(name)
                 continue
