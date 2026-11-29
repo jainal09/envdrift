@@ -336,13 +336,22 @@ def multiline_value_spans(text: str) -> list[tuple[int, int]]:
 
     A quoted value can span lines, and dotenvx reads a line inside one, such as
     ``TOKEN=hello``, as part of the value, never as an assignment of its own. The
-    positions are those of the value, quotes included, in ``text``.
+    positions are those of the value, quotes included, in ``text``. A ``KEY:`` value
+    on the next line is one too, and its span starts at the colon: dotenvx's colon
+    takes the line break as the whitespace after it, so it reads ``DB_PASSWORD:`` and
+    the line after it as one assignment (#1050). ``text`` is read with ``\\n`` line
+    ends, as dotenvx reads it: with ``\\r\\n`` ones, the colon would take the ``\\r``
+    alone and miss the value on the next line.
     """
+    flat = text.replace("\r\n", "\n")
+    # Where ``flat`` holds a "\n" that was "\r\n": a position after it is one further in ``text``.
+    joined = [match.start() - index for index, match in enumerate(re.finditer("\r\n", text))]
     spans: list[tuple[int, int]] = []
-    for match in _LINE_RE.finditer(text):
-        value = match.group(2)
-        if value is not None and any(eol in value for eol in "\n\r\u2028\u2029"):
-            spans.append((match.start(2), match.end(2)))
+    for match in _LINE_RE.finditer(flat):
+        start = match.end(1) if flat[match.end(1)] == ":" else match.start(2)
+        end = match.end(2)
+        if match.group(2) is not None and any(eol in flat[start:end] for eol in "\n\r\u2028\u2029"):
+            spans.append((start + bisect_left(joined, start), end + bisect_left(joined, end)))
     return spans
 
 

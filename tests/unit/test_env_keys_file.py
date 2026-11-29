@@ -363,6 +363,21 @@ def test_write_key_leaves_a_line_inside_another_value_alone(tmp_path: Path) -> N
     assert keys_path.read_text(encoding="utf-8") == note + "DOTENV_PRIVATE_KEY_PRODUCTION=new\n"
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason="a value on the line after its colon is read as a line of its own (#1104)",
+)
+def test_write_key_leaves_a_value_on_the_line_after_a_colon_alone(tmp_path: Path) -> None:
+    """dotenvx reads the line after ``NOTE:`` as NOTE's value, not as the key."""
+    keys_path = tmp_path / ".env.keys"
+    note = "NOTE:\nDOTENV_PRIVATE_KEY_PRODUCTION=inside\n"
+    keys_path.write_text(note + "DOTENV_PRIVATE_KEY_PRODUCTION=old\n", encoding="utf-8")
+
+    EnvKeysFile(keys_path).write_key("DOTENV_PRIVATE_KEY_PRODUCTION", "new")
+
+    assert keys_path.read_text(encoding="utf-8") == note + "DOTENV_PRIVATE_KEY_PRODUCTION=new\n"
+
+
 def _git_init(path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=path, check=True)  # nosec B603 B607
 

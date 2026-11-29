@@ -175,6 +175,45 @@ def test_encrypt_check_fails_on_colon_form_ciphertext_with_a_hash_tail(
     assert "PLAINTEXT SECRETS DETECTED" in output
 
 
+# Base64 pads one of these two ciphertexts with "=" and not the other; the checks went wrong
+# a different way for each.
+@pytest.mark.parametrize("plaintext", [_API_KEY, _API_KEY + "45"], ids=["short", "longer"])
+def test_push_refuses_next_line_colon_ciphertext_with_a_hash_tail(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str], plaintext: str
+) -> None:
+    """push called the file fully encrypted, or blamed a name made of the ciphertext."""
+    (git_repo / "envdrift.toml").write_text(_PARTIAL_CONFIG, encoding="utf-8")
+    (git_repo / ".env.production.clear").write_text("APP=shop\n", encoding="utf-8")
+    secret = git_repo / ".env.production.secret"
+    secret.write_text(f"API_KEY={plaintext}\n", encoding="utf-8")
+    _dotenvx("encrypt", "-f", secret.name, "-fk", ".env.keys", cwd=git_repo)
+    text = secret.read_text(encoding="utf-8")
+    ciphertext = next(
+        line.split("=", 1)[1].strip('"') for line in text.splitlines() if line.startswith("API_")
+    )
+    content = f"{text}DB_PASSWORD:\n{ciphertext}#hunter2\n"
+    secret.write_text(content, encoding="utf-8")
+    # Premise: dotenvx reads the next line as the value, and decrypts it up to the "#".
+    got = _dotenvx("get", "DB_PASSWORD", "-f", secret.name, "-fk", ".env.keys", cwd=git_repo)
+    assert got.stdout.strip() == plaintext
+
+    push = _run_envdrift(
+        ["push"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(push)
+    assert push.returncode == 1, output
+    assert "part of DB_PASSWORD unencrypted" in output
+    assert "dotenvx loads DB_PASSWORD, written as `KEY: value`" in output
+    assert "cannot read the name" not in output
+    assert "Push complete" not in output
+    assert secret.read_text(encoding="utf-8") == content
+    assert not (git_repo / ".env.production").exists()
+
+
 def test_encrypt_reads_no_assignment_past_the_first_colon(
     git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
 ) -> None:

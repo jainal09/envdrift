@@ -19,6 +19,7 @@ from envdrift.core.encryption import EncryptionDetector, EncryptionReport
 from envdrift.core.partial_encryption import (
     PartialEncryptionError,
     has_plaintext_secret_value,
+    is_fully_encrypted,
     plaintext_secret_names,
     values_dotenvx_leaves_plaintext,
 )
@@ -105,6 +106,41 @@ class TestValuesDotenvxLeavesPlaintext:
         assert has_plaintext_secret_value(env_file, plain_keys=True)
         assert plaintext_secret_names(env_file, plain_keys=True) == ["DB_PASSWORD"]
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT}#hunter2\n",
+            f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT.rstrip('=')}#hunter2\n",
+            f"API_KEY={_CIPHERTEXT}\r\nDB_PASSWORD:\r\n{_CIPHERTEXT}#hunter2\r\n",
+        ],
+        ids=["padded", "unpadded", "crlf"],
+    )
+    def test_next_line_colon_ciphertext_with_a_hash_tail_is_plaintext(
+        self, tmp_path: Path, content: str
+    ) -> None:
+        """dotenvx cuts the next line's value at the ``#``, so ``#hunter2`` stays plaintext.
+
+        The checks read the value's line as a line of its own: a padded ciphertext was a
+        variable named after the text before its ``=``, and an unpadded one no variable, so
+        a push called the file fully encrypted.
+        """
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(content.encode("utf-8"))
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (["DB_PASSWORD"], [])
+        assert has_plaintext_secret_value(env_file, plain_keys=True)
+        assert plaintext_secret_names(env_file, plain_keys=True) == ["DB_PASSWORD"]
+        assert not is_fully_encrypted(env_file, plain_keys=True)
+
+    def test_a_colon_value_on_the_next_line_is_no_assignment_of_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """dotenvx loads ``pass=word`` as the value of DB_PASSWORD, and no variable ``pass``."""
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(b"DB_PASSWORD:\npass=word\n")
+
+        assert plaintext_secret_names(env_file, plain_keys=True) == ["DB_PASSWORD"]
+
     def test_a_colon_line_under_a_name_dotenvx_cannot_read_is_named(self) -> None:
         """dotenvx skips ``CAFÉ: x`` as it skips ``CAFÉ=x``: the value stays plaintext."""
         content = "CAFÉ: secretvalue1\nMY KEY: secretvalue2\nAPI_KEY=abc\n"
@@ -153,6 +189,15 @@ class TestValuesDotenvxLeavesPlaintext:
             ["NOTE_PLAIN"],
             ["CAFÉ_PLAIN"],
         )
+
+    @pytest.mark.xfail(
+        strict=False, reason="the check reads `=value1` as a line of its own (#1104)"
+    )
+    def test_a_name_whose_equals_is_on_the_next_line_is_left_to_dotenvx(self) -> None:
+        """dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``, and encrypts it."""
+        content = "API_KEY=abc\nKEY\n=value1\n"
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
 
 
 def _no_dotenvx(*_args: object, **_kwargs: object) -> None:
@@ -385,3 +430,20 @@ class TestEncryptCheckSeesAColonAssignment:
         assert "PLAINTEXT SECRETS DETECTED" in output
         assert "'STRIPE_KEY' is written as `STRIPE_KEY: value`" in output
         assert "Encryption ratio: 50%" in output
+
+    @pytest.mark.xfail(
+        strict=False,
+        reason="the parser reads a value on the line after its colon as a variable (#1104)",
+    )
+    def test_a_value_on_the_line_after_its_colon_is_no_variable_of_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """dotenvx loads API_KEY and DB_PASSWORD: the check counted a third variable."""
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT}#x\n", "utf-8")
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+
+        output = " ".join(result.output.split())
+        assert result.exit_code == 1, output
+        assert "Encrypted: 1 Plaintext: 1" in output

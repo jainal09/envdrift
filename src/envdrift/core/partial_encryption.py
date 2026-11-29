@@ -20,6 +20,7 @@ from envdrift.env_files import _is_excluded_env_file
 from envdrift.integrations.dotenvx import DotenvxError, DotenvxFilenameError, DotenvxWrapper
 from envdrift.integrations.dotenvx_keys import (
     colon_assignments,
+    comment_cut_names,
     dotenvx_reads_name,
     is_plain_key,
     multiline_value_spans,
@@ -567,11 +568,15 @@ def _colon_plaintext_names(content: str, plain_keys: bool) -> list[str]:
     ``DB_PASSWORD:`` and a value on the next line as one assignment, and its encrypt
     leaves that value as written (#1050). A check that reads one line at a time sees no
     assignment there, so these come from dotenvx's own reading (``colon_assignments``).
-    Each value is judged as ``_line_has_plaintext_secret`` judges one on a single line.
+    Each value is judged as ``_line_has_plaintext_secret`` judges one on a single line,
+    with the ``#`` dotenvx cut it at, if it cut one (``comment_cut_names``): the rest of
+    that line stays plaintext, after ciphertext as well (#947).
     """
+    cut = set(comment_cut_names(content, colon_only=True))
     names: list[str] = []
     for name, value in colon_assignments(content):
-        if _line_has_plaintext_secret(f"{name}={value}", plain_keys=plain_keys):
+        line = f"{name}={value}#" if name in cut else f"{name}={value}"
+        if _line_has_plaintext_secret(line, plain_keys=plain_keys):
             names.append(name)
     return names
 

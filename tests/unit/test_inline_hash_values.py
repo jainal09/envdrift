@@ -90,6 +90,19 @@ class TestCommentCutNames:
     def test_a_hash_that_is_a_comment_or_value_text_is_not(self, text: str) -> None:
         assert comment_cut_names(text) == []
 
+    def test_colon_only_leaves_out_a_name_cut_only_on_its_equals_line(self) -> None:
+        """dotenvx cuts ``DB_PASSWORD=hunter2#x`` at the ``#``, not the same name's colon line."""
+        text = "DB_PASSWORD=hunter2#x\nDB_PASSWORD: value\n"
+
+        assert comment_cut_names(text) == ["DB_PASSWORD"]
+        assert comment_cut_names(text, colon_only=True) == []
+
+    def test_colon_only_finds_a_cut_on_the_line_after_the_colon(self) -> None:
+        """dotenvx reads ``DB_PASSWORD:``'s value from the next line, and cuts it at the ``#``."""
+        assert comment_cut_names(f"DB_PASSWORD:\n{_CIPHERTEXT}#x\n", colon_only=True) == [
+            "DB_PASSWORD"
+        ]
+
 
 class TestPlaintextAfterTheHash:
     """A ciphertext with plaintext glued after a ``#`` still holds plaintext."""
