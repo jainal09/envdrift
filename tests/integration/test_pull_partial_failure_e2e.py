@@ -552,16 +552,23 @@ class _Unprivileged:
         return _git(self.repo, "-c", "safe.directory=*", *args)
 
 
-def _can_start(user: Any, envdrift_cmd: list[str]) -> bool:
-    """Whether ``user`` can start the envdrift CLI at all.
+def _can_start(user: Any, envdrift_cmd: list[str], pythonpath: str) -> bool:
+    """Whether ``user`` can run the envdrift CLI at all, with the environment ``run`` gives it.
 
     Not when its interpreter lies under a home only root may enter, such as a uv-managed
     Python in ``/root/.local`` (``/root`` is mode 0700): as ``nobody``, the CLI then fails
-    to start with a PermissionError, before it reads any file.
+    to start with a PermissionError, or cannot import envdrift and exits non-zero, before
+    it reads any file. Only a ``--version`` that succeeds shows it can run.
     """
+    env = os.environ.copy()
+    env["PYTHONPATH"] = pythonpath
+    for name in ("XDG_CONFIG_HOME", "COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG"):
+        env.pop(name, None)
     try:
-        subprocess.run(
+        result = subprocess.run(
             [*envdrift_cmd, "--version"],
+            cwd="/",
+            env=env,
             capture_output=True,
             timeout=60,
             check=False,
@@ -571,11 +578,13 @@ def _can_start(user: Any, envdrift_cmd: list[str]) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return True
+    return result.returncode == 0
 
 
 @pytest.fixture
-def unprivileged(tmp_path: Path, envdrift_cmd: list[str]) -> Iterator[_Unprivileged]:
+def unprivileged(
+    tmp_path: Path, envdrift_cmd: list[str], integration_pythonpath: str
+) -> Iterator[_Unprivileged]:
     if sys.platform == "win32":
         pytest.skip("Windows has no POSIX mode bits to make a file unreadable")
     if os.geteuid() != 0:
@@ -587,8 +596,8 @@ def unprivileged(tmp_path: Path, envdrift_cmd: list[str]) -> Iterator[_Unprivile
         nobody = pwd.getpwnam("nobody")
     except KeyError:
         pytest.skip("running as root, with no 'nobody' account to drop privileges to")
-    if not _can_start(nobody, envdrift_cmd):
-        pytest.skip(f"running as root, and 'nobody' cannot start {envdrift_cmd[0]}")
+    if not _can_start(nobody, envdrift_cmd, integration_pythonpath):
+        pytest.skip(f"running as root, and 'nobody' cannot run {envdrift_cmd[0]}")
     base = Path(tempfile.mkdtemp(prefix="envdrift-unreadable-"))
     try:
         yield _Unprivileged(base, nobody)
