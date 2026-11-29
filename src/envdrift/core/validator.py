@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from envdrift.core.encryption import is_dotenvx_public_key_var
+from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
 from envdrift.core.env_semantics import coerce_env_value, field_complexity
 from envdrift.core.parser import (
     EncryptionStatus,
@@ -372,19 +372,9 @@ class Validator:
         re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ"),  # JWT tokens
     ]
 
-    # Variable names that suggest sensitive content
-    SENSITIVE_VAR_PATTERNS = [
-        re.compile(r".*_KEY$", re.IGNORECASE),
-        re.compile(r".*_SECRET$", re.IGNORECASE),
-        re.compile(r".*_TOKEN$", re.IGNORECASE),
-        re.compile(r".*_PASSWORD$", re.IGNORECASE),
-        re.compile(r".*_PASS$", re.IGNORECASE),
-        re.compile(r".*_CREDENTIAL.*", re.IGNORECASE),
-        re.compile(r".*_API_KEY$", re.IGNORECASE),
-        re.compile(r"^JWT_.*", re.IGNORECASE),
-        re.compile(r"^AUTH_.*", re.IGNORECASE),
-        re.compile(r".*_DSN$", re.IGNORECASE),  # Sentry DSN
-    ]
+    # Variable names that suggest sensitive content: the one list ``encrypt --check`` and
+    # ``init`` use, so the checks cannot drift apart (#970).
+    SENSITIVE_VAR_PATTERNS = EncryptionDetector.SENSITIVE_NAME_PATTERNS
 
     def validate(
         self,

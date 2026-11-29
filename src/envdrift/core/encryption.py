@@ -174,19 +174,24 @@ class EncryptionDetector:
         re.compile(r"^mongodb(\+srv)?://[^:]+:[^@]+@"),
     ]
 
-    # Variable names that suggest sensitive content
+    # Variable names that suggest sensitive content: a name that is a sensitive word, or
+    # ends in one after an underscore, so ``PASSWORD`` and ``DB_PASSWORD`` match and
+    # ``PASSWORDLESS`` does not (#970). ``Validator`` uses this same list, so
+    # ``encrypt --check``, ``init`` and ``validate`` judge a name alike.
     SENSITIVE_NAME_PATTERNS = [
-        re.compile(r".*_KEY$", re.IGNORECASE),
-        re.compile(r".*_SECRET$", re.IGNORECASE),
-        re.compile(r".*_TOKEN$", re.IGNORECASE),
-        re.compile(r".*_PASSWORD$", re.IGNORECASE),
-        re.compile(r".*_PASS$", re.IGNORECASE),
-        re.compile(r".*_CREDENTIAL.*", re.IGNORECASE),
-        re.compile(r".*_API_KEY$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?KEY$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?SECRET$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?TOKEN$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?PASSWORD$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?PASS$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?PASSCODE$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?PASSPHRASE$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?PIN$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?CREDENTIAL.*", re.IGNORECASE),
         re.compile(r"^JWT_.*", re.IGNORECASE),
         re.compile(r"^AUTH_.*", re.IGNORECASE),
         re.compile(r"^PRIVATE_.*", re.IGNORECASE),
-        re.compile(r".*_DSN$", re.IGNORECASE),
+        re.compile(r"(?:.*_)?DSN$", re.IGNORECASE),
     ]
 
     def analyze(

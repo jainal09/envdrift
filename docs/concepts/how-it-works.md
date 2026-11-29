@@ -169,8 +169,10 @@ envdrift automatically detects which encryption backend was used:
 Fields are marked as sensitive if:
 
 1. **Explicit annotation** — `Field(json_schema_extra={"sensitive": True})`
-2. **Name pattern** — Matches sensitive-name patterns: names ending in `_KEY`, `_SECRET`, `_TOKEN`, `_PASSWORD`, `_PASS`,
-   `_DSN`; starting with `JWT_`, `AUTH_`, `PRIVATE_`; or containing `_CREDENTIAL` (anchored regex, not substring)
+2. **Name pattern** — Matches sensitive-name patterns: names that are, or end after an underscore in, `KEY`, `SECRET`,
+   `TOKEN`, `PASSWORD`, `PASS`, `PASSCODE`, `PASSPHRASE`, `PIN` or `DSN` (so `PASSWORD` and `DB_PASSWORD`, not
+   `PASSWORDLESS`); starting with `JWT_`, `AUTH_`, `PRIVATE_`; or holding `CREDENTIAL` at the start or after an
+   underscore (anchored regex, not substring). `encrypt --check`, `init` and `validate` share these patterns.
 3. **Value pattern** — Looks like an API key (`sk_`, `ghp_`, etc.)
 
 ## Configuration Discovery

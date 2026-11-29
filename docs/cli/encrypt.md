@@ -375,12 +375,16 @@ API_KEY: str = Field(json_schema_extra={"sensitive": True})
 
 ### Name-based Detection
 
-Variable names matching patterns:
+Variable names, in any case, that are one of these words or end in one after an underscore:
 
-- `*_KEY`, `*_SECRET`, `*_TOKEN`
-- `*_PASSWORD`, `*_PASS`
-- `*_CREDENTIAL*`, `*_API_KEY`
-- `JWT_*`, `AUTH_*`, `PRIVATE_*`, `*_DSN`
+- `KEY`, `SECRET`, `TOKEN`
+- `PASSWORD`, `PASS`, `PASSCODE`, `PASSPHRASE`, `PIN`
+- `DSN`
+
+So `PASSWORD` and `DB_PASSWORD` match, while `PASSWORDLESS` and `SPIN` do not. A name
+also matches when it starts with `JWT_`, `AUTH_` or `PRIVATE_`, or holds `CREDENTIAL` at
+its start or after an underscore (`CREDENTIALS`, `GOOGLE_CREDENTIALS_FILE`). `init` and
+`validate` use the same patterns.
 
 ### Value-based Detection
 

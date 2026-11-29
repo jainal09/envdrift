@@ -263,12 +263,17 @@ The generated module is always valid, importable Python:
 
 ## Sensitive Detection
 
-Variables are marked sensitive if their **name** matches:
+Variables are marked sensitive if their **name**, in any case, is one of these words or
+ends in one after an underscore:
 
-- `*_KEY`, `*_SECRET`, `*_TOKEN`
-- `*_PASSWORD`, `*_PASS`
-- `*_CREDENTIAL*`, `*_API_KEY`
-- `JWT_*`, `AUTH_*`, `PRIVATE_*`, `*_DSN`
+- `KEY`, `SECRET`, `TOKEN`
+- `PASSWORD`, `PASS`, `PASSCODE`, `PASSPHRASE`, `PIN`
+- `DSN`
+
+So `PASSWORD=84721956` and `ATM_PIN=4821` are marked sensitive and get no default, while
+`PASSWORDLESS` and `SPIN` are not. A name is also sensitive when it starts with `JWT_`,
+`AUTH_` or `PRIVATE_`, or holds `CREDENTIAL` at its start or after an underscore. These are
+the patterns `encrypt --check` and `validate` use.
 
 Or if their **value** matches patterns:
 
