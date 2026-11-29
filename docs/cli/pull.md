@@ -236,7 +236,8 @@ plain `git add .` does not stage its plaintext. git can only mark a file it trac
 When a decrypted file could not be marked, `pull` gives the same red DANGER
 warning as `pull-partial`, after `Setup complete!` (or before it exits 1 on an
 error). The warning names each such file with the reason (`untracked`, `outside a
-git repository`, or `skip-worktree failed`); see
+git repository`, `skip-worktree failed`, or, run from a commit's hook, `marked only in
+the index of the commit in progress`); see
 [pull-partial](pull-partial.md#plaintext-protection). Decrypting succeeded, so the
 exit code does not change; re-encrypt with `envdrift push` before you commit.
 

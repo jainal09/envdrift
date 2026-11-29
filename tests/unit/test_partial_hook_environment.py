@@ -192,13 +192,21 @@ class TestInASuperprojectsHook:
     ) -> None:
         """The hook's variables name the file's own repository: git keeps them, and marks the
         index the hook commits. With GIT_DIR, git took the file's folder for the top of the work
-        tree, and could not mark it."""
-        _in_a_hook_of(superproject, hook, monkeypatch)
+        tree, and could not mark it.
 
-        assert _git_skip_worktree(superproject / "config" / ".env.secret") is True
+        ``git commit -a`` commits index.lock, which it renames over .git/index only when the
+        commit completes: the mark is made there, but not called applied (#1031)."""
+        _in_a_hook_of(superproject, hook, monkeypatch)
+        secret = superproject / "config" / ".env.secret"
+
+        assert _git_skip_worktree(secret) is (hook != "commit -a")
 
         assert _flag(superproject, "config/.env.secret", in_the_hook=True) == "S"
         if hook == "commit -a":  # git commits that index: it becomes .git/index
+            assert unprotected_reason(secret) == (
+                "marked only in the index of the commit in progress (index.lock), "
+                "which git may discard"
+            )
             (superproject / ".git" / "index.lock").replace(superproject / ".git" / "index")
         assert _flag(superproject, "config/.env.secret") == "S"
 
@@ -263,22 +271,33 @@ def test_pull_partial_in_a_superprojects_hook_protects_the_submodules_secret(
     assert "config/.env.secret" not in _git(submodule, "add", "--dry-run", "-A")
 
 
-class _KnownLostMarkError(AssertionError):
-    """The false success #1031 describes; any other failure stays a real test failure."""
+# How each kind of commit runs a pre-commit hook that marks the secret file, and what the
+# hook's mark is: called applied, and the flag .git/index has for the file once it is done.
+_COMMITS = {
+    # (A) git commit <path>: the hook's index is next-index-<pid>.lock, which git deletes.
+    "partial": (["commit", "-qm", "partial", "a.txt"], False, "H"),
+    # (B) git commit -a that a later hook (commit-msg) aborts: git deletes index.lock.
+    "aborted -a": (["commit", "-qam", "aborted"], False, "H"),
+    # git commit -a that completes keeps the mark, but the hook cannot know it will.
+    "-a": (["commit", "-qam", "all"], False, "S"),
+    # A plain git commit marks .git/index itself, which keeps it.
+    "plain": (["commit", "-qm", "plain"], True, "S"),
+}
 
 
-@pytest.mark.xfail(
-    strict=False,
-    raises=_KnownLostMarkError,
-    reason="a mark made in a partial commit's hook is lost with its index (see #1031)",
-)
-def test_a_mark_a_partial_commit_drops_is_not_called_applied(tmp_path: Path) -> None:
-    """``git commit <path>`` gives its hooks a temporary index, which git discards after.
+@pytest.mark.parametrize("kind", list(_COMMITS))
+def test_a_mark_git_may_discard_with_the_hooks_index_is_not_called_applied(
+    tmp_path: Path, kind: str
+) -> None:
+    """A real ``pre-commit`` hook marks the secret file in the index git exported to it.
 
-    A real ``pre-commit`` hook marks the secret file. The mark goes into that index, so
-    envdrift must not call the file protected unless the mark is still there once the
-    commit is done.
+    ``git commit <path>`` gives its hooks a temporary index that git discards after, and
+    ``git commit -a`` one that git discards when a later hook aborts the commit. The mark
+    was called applied while ``.git/index`` had none, and ``git add .`` staged the
+    plaintext (#1031). envdrift calls a mark applied only when it is made in the index
+    git keeps.
     """
+    command, called_applied, flag = _COMMITS[kind]
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -291,20 +310,25 @@ def test_a_mark_a_partial_commit_drops_is_not_called_applied(tmp_path: Path) -> 
     hooks.mkdir(exist_ok=True)
     mark = (
         "from pathlib import Path; "
-        "from envdrift.core.partial_encryption import _git_skip_worktree; "
-        "print('MARKED=' + str(_git_skip_worktree(Path('config/.env.secret').resolve())))"
+        "from envdrift.core.partial_encryption import _git_skip_worktree, unprotected_reason; "
+        "path = Path('config/.env.secret').resolve(); marked = _git_skip_worktree(path); "
+        "print('MARKED=' + str(marked)); marked or print('REASON=' + unprotected_reason(path))"
     )
     python = Path(sys.executable).as_posix()
     (hooks / "pre-commit").write_text(f'#!/bin/sh\nexec "{python}" -c "{mark}"\n', encoding="utf-8")
     (hooks / "pre-commit").chmod(0o755)
+    if kind == "aborted -a":
+        (hooks / "commit-msg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (hooks / "commit-msg").chmod(0o755)
     (repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+    if kind == "plain":
+        _git(repo, "add", "a.txt")
     env = {key: value for key, value in os.environ.items() if key not in _HOOK_VARIABLES}
     env["PYTHONPATH"] = str(Path(envdrift.__file__).resolve().parents[1])
 
     commit = subprocess.run(
         ["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "user.name=t"]
-        + ["-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-        + ["commit", "-qm", "partial", "a.txt"],
+        + ["-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *command],
         cwd=repo,
         env=env,
         capture_output=True,
@@ -312,10 +336,11 @@ def test_a_mark_a_partial_commit_drops_is_not_called_applied(tmp_path: Path) -> 
     )
 
     hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
-    assert commit.returncode == 0, hook_output
-    assert "MARKED=" in hook_output, hook_output
-    marked = "MARKED=True" in hook_output
-    flag = _flag(repo, "config/.env.secret")
-    if marked and flag == "H":
-        raise _KnownLostMarkError("the hook's mark was called applied; .git/index has H")
-    assert not marked or flag == "S", (hook_output, flag)
+    assert commit.returncode == (1 if kind == "aborted -a" else 0), hook_output
+    assert f"MARKED={called_applied}" in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret") == flag
+    if not called_applied:
+        index = "next-index-" if kind == "partial" else "index.lock"
+        assert (
+            f"REASON=marked only in the index of the commit in progress ({index}"
+        ) in hook_output, hook_output

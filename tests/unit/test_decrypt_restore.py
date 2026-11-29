@@ -268,6 +268,29 @@ class TestDecryptSnapshotRestore:
         _git(tracked_file.parent, "checkout", "--", str(tracked_file))
         assert tracked_file.read_bytes() == _ENCRYPTED
 
+    def test_failed_restore_in_a_commit_hook_says_the_mark_may_not_last(
+        self, tracked_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """In a ``git commit -a`` hook the mark goes into index.lock, which git discards if
+        the commit is aborted: it was called protection (#1031)."""
+        repo = tracked_file.parent
+        shutil.copyfile(repo / ".git" / "index", repo / ".git" / "index.lock")
+        monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git" / "index.lock"))
+        snapshot = _snapshot(tracked_file)
+        tracked_file.write_bytes(_PARTLY_DECRYPTED)
+        _fail_writes(monkeypatch, tracked_file)
+
+        note = snapshot.restore()
+
+        flat = " ".join(note.split())
+        assert "It is marked skip-worktree only in the index of the commit in progress" in flat
+        assert "a plain `git add .` may stage it once the commit ends" in flat, flat
+        # The commit completes, and the advice works on whatever index git kept.
+        (repo / ".git" / "index.lock").replace(repo / ".git" / "index")
+        monkeypatch.delenv("GIT_INDEX_FILE")
+        _run_each(repo, *_recovery_commands(note))
+        assert tracked_file.read_bytes() == _ENCRYPTED
+
     def test_restore_that_does_not_stick_is_reported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

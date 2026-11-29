@@ -940,7 +940,32 @@ def _run_git_update_index(flag: str, path: Path) -> bool:
             return False
         logger.warning("git update-index %s failed (exit %s): %s", flag, result.returncode, message)
         return False
+    if flag == "--skip-worktree" and _commit_index(env) is not None:
+        # The mark holds only if git keeps that index (#1031): not reported as applied.
+        logger.debug("git update-index %s marked only the index of a commit in progress", flag)
+        return False
     return True
+
+
+# How ``unprotected_reason`` starts for a mark made in the index of a commit in progress.
+_MARKED_ONLY_IN_A_COMMIT = "marked only in the index of the commit in progress"
+
+
+def _commit_index(env: dict[str, str] | None) -> Path | None:
+    """The index a git run in ``env`` writes, when it is one git keeps only for a commit.
+
+    ``env`` is what ``git_location_for`` gives (None: this process's environment). In a
+    ``pre-commit`` hook of the file's own repository it keeps GIT_INDEX_FILE, which names
+    a lock file during ``git commit -a`` (``index.lock``) or ``git commit <path>``
+    (``next-index-<pid>.lock``). git renames ``index.lock`` over ``.git/index`` only when
+    the commit completes, not when a later hook aborts it, and always deletes
+    ``next-index-<pid>.lock``. A mark made there was called applied while ``.git/index``,
+    which a later ``git add .`` reads, had none; and git holds ``.git/index`` locked
+    meanwhile, so it cannot be marked as well. A plain ``git commit`` exports
+    ``.git/index`` itself, which keeps its marks.
+    """
+    index = (os.environ if env is None else env).get("GIT_INDEX_FILE")
+    return Path(index) if index and Path(index).name.endswith(".lock") else None
 
 
 def _git_skip_worktree(path: Path) -> bool:
@@ -969,7 +994,9 @@ def unprotected_reason(path: Path) -> str:
     repository and index the protection ran in (``git_location_for``):
     ``untracked`` (exit 1), ``outside a git repository`` (exit 128), else
     ``skip-worktree failed`` (a tracked file, for example while another git
-    process holds the index lock). The name is a literal pathspec: as a glob,
+    process holds the index lock), or, when the mark is there but only in the
+    index of a commit in progress (``_commit_index``), that git may discard it
+    (#1031). The name is a literal pathspec: as a glob,
     ``[prod]`` could match another, tracked file and call an untracked one
     tracked. When a symlink sends ``path`` elsewhere, the reason names the file
     the plaintext is in.
@@ -985,6 +1012,7 @@ def unprotected_reason(path: Path) -> str:
                 "-C",
                 str(folder),
                 "ls-files",
+                "-t",  # tags the entry: S when it is marked skip-worktree
                 "--error-unmatch",
                 "--",
                 f":(literal){target.relative_to(folder).as_posix()}",
@@ -997,10 +1025,13 @@ def unprotected_reason(path: Path) -> str:
         return "skip-worktree failed: git is not installed"
     except (subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
         return f"skip-worktree failed: {exc}"
+    index = _commit_index(env)
     if listed.returncode == 1:
         reason = "untracked"
     elif listed.returncode != 0:
         reason = "outside a git repository"
+    elif index is not None and listed.stdout.startswith(b"S "):
+        reason = f"{_MARKED_ONLY_IN_A_COMMIT} ({index.name}), which git may discard"
     else:
         reason = "skip-worktree failed"
     if _through_symlink(path):
@@ -1210,6 +1241,14 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
     # only a file git has a copy of.
     reason = unprotected_reason(path)
     word = _command_word(str(path))
+    if reason.startswith(_MARKED_ONLY_IN_A_COMMIT):
+        # The bit may outlast the commit or not (#1031): lift it either way first.
+        return (
+            f"{lead}. It is marked skip-worktree only in the index of the commit in "
+            "progress, which git may discard, so a plain `git add .` may stage it once the "
+            f"commit ends. To restore it, run `{git} update-index --no-skip-worktree {name}` "
+            f"and then `{git} checkout -- {name}`."
+        ) + _expansion_note(git, name)
     if reason.startswith("untracked"):
         return (
             f"{lead}, and git does not track it, so a plain `git add .` WILL stage "

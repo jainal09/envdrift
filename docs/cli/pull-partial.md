@@ -138,6 +138,12 @@ with the reason:
 - `outside a git repository`: there is no repository to protect it in.
 - `skip-worktree failed`: git tracks the file but could not mark it, for example
   while another git process holds the index lock.
+- `marked only in the index of the commit in progress (<index>), which git may discard`:
+  run from a `pre-commit` hook of `git commit <path>` or `git commit -a`, the mark goes
+  into the index git gave the hook (`next-index-<pid>.lock` or `index.lock`). git
+  deletes the first when the commit ends, and the second when a later hook aborts the
+  commit, and it holds `.git/index` locked meanwhile, so the mark there cannot be made
+  as well. A plain `git commit` gives its hooks `.git/index` itself, whose mark lasts.
 
 ```text
 Decryption succeeded, but git skip-worktree could not be applied to these decrypted files:
