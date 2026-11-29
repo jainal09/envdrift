@@ -236,18 +236,20 @@ def _render_field_line(
 
 
 def _docstring_text(text: str) -> str:
-    """Escape ``text`` so the generated triple-quoted docstring holds it as is.
+    """Escape ``text`` so the generated triple-quoted docstring shows it on one line.
 
     A backslash is escaped, or a Windows path (``C:\\Users\\…``) would make
     ``\\U``/``\\x`` look like a string escape and the module would fail to
     compile ("truncated \\UXXXXXXXX escape"). A double quote is escaped, or a
     path holding three of them would end the docstring early: the module would
-    not compile, or would run the rest of the path as code (#1007). A character
-    that is not printable is written as its escape sequence, since Python reads
-    a carriage return in source as a newline. A lone surrogate (an undecodable
+    not compile, or would run the rest of the path as code (#1007).
+
+    A character that is not printable is shown as its escape, as ``repr()``
+    shows it, so the docstring reads the same on every Python. Python 3.13 and
+    later rewrite a docstring as they compile it: each tab becomes spaces, and
+    the indent after each newline is dropped. A lone surrogate (an undecodable
     byte in a file name) cannot be in a class docstring at all: ``type()``
-    encodes the docstring as UTF-8 and the import fails. Its escape is written
-    as text instead, as ``repr()`` shows it.
+    encodes the docstring as UTF-8 and the import fails.
     """
     escaped: list[str] = []
     for char in text:
@@ -255,10 +257,8 @@ def _docstring_text(text: str) -> str:
             escaped.append(f"\\{char}")
         elif char.isprintable():
             escaped.append(char)
-        elif unicodedata.category(char) == "Cs":
-            escaped.append(f"\\{repr(char)[1:-1]}")
         else:
-            escaped.append(repr(char)[1:-1])
+            escaped.append(f"\\{repr(char)[1:-1]}")
     return "".join(escaped)
 
 

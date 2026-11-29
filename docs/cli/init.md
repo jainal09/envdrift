@@ -247,8 +247,10 @@ The generated module is always valid, importable Python:
   command `init` prints. A name such as `int` or `Field` is a valid class name.
 
 - **The module is compiled before it is written.** The `.env` path in the class
-  docstring is escaped, so a path holding `"""`, a backslash or a control
-  character stays in the docstring as written and never runs as code. If the
+  docstring is escaped, so a path holding `"""` or a backslash stays in the
+  docstring as written and never runs as code. A control character, such as a
+  newline or a tab, is shown as its escape (`\n`, `\t`), so the docstring reads
+  the same on every Python: Python 3.13 and later would rewrite it. If the
   generated module would not compile anyway, `init` errors with a non-zero exit
   code instead of reporting `[OK]`, and writes nothing: an existing output file
   stays as it was, even with `--force`.

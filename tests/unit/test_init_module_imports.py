@@ -10,6 +10,7 @@ key that Python folds to a reserved name such as ``model_config`` (#1011).
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import itertools
 import os
 import sys
@@ -199,26 +200,40 @@ def test_triple_quotes_in_the_env_path_stay_inside_the_docstring(
     _generate(env_file, output, entrypoint)
 
     settings_cls = _load(output).Settings
-    assert settings_cls.__doc__ == f"Settings generated from {env_file}."
+    shown = str(env_file).replace("\n", "\\n")  # the docstring shows a newline as its escape
+    assert settings_cls.__doc__ == f"Settings generated from {shown}."
     assert settings_cls.model_config["env_file"] == str(env_file)
     assert settings_cls().APP_NAME == "shop"
     assert not (tmp_path / "INJECTED").exists()
 
 
 @pytest.mark.parametrize(
-    "name",
-    ["C:\\Users\\x\\.env", 'q"""uote.env', "car\rret.env", "new\nline.env", "ta\tb.env"],
-    ids=["backslashes", "triple-quote", "carriage-return", "newline", "tab"],
+    ("name", "shown"),
+    [
+        ("C:\\Users\\x\\.env", "C:\\Users\\x\\.env"),
+        ('q"""uote.env', 'q"""uote.env'),
+        ("car\rret.env", "car\\rret.env"),
+        ("new\nline.env", "new\\nline.env"),
+        ("ta\tb.env", "ta\\tb.env"),
+        ("line\u2028separator.env", "line\\u2028separator.env"),
+    ],
+    ids=["backslashes", "triple-quote", "carriage-return", "newline", "tab", "line-separator"],
 )
-def test_the_docstring_holds_the_env_path_as_written(name: str) -> None:
-    """#1007: Python reads the path in the docstring back unchanged.
+def test_the_docstring_shows_the_env_path_the_same_on_every_python(name: str, shown: str) -> None:
+    """#1007: the docstring shows the path on one line, a control character as its escape.
 
-    A carriage return was written as is, and Python reads one in source as a
-    newline. No file is created, so every platform runs every name.
+    Written as is, a carriage return would read as a newline in source, and
+    Python 3.13 and later rewrite a docstring as they compile it: each tab
+    becomes spaces, and the indent after each newline is dropped.
+    ``inspect.cleandoc`` makes the same changes on any Python, so the check
+    holds on 3.11 and 3.12 too. No file is created, so every platform runs
+    every name.
     """
+    expected = f"Settings generated from {shown}."
     settings_cls = _class_from_header(Path(name))
 
-    assert settings_cls.__doc__ == f"Settings generated from {Path(name)}."
+    assert settings_cls.__doc__ == expected
+    assert inspect.cleandoc(expected) == expected
     assert settings_cls.model_config["env_file"] == str(Path(name))
 
 

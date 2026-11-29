@@ -126,8 +126,9 @@ class TestTripleQuoteInTheEnvPath:
             project, app_env, "repr((settings.Settings.__doc__, settings.Settings().APP_NAME))"
         )
         assert loaded.returncode == 0, _output(loaded)
+        shown = str(env_file).replace("\n", "\\n")  # the docstring shows a newline as its escape
         assert ast.literal_eval(loaded.stdout.strip()) == (
-            f"Settings generated from {env_file}.",
+            f"Settings generated from {shown}.",
             "shop",
         )
         assert not (project / "INJECTED").exists()
