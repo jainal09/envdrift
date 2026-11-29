@@ -142,10 +142,15 @@ envdrift init .env --output settings.py --class-name AppSettings
 | `true`, `false`             | `bool`        | Yes           |
 | `123`, `8000`               | `int`         | Yes           |
 | `012345678901`, `02134`     | `str`         | No (required) |
+| more than 4300 digits       | `str`         | No (required) |
 | `hello`, `postgres://...`   | `str`         | No (required) |
 
 Multi-digit values with a leading zero stay strings so account numbers and postal
 codes retain their original value. A single `0` is still inferred as an integer.
+A digit string longer than 4300 digits also stays a string: pydantic loads no
+longer number into an `int` field, and Python converts no longer one by default.
+If Python's limit is set lower (`PYTHONINTMAXSTRDIGITS`,
+`sys.set_int_max_str_digits()`), `init` uses that lower limit instead.
 Detected sensitive fields never receive defaults, even when inferred as `bool` or
 `int`, so their values are not copied into the generated module. They must be
 supplied by the environment or `.env` file when the application starts.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import keyword
 import re
 import shlex
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,11 @@ _PROTECTED_NAMESPACE_PREFIX = "model_"
 _RESERVED_ATTRIBUTES = frozenset(
     name for name in dir(BaseSettings) if not (name.startswith("__") and name.endswith("__"))
 )
+
+# pydantic-core refuses to parse an ``int`` field from a string of more digits
+# than this ("exceeded maximum size", ``int_parsing_size``), whatever
+# ``sys.get_int_max_str_digits()`` allows. It is also CPython's default limit.
+_PYDANTIC_INT_MAX_DIGITS = 4300
 
 
 def _is_pydantic_reserved(name: str) -> bool:
@@ -140,14 +146,27 @@ def _infer_type(value: str) -> tuple[str, object | None]:
     that should stay required (plain strings). Leading-zero digit strings stay
     strings so their values are preserved. ``str.isdigit()`` is True for some
     non-ASCII digits that ``int()`` rejects, so the ASCII guard avoids a crash.
+    A digit string longer than ``_max_int_digits()`` stays a string too (#1006).
     """
     if value.lower() in ("true", "false"):
         return "bool", value.lower() == "true"
     if value.startswith("0") and value != "0":
         return "str", None
-    if value.isascii() and value.isdigit():
+    if value.isascii() and value.isdigit() and len(value) <= _max_int_digits():
         return "int", int(value)
     return "str", None
+
+
+def _max_int_digits() -> int:
+    """The most digits a value can have and still become an ``int`` field (#1006).
+
+    pydantic loads no longer number into an ``int`` field, and ``int()`` refuses
+    more digits than ``sys.get_int_max_str_digits()`` allows (``0`` means no
+    limit), which made ``init`` fail on the value. With that limit disabled, a
+    longer default would be written as an ``int`` literal that does not compile
+    where the default limit applies, so pydantic's limit caps it either way.
+    """
+    return min(_PYDANTIC_INT_MAX_DIGITS, sys.get_int_max_str_digits() or _PYDANTIC_INT_MAX_DIGITS)
 
 
 def _field_call_args(
