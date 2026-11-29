@@ -156,10 +156,11 @@ def _build_warning_header(clear_file: str, secret_file: str) -> str:
 
 # dotenvx reads ``KEY: value`` as an assignment too: a name, a colon, then whitespace. Its
 # encrypt rewrites only ``KEY=value`` lines, so it leaves such a value plaintext, and sops
-# refuses the line. A line is in that form when no ``=`` comes before its first ``: ``,
-# whatever the name: dotenvx skips one under a name it cannot read, such as ``CAFÉ: x``,
-# and its value stays plaintext as well.
-_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#][^=]*?:\s")
+# refuses the line. A line is in that form when its colon follows the name directly and no
+# ``=`` comes before it, whatever the name: dotenvx skips one under a name it cannot read,
+# such as ``CAFÉ: x`` or ``MY KEY: x``, and its value stays plaintext as well. A space
+# before the colon (``KEY : x``) makes it no assignment, for dotenvx and here.
+_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#](?:[^=]*?[^\s=])?:\s")
 
 
 def _assignment_text(line: str) -> str:
