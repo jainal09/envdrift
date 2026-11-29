@@ -22,6 +22,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -46,36 +47,46 @@ def _detect_secrets_installed() -> bool:
     return importlib.util.find_spec("detect_secrets") is not None
 
 
-# (scanner, its guard flag, whether it is installed, the assignment it reports, whether it
-# breaks a line at a lone \r). The native scanner always runs.
-_ROWS: list[tuple[str, str | None, Callable[[], bool], str, bool]] = [
-    ("native", None, lambda: True, _AWS, True),
-    ("detect-secrets", "--detect-secrets", _detect_secrets_installed, _AWS, True),
-    ("gitleaks", "--gitleaks", lambda: _installed("gitleaks"), _AWS, False),
-    ("trufflehog", "--trufflehog", lambda: _installed("trufflehog"), _GITHUB, False),
-    ("trivy", "--trivy", lambda: _installed("trivy"), _AWS, False),
-    ("infisical", "--infisical", lambda: _installed("infisical"), _AWS, False),
-    ("git-secrets", "--git-secrets", lambda: _installed("git-secrets"), _AWS, False),
+class _Scanner(NamedTuple):
+    """A scanner as the tests drive it."""
+
+    name: str
+    flag: str | None  # its guard flag; the native scanner always runs
+    installed: Callable[[], bool]
+    secret: str  # an assignment it reports
+    splits_at_cr: bool  # it breaks a line at a lone \r
+
+    def line_of_the_secret(self) -> int:
+        """The secret's line in this module's layouts, as the scanner counts it."""
+        return 3 if self.splits_at_cr else 2
+
+
+_SCANNERS = [
+    pytest.param(scanner, id=scanner.name)
+    for scanner in (
+        _Scanner("native", None, lambda: True, _AWS, True),
+        _Scanner("detect-secrets", "--detect-secrets", _detect_secrets_installed, _AWS, True),
+        _Scanner("gitleaks", "--gitleaks", lambda: _installed("gitleaks"), _AWS, False),
+        _Scanner("trufflehog", "--trufflehog", lambda: _installed("trufflehog"), _GITHUB, False),
+        _Scanner("trivy", "--trivy", lambda: _installed("trivy"), _AWS, False),
+        _Scanner("infisical", "--infisical", lambda: _installed("infisical"), _AWS, False),
+        _Scanner("git-secrets", "--git-secrets", lambda: _installed("git-secrets"), _AWS, False),
+    )
 ]
 
 
-_SCANNERS = [pytest.param(*row, id=row[0]) for row in _ROWS]
-
-
-def _lines_found(
-    tmp_path: Path, content: str, scanner: str, flag: str | None, installed
-) -> list[int]:
+def _lines_found(tmp_path: Path, content: str, scanner: _Scanner) -> list[int]:
     """The lines of ``scanner``'s findings that guard reports for ``app.env`` holding ``content``."""
-    if not installed():
-        pytest.skip(f"{scanner} is not installed (CI installs it)")
+    if not scanner.installed():
+        pytest.skip(f"{scanner.name} is not installed (CI installs it)")
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "app.env").write_bytes(content.encode())
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{env.get('PYTHONPATH', '')}"
-    flags = [flag] if flag else []
-    if flag != "--gitleaks":
+    flags = [scanner.flag] if scanner.flag else []
+    if scanner.flag != "--gitleaks":
         flags.append("--no-gitleaks")
     result = subprocess.run(
         [sys.executable, "-m", "envdrift.cli", "guard", "--no-auto-install", "--json", *flags]
@@ -92,39 +103,32 @@ def _lines_found(
     return [
         int(finding["line_number"])
         for finding in report["findings"]
-        if finding["scanner"] == scanner and finding["line_number"] is not None
+        if finding["scanner"] == scanner.name and finding["line_number"] is not None
     ]
 
 
-@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _SCANNERS)
+@pytest.mark.parametrize("scanner", _SCANNERS)
 def test_an_ignore_comment_on_another_line_drops_no_finding(
-    tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
+    tmp_path: Path, scanner: _Scanner
 ) -> None:
-    content = f"PAD=x\rPAD=y  # envdrift:ignore\n{secret}\n"
+    content = f"PAD=x\rPAD=y  # envdrift:ignore\n{scanner.secret}\n"
 
-    lines = _lines_found(tmp_path, content, scanner, flag, installed)
-
-    assert lines == [3 if splits_at_cr else 2]
+    assert _lines_found(tmp_path, content, scanner) == [scanner.line_of_the_secret()]
 
 
-@pytest.mark.parametrize(
-    ("scanner", "flag", "installed", "secret", "splits_at_cr"),
-    _SCANNERS,
-)
+@pytest.mark.parametrize("scanner", _SCANNERS)
 def test_an_ignore_comment_on_the_secret_s_own_line_drops_its_finding(
-    tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
+    tmp_path: Path, scanner: _Scanner
 ) -> None:
-    content = f"PAD=x\r{secret}  # envdrift:ignore\nPAD=y\n"
+    content = f"PAD=x\r{scanner.secret}  # envdrift:ignore\nPAD=y\n"
 
-    assert _lines_found(tmp_path, content, scanner, flag, installed) == []
+    assert _lines_found(tmp_path, content, scanner) == []
 
 
-@pytest.mark.parametrize(("scanner", "flag", "installed", "secret", "splits_at_cr"), _SCANNERS)
+@pytest.mark.parametrize("scanner", _SCANNERS)
 def test_an_encrypted_value_on_another_line_drops_no_finding(
-    tmp_path: Path, scanner: str, flag: str | None, installed, secret: str, splits_at_cr: bool
+    tmp_path: Path, scanner: _Scanner
 ) -> None:
-    content = f"PAD=x\rDB_PASSWORD={_CIPHERTEXT}\n{secret}\n"
+    content = f"PAD=x\rDB_PASSWORD={_CIPHERTEXT}\n{scanner.secret}\n"
 
-    lines = _lines_found(tmp_path, content, scanner, flag, installed)
-
-    assert lines == [3 if splits_at_cr else 2]
+    assert _lines_found(tmp_path, content, scanner) == [scanner.line_of_the_secret()]

@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -83,66 +84,81 @@ def _guard(path: Path, *flags: str) -> tuple[int, list[dict], str]:
     return result.returncode, report["findings"], result.stdout + result.stderr
 
 
+class _File(NamedTuple):
+    """A file to encrypt with sops and run guard on."""
+
+    name: str
+    plaintext: str
+    formats: tuple[str, ...]  # sops's --input-type/--output-type, where its extension does not say
+    flags: tuple[str, ...]  # guard's flags: entropy runs on env files only, unless --entropy
+
+    def encrypted(self, folder: Path) -> Path:
+        """This file, written to ``folder`` and encrypted in place with the real sops."""
+        path = folder / self.name
+        path.write_text(self.plaintext)
+        _encrypt(path, *self.formats)
+        return path
+
+
 @pytest.mark.parametrize(
-    ("name", "plaintext", "formats", "flags"),
+    "file",
     [
-        # Entropy runs on env files by default.
         pytest.param(
-            ".env.production", "API_KEY=abc123\nPORT=8080\n", ("dotenv",), (), id="dotenv"
+            _File(".env.production", "API_KEY=abc123\nPORT=8080\n", ("dotenv",), ()), id="dotenv"
         ),
-        # Entropy runs on every file with --entropy.
-        pytest.param("app.yaml", "api_key: abc123\nport: 8080\n", (), ("--entropy",), id="yaml"),
         pytest.param(
-            "app.json", '{"api_key": "abc123", "port": 8080}\n', (), ("--entropy",), id="json"
+            _File("app.yaml", "api_key: abc123\nport: 8080\n", (), ("--entropy",)), id="yaml"
+        ),
+        pytest.param(
+            _File("app.json", '{"api_key": "abc123", "port": 8080}\n', (), ("--entropy",)),
+            id="json",
         ),
     ],
 )
 def test_guard_passes_a_file_sops_encrypted_for_an_age_recipient(
-    tmp_path: Path, name: str, plaintext: str, formats: tuple[str, ...], flags: tuple[str, ...]
+    tmp_path: Path, file: _File
 ) -> None:
     """The recipient's public key, and the rest of SOPS's metadata, is not a secret."""
-    path = tmp_path / name
-    path.write_text(plaintext)
-    _encrypt(path, *formats)
+    path = file.encrypted(tmp_path)
     assert AGE_RECIPIENT in path.read_text()  # the metadata the scan must leave out
 
-    code, findings, output = _guard(path, *flags)
+    code, findings, output = _guard(path, *file.flags)
 
     assert findings == [], output
     assert code == 0, output
 
 
 @pytest.mark.parametrize(
-    ("name", "plaintext", "formats", "flags"),
+    "file",
     [
         pytest.param(
-            ".env.production",
-            f"API_KEY=abc123\nCACHE_SALT_unencrypted={_ENTROPY_SECRET}\n",
-            ("dotenv",),
-            (),
+            _File(
+                ".env.production",
+                f"API_KEY=abc123\nCACHE_SALT_unencrypted={_ENTROPY_SECRET}\n",
+                ("dotenv",),
+                (),
+            ),
             id="dotenv",
         ),
         pytest.param(
-            "app.yaml",
-            f"api_key: abc123\ncache_salt_unencrypted: {_ENTROPY_SECRET}\n",
-            (),
-            ("--entropy",),
+            _File(
+                "app.yaml",
+                f"api_key: abc123\ncache_salt_unencrypted: {_ENTROPY_SECRET}\n",
+                (),
+                ("--entropy",),
+            ),
             id="yaml",
         ),
     ],
 )
-def test_guard_still_flags_a_value_sops_left_unencrypted(
-    tmp_path: Path, name: str, plaintext: str, formats: tuple[str, ...], flags: tuple[str, ...]
-) -> None:
+def test_guard_still_flags_a_value_sops_left_unencrypted(tmp_path: Path, file: _File) -> None:
     """A value under SOPS's ``unencrypted_suffix`` stays plaintext, so it is still scanned."""
-    path = tmp_path / name
-    path.write_text(plaintext)
-    _encrypt(path, *formats)
+    path = file.encrypted(tmp_path)
     lines = path.read_text().splitlines()
     assert any(_ENTROPY_SECRET in line for line in lines)  # sops left it as it was
     secret_line = next(n for n, line in enumerate(lines, 1) if _ENTROPY_SECRET in line)
 
-    code, findings, output = _guard(path, *flags)
+    code, findings, output = _guard(path, *file.flags)
 
     flagged = [f for f in findings if f["rule_id"] == "high-entropy-string"]
     assert [f["line_number"] for f in flagged] == [secret_line], output

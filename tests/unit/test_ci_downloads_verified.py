@@ -24,6 +24,8 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / ".github" / "scripts" / "install_test_binaries.py"
+# What the test serves as each download.
+_PAYLOAD = b"a sops binary"
 
 
 def _steps(workflow: str) -> dict[str, str]:
@@ -72,19 +74,15 @@ class TestCrossPlatformScript:
 
     @staticmethod
     def _install(
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        binary: str,
-        published: str,
-        payload: bytes = b"a sops binary",
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: str, published: str
     ) -> Path:
-        """Install ``binary`` from a download of ``payload``; its release publishes ``published``.
+        """Install ``binary`` from a download of ``_PAYLOAD``; its release publishes ``published``.
 
         Returns the path the binary is installed at.
         """
         script = _script()
         entry = next(tool for tool in script.TOOLS if tool[0] == binary)
-        monkeypatch.setattr(script, "_download", lambda url, dest: dest.write_bytes(payload))
+        monkeypatch.setattr(script, "_download", lambda url, dest: dest.write_bytes(_PAYLOAD))
         monkeypatch.setattr(script, "_fetch_text", lambda url: published)
         script._install_tool(tmp_path, *entry)
         return tmp_path / (f"{binary}.exe" if script.IS_WIN else binary)
@@ -99,12 +97,12 @@ class TestCrossPlatformScript:
     def test_a_download_that_matches_its_checksum_is_installed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        digest = hashlib.sha256(b"a sops binary").hexdigest()
+        digest = hashlib.sha256(_PAYLOAD).hexdigest()
         published = f"{'0' * 64}  other.bin\n{digest}  {self._asset('sops')}\n"
 
         installed = self._install(tmp_path, monkeypatch, "sops", published)
 
-        assert installed.read_bytes() == b"a sops binary"
+        assert installed.read_bytes() == _PAYLOAD
 
     @pytest.mark.parametrize("binary", ["sops", "dotenvx"])
     def test_a_download_that_does_not_match_is_not_installed(

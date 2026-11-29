@@ -267,9 +267,11 @@ def _skipped_value_spans(line: str, *, sops: bool = False) -> list[tuple[int, in
     spans = _encrypted_value_spans(line)
     for offset, segment in _segments(line):
         name, equals, _ = segment.partition("=")
-        if equals and sops and _is_sops_metadata_key(name.strip()):
+        if not equals:
+            continue
+        if sops and _is_sops_metadata_key(name.strip()):
             spans.append((offset, offset + len(segment)))
-        elif equals and is_dotenvx_public_key_var(name.strip()):
+        elif is_dotenvx_public_key_var(name.strip()):
             value = _VALUE_TOKEN_RE.match(segment, len(name) + 1)
             spans.append((offset, offset + (value.end() if value else len(segment))))
     return spans

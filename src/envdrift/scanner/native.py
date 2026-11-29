@@ -1305,9 +1305,10 @@ class NativeScanner(ScannerBackend):
         # alpha-only skip, template-string skip, entropy threshold) contain the
         # added surface to genuine high-entropy assignments.
         for line_num, line in enumerate(lines, start=1):
+            if line_num in sops_block:
+                continue
             # Skip comments
-            stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//") or line_num in sops_block:
+            if line.strip().startswith(("#", "//")):
                 continue
 
             # Leave out already-encrypted values and the public-key artifact, but not
