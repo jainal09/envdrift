@@ -27,7 +27,8 @@ Its exact behaviour depends on the mode configured for each environment:
 
 The `pattern` glob is non-recursive by default; use `**/.env*` for nested
 subdirectories. `secrets_dir` is required — pushing with `secrets_only = true`
-but no `secrets_dir` is rejected at config-load time.
+but no `secrets_dir` is refused before anything is encrypted, and so is a
+`secrets_only` that is not `true` or `false` (a quoted `"false"`).
 
 The summary panel labels secrets-only counts as **"Encrypted files (secrets-only)"** and
 combine-mode counts as **"Encrypted vars"** (and shows both when an

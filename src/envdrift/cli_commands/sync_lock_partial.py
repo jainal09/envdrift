@@ -144,7 +144,14 @@ def _process_lock_partial_encryption(
     partial: _LockPartialState,
     runtime: LockRuntime,
 ) -> None:
-    from envdrift.config import ConfigLoadError, ConfigNotFoundError, load_config
+    from envdrift.config import (
+        ConfigLoadError,
+        ConfigNotFoundError,
+        ConfigValidationError,
+        checked_partial_environments,
+        load_config,
+        partial_encryption_enabled,
+    )
 
     if not request.all_files:
         return
@@ -157,20 +164,23 @@ def _process_lock_partial_encryption(
         return
     try:
         config = load_config(config_path)
-        if not config.partial_encryption.enabled:
+        # A quoted boolean (enabled = "false", secrets_only = "false") is refused
+        # where it is read, before any environment is processed (#945).
+        if not partial_encryption_enabled(config.partial_encryption):
             console.print("  [dim]Partial encryption not enabled in config[/dim]")
             return
+        environments = checked_partial_environments(config.partial_encryption)
         context = _LockPartialContext(
             request=request,
             state=state,
             partial=partial,
             runtime=runtime,
         )
-        for env_config in config.partial_encryption.environments:
+        for env_config in environments:
             _lock_partial_environment(env_config, context)
     except ConfigNotFoundError:
         print_warning("Could not find partial encryption config")
-    except (ConfigLoadError, OSError, AttributeError, KeyError) as exc:
+    except (ConfigLoadError, ConfigValidationError, OSError, AttributeError, KeyError) as exc:
         print_warning(f"Partial encryption step failed: {exc}")
         state.errors.append(f"partial encryption step failed: {exc}")
         state.error_count += 1

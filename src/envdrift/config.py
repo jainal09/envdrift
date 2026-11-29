@@ -210,6 +210,24 @@ def coerce_check_entropy(value: Any) -> bool | None:
     raise ValueError(f"[guard] check_entropy must be a boolean, got {value!r}")
 
 
+def coerce_bool(value: Any, setting: str) -> bool:
+    """Validate a boolean setting: only a TOML ``true`` or ``false`` is accepted (#945).
+
+    A quoted value such as ``ephemeral_keys = "false"`` loaded as the string
+    ``'false'``, which is truthy, so it turned on the option it was written to
+    turn off. It is refused with a clean ``ConfigValidationError`` (a
+    ``ValueError``) naming ``setting``, never read as the boolean it seems to name.
+    """
+    if isinstance(value, bool):
+        return value
+    raise ConfigValidationError(f"{setting} must be a boolean (true or false), got {value!r}")
+
+
+def _bool_setting(section: dict[str, Any], key: str, default: bool, name: str) -> bool:
+    """Read the boolean ``key`` of the ``[name]`` section; anything but a boolean is refused."""
+    return coerce_bool(section.get(key, default), f"[{name}] {key}")
+
+
 def coerce_fail_on_severity(value: Any) -> str:
     """Validate that ``[guard] fail_on_severity`` is a string at config load.
 
@@ -292,6 +310,13 @@ class PartialEncryptionEnvironmentConfig:
     pattern: str = ".env*"
 
 
+def _secrets_only(env: PartialEncryptionEnvironmentConfig) -> bool:
+    """``env.secrets_only``, refused when it is not a TOML boolean (#945)."""
+    return coerce_bool(
+        env.secrets_only, f"partial_encryption environment '{env.name}': secrets_only"
+    )
+
+
 def validate_partial_encryption_environments(
     environments: list[PartialEncryptionEnvironmentConfig],
 ) -> None:
@@ -307,7 +332,7 @@ def validate_partial_encryption_environments(
             raise ConfigValidationError(
                 "partial_encryption environment is missing the required 'name' field"
             )
-        if env.secrets_only:
+        if _secrets_only(env):
             if not env.secrets_dir:
                 raise ConfigValidationError(
                     f"partial_encryption environment '{env.name}': secrets_dir is "
@@ -351,10 +376,22 @@ class GuardianWatchConfig:
 
         Deferred until the agent commands consume the ``[guardian]`` section so
         a typo in this agent-only knob does not crash unrelated commands like
-        ``encrypt``/``decrypt``/``guard``/``pull`` (see #413). Raises
-        ``ConfigValidationError`` (a ``ValueError`` subclass).
+        ``encrypt``/``decrypt``/``guard``/``pull`` (see #413). ``notify`` must be
+        a boolean too (#945). Raises ``ConfigValidationError`` (a ``ValueError``
+        subclass).
         """
+        coerce_bool(self.notify, "[guardian] notify")
         return _validate_guardian_idle_timeout(self.idle_timeout)
+
+    def is_enabled(self) -> bool:
+        """Whether the project registers with the agent; a non-boolean ``enabled`` is refused.
+
+        Checked here, where the agent commands read it, not when the config loads:
+        the section's validation is deferred so a mistake in it never fails an
+        unrelated command (#413). A quoted ``"false"`` is refused, never read as
+        on (#945). Raises ``ConfigValidationError`` (a ``ValueError`` subclass).
+        """
+        return coerce_bool(self.enabled, "[guardian] enabled")
 
 
 @dataclass
@@ -375,6 +412,33 @@ class PartialEncryptionConfig:
         surface a clean message.
         """
         validate_partial_encryption_environments(self.environments)
+
+
+def partial_encryption_enabled(partial: PartialEncryptionConfig) -> bool:
+    """Whether ``[partial_encryption]`` is on; a non-boolean ``enabled`` is refused.
+
+    Checked here, where every command that uses the section reads it, not when the
+    config loads: the section's validation is deferred so a mistake in it never
+    fails a command that does not use it (#413). A quoted ``enabled = "false"`` used
+    to be truthy and turned the section on (#945). Raises ``ConfigValidationError``
+    (a ``ValueError`` subclass).
+    """
+    return coerce_bool(partial.enabled, "[partial_encryption] enabled")
+
+
+def checked_partial_environments(
+    partial: PartialEncryptionConfig,
+) -> list[PartialEncryptionEnvironmentConfig]:
+    """The section's environments, once each one's ``secrets_only`` is known to be a boolean.
+
+    A command that picks an environment's mode iterates these, so a quoted
+    ``secrets_only = "false"`` is refused before any environment is processed
+    instead of selecting secrets-only mode (#945). Raises ``ConfigValidationError``
+    (a ``ValueError`` subclass).
+    """
+    for env in partial.environments:
+        _secrets_only(env)
+    return partial.environments
 
 
 def _validate_sync_mapping_entry(m: Any) -> None:
@@ -457,7 +521,7 @@ def _build_vault_config(vault_section: dict[str, Any]) -> VaultConfig:
         default_vault_name=sync_section.get("default_vault_name"),
         env_keys_filename=sync_section.get("env_keys_filename", ".env.keys"),
         max_workers=normalize_max_workers(sync_section.get("max_workers")),
-        ephemeral_keys=sync_section.get("ephemeral_keys", False),
+        ephemeral_keys=_bool_setting(sync_section, "ephemeral_keys", False, "vault.sync"),
     )
     return VaultConfig(
         provider=_resolve_vault_provider(vault_section),
@@ -476,9 +540,12 @@ def _build_encryption_config(encryption_section: dict[str, Any]) -> EncryptionCo
     dotenvx_section = encryption_section.get("dotenvx", {})
     return EncryptionConfig(
         backend=encryption_section.get("backend", "dotenvx"),
-        smart_encryption=encryption_section.get("smart_encryption", False),
-        dotenvx_auto_install=dotenvx_section.get("auto_install", False),
-        sops_auto_install=sops_section.get("auto_install", False),
+        # Each boolean is a TOML boolean or a clean error, never a truthy string (#945).
+        smart_encryption=_bool_setting(encryption_section, "smart_encryption", False, "encryption"),
+        dotenvx_auto_install=_bool_setting(
+            dotenvx_section, "auto_install", False, "encryption.dotenvx"
+        ),
+        sops_auto_install=_bool_setting(sops_section, "auto_install", False, "encryption.sops"),
         sops_config_file=sops_section.get("config_file"),
         sops_age_key_file=sops_section.get("age_key_file"),
         sops_age_recipients=sops_section.get("age_recipients"),
@@ -532,21 +599,22 @@ def _build_guard_config(guard_section: dict[str, Any]) -> GuardConfig:
     return GuardConfig(
         scanners=scanners,
         scanners_explicit="scanners" in guard_section,
-        auto_install=guard_section.get("auto_install", True),
-        include_history=guard_section.get("include_history", False),
         # Wrong-typed guard knobs are rejected here, at config-load time, with
         # a clean ValueError instead of crashing a scanner mid-scan into a
-        # green false PASS or an uncaught traceback (#478).
+        # green false PASS or an uncaught traceback (#478), and a quoted
+        # boolean such as "false" is never read as a truthy string (#945).
+        auto_install=_bool_setting(guard_section, "auto_install", True, "guard"),
+        include_history=_bool_setting(guard_section, "include_history", False, "guard"),
         check_entropy=coerce_check_entropy(guard_section.get("check_entropy")),
         entropy_threshold=coerce_entropy_threshold(guard_section.get("entropy_threshold", 4.5)),
         fail_on_severity=coerce_fail_on_severity(guard_section.get("fail_on_severity", "high")),
-        skip_clear_files=guard_section.get("skip_clear_files", False),
-        skip_encrypted_files=guard_section.get("skip_encrypted_files", True),
-        skip_duplicate=guard_section.get("skip_duplicate", False),
-        skip_gitignored=guard_section.get("skip_gitignored", False),
+        skip_clear_files=_bool_setting(guard_section, "skip_clear_files", False, "guard"),
+        skip_encrypted_files=_bool_setting(guard_section, "skip_encrypted_files", True, "guard"),
+        skip_duplicate=_bool_setting(guard_section, "skip_duplicate", False, "guard"),
+        skip_gitignored=_bool_setting(guard_section, "skip_gitignored", False, "guard"),
         ignore_paths=normalize_ignore_paths(guard_section.get("ignore_paths")),
         ignore_rules=normalize_ignore_rules(guard_section.get("ignore_rules")),
-        verify_secrets=guard_section.get("verify_secrets", False),
+        verify_secrets=_bool_setting(guard_section, "verify_secrets", False, "guard"),
     )
 
 
@@ -612,8 +680,10 @@ class EnvdriftConfig:
 
         # Build validation config
         validation = ValidationConfig(
-            check_encryption=validation_section.get("check_encryption", True),
-            strict_extra=validation_section.get("strict_extra", True),
+            check_encryption=_bool_setting(
+                validation_section, "check_encryption", True, "validation"
+            ),
+            strict_extra=_bool_setting(validation_section, "strict_extra", True, "validation"),
         )
 
         # Build vault config (and its nested sync config)

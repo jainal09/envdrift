@@ -23,7 +23,8 @@ without edits re-encrypts the same secrets.
 inside `secrets_dir` in place. No combined file is involved. The `pattern` glob is
 non-recursive by default; use `**/.env*` if your secrets are in nested
 subdirectories. `secrets_dir` is required — pulling with `secrets_only = true`
-but no `secrets_dir` is rejected at config-load time.
+but no `secrets_dir` is refused before anything is decrypted, and so is a
+`secrets_only` that is not `true` or `false` (a quoted `"false"`).
 
 The summary panel reports `Decrypted: N` (files actually decrypted on this run)
 and `Skipped: M` (files that were already decrypted, including those skipped in

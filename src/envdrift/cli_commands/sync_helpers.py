@@ -777,26 +777,37 @@ def _warn_unprotected(state: _PullPartialState | None) -> None:
 def _process_pull_partial_encryption(
     request: PullRequest, runtime: PullRuntime
 ) -> _PullPartialState | None:
+    from envdrift.config import checked_partial_environments, partial_encryption_enabled
+
     partial_config = _load_partial_config(request.config_file, runtime)
-    if not partial_config or not partial_config.partial_encryption.enabled:
+    if not partial_config:
         return None
+    try:
+        # A quoted boolean (enabled = "false", secrets_only = "false") is refused
+        # where it is read, before any environment is processed (#945).
+        if not partial_encryption_enabled(partial_config.partial_encryption):
+            return None
+        environments = checked_partial_environments(partial_config.partial_encryption)
+    except ValueError as exc:
+        print_error(f"Invalid partial encryption config: {exc}")
+        raise typer.Exit(code=1) from None
     console.print()
     console.print("[bold cyan]Step 3:[/bold cyan] Processing partial encryption files...")
     console.print()
-    _prepare_pull_partial_merge(partial_config, request.merge)
+    _prepare_pull_partial_merge(environments, request.merge)
     state = _PullPartialState()
-    for env_config in partial_config.partial_encryption.environments:
+    for env_config in environments:
         _pull_partial_environment(env_config, request.merge, state, runtime)
     _print_partial_pull_summary(state, request.merge)
     return state
 
 
-def _prepare_pull_partial_merge(partial_config: Any, merge: bool) -> None:
+def _prepare_pull_partial_merge(environments: list[Any], merge: bool) -> None:
     if not merge:
         return
     from envdrift.cli_commands.partial import _ensure_combined_gitignore
 
-    _ensure_combined_gitignore(partial_config.partial_encryption.environments)
+    _ensure_combined_gitignore(environments)
 
 
 def _pull_partial_environment(

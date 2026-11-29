@@ -12,6 +12,7 @@ from rich.text import Text
 from envdrift.config import (
     EnvdriftConfig,
     load_config,
+    partial_encryption_enabled,
     validate_partial_encryption_environments,
 )
 from envdrift.core.partial_encryption import (
@@ -43,6 +44,19 @@ def _validate_partial_config_or_exit(config: EnvdriftConfig) -> None:
     """
     try:
         validate_partial_encryption_environments(config.partial_encryption.environments)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(code=1) from None
+
+
+def _partial_enabled_or_exit(config: EnvdriftConfig) -> bool:
+    """Whether partial encryption is on, exiting cleanly when ``enabled`` is not a boolean.
+
+    A quoted ``enabled = "false"`` used to be truthy, so push and pull-partial ran
+    for a section the user had turned off (#945).
+    """
+    try:
+        return partial_encryption_enabled(config.partial_encryption)
     except ValueError as e:
         print_error(str(e))
         raise typer.Exit(code=1) from None
@@ -168,7 +182,7 @@ def push(
         print_error(f"Failed to load configuration: {e}")
         raise typer.Exit(code=1) from None
 
-    if not config.partial_encryption.enabled:
+    if not _partial_enabled_or_exit(config):
         print_error("Partial encryption is not enabled in configuration")
         console.print("\nTo enable partial encryption, add to your envdrift.toml:")
         # markup=False so the literal `[[partial_encryption.environments]]` TOML
@@ -363,7 +377,7 @@ def pull_cmd(
         print_error(f"Failed to load configuration: {e}")
         raise typer.Exit(code=1) from None
 
-    if not config.partial_encryption.enabled:
+    if not _partial_enabled_or_exit(config):
         print_error("Partial encryption is not enabled in configuration")
         raise typer.Exit(code=1)
 

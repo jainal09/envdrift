@@ -159,18 +159,18 @@ def _report_guardian_status(config: EnvdriftConfig) -> None:
     idle_timeout validation is deferred to here — the agent surface that
     consumes the ``[guardian]`` section — so an agent-only typo never crashes
     unrelated commands (#413). When guardian is disabled we skip validation
-    entirely and just hint how to enable it.
+    entirely and just hint how to enable it. A non-boolean ``enabled`` (a quoted
+    ``"false"`` was truthy) is reported as invalid, like a bad idle_timeout (#945).
     """
-    if not config.guardian.enabled:
-        console.print("\n[yellow]⚠[/yellow] Guardian is not enabled in envdrift.toml")
-        console.print("  Add this to your envdrift.toml to enable auto-encryption:\n")
-        # Escape the literal bracket so Rich renders [guardian] verbatim instead
-        # of treating it as a markup tag and emitting invalid TOML (#418).
-        console.print(r"  [dim]\[guardian][/dim]")
-        console.print("  [dim]enabled = true[/dim]")
-        return
-
     try:
+        if not config.guardian.is_enabled():
+            console.print("\n[yellow]⚠[/yellow] Guardian is not enabled in envdrift.toml")
+            console.print("  Add this to your envdrift.toml to enable auto-encryption:\n")
+            # Escape the literal bracket so Rich renders [guardian] verbatim instead
+            # of treating it as a markup tag and emitting invalid TOML (#418).
+            console.print(r"  [dim]\[guardian][/dim]")
+            console.print("  [dim]enabled = true[/dim]")
+            return
         # Store the normalized timeout back so any later reader sees the
         # canonical value (e.g. "10M" -> "10m"), not the raw config string.
         config.guardian.idle_timeout = config.guardian.validate()

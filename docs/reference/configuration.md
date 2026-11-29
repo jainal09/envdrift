@@ -35,6 +35,14 @@ non-zero instead of silently continuing with default settings. This covers:
   example `vault = "a string"`, a `[[vault.sync.mappings]]` entry missing
   `secret_name`/`folder_path`, or a non-string mapping value such as
   `folder_path = 456` or `env_file = 456`).
+- **A boolean setting that is not a TOML boolean** — every option of type `bool`
+  accepts only `true` or `false`, without quotes. A quoted `"false"` is a string,
+  and it used to be read as on: `ephemeral_keys = "false"` turned ephemeral mode
+  on. It is now refused, naming the setting:
+  `[vault.sync] ephemeral_keys must be a boolean (true or false), got 'false'`.
+  `[partial_encryption]` and `[guardian]` are checked by the commands that use
+  them (`push`, `pull-partial`, `pull`, `lock`, `guard`, `agent register`), so a
+  mistake there never stops a command that does not read them.
 
 Keys that envdrift does not consume produce a warning on **stderr** (stdout
 stays clean for `--json`/`--sarif`/`--format json` consumers), with a
@@ -445,13 +453,17 @@ secrets-only mode; omit it (or set `false`) for the default combine mode.
 |:-------|:-----|:--------|:------------|
 | `name` | `string` | **required** | Environment name |
 | `secrets_only` | `bool` | `false` | Enable secrets-only mode |
-| `secrets_dir` | `string` | **required** | Directory containing secret env files to encrypt/decrypt. Must be set and resolve to a directory; configs with `secrets_only = true` but no `secrets_dir` are rejected at load time. |
+| `secrets_dir` | `string` | **required** | Directory containing secret env files to encrypt/decrypt. Must be set and resolve to a directory; `push` and `pull-partial` refuse `secrets_only = true` without a `secrets_dir`. |
 | `pattern` | `string` | `".env*"` | Glob pattern applied inside `secrets_dir`. Non-recursive by default — use `**/.env*` for nested subdirectories. |
 
-Envdrift validates each environment entry at config-load time and raises a
-`ValueError` if required fields for the selected mode are missing (e.g.
-combine-mode entries without `clear_file`/`secret_file`/`combined_file`, or
-secrets-only entries without `secrets_dir`).
+Each environment entry is checked by the commands that use it (`push` and
+`pull-partial` check every field before they start), not when the config
+loads, so a mistake here never stops an unrelated command. A missing field
+for the selected mode is an error (e.g. combine-mode entries without
+`clear_file`/`secret_file`/`combined_file`, or secrets-only entries without
+`secrets_dir`), and so are `enabled` and `secrets_only` values that are not
+`true` or `false`: `pull` and `lock` refuse those before they process any
+environment.
 
 ```toml
 # Combine mode — merges .clear + encrypted .secret into a single output file
