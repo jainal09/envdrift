@@ -18,6 +18,7 @@ from envdrift.cli import app
 from envdrift.core.encryption import EncryptionDetector, EncryptionReport
 from envdrift.core.partial_encryption import (
     PartialEncryptionError,
+    has_plaintext_secret_value,
     plaintext_secret_names,
     values_dotenvx_leaves_plaintext,
 )
@@ -76,6 +77,21 @@ class TestValuesDotenvxLeavesPlaintext:
             ["CAFÉ", "MY KEY"],
         )
 
+    def test_a_colon_line_after_a_byte_order_mark_is_named(self) -> None:
+        """dotenvx reads past a UTF-8 BOM, so it loads this line and leaves it plaintext."""
+        content = "\ufeffDB_PASSWORD: hunter2\nAPI_KEY=abc\n"
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (["DB_PASSWORD"], [])
+
+    def test_a_colon_line_under_a_name_dotenvx_cannot_read_is_named(self) -> None:
+        """dotenvx skips ``CAFÉ: x`` as it skips ``CAFÉ=x``: the value stays plaintext."""
+        content = "CAFÉ: secretvalue1\nMY KEY: secretvalue2\nAPI_KEY=abc\n"
+
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (
+            [],
+            ["CAFÉ", "MY KEY"],
+        )
+
     @pytest.mark.parametrize(
         "line",
         [
@@ -83,6 +99,7 @@ class TestValuesDotenvxLeavesPlaintext:
             "DB_PASSWORD: # set in production",
             'DB_PASSWORD: ""',
             "CAFÉ=",
+            "CAFÉ: # a note",
             f"DB_PASSWORD: {_CIPHERTEXT}",
             "NOTE_PLAIN: hello",
             "CAFÉ_PLAIN=hello",
@@ -93,6 +110,7 @@ class TestValuesDotenvxLeavesPlaintext:
             "colon-only-a-comment",
             "colon-empty",
             "unreadable-but-empty",
+            "unreadable-colon-but-empty",
             "colon-ciphertext",
             "colon-plain-key",
             "unreadable-plain-key",
@@ -165,6 +183,16 @@ class TestEncryptRefusesBeforeDotenvxRuns:
         assert "dotenvx cannot read the name 'CAFÉ', so it skips that line" in message
         assert message.endswith(", then encrypt again. Nothing was changed.")
 
+    def test_a_colon_line_after_a_byte_order_mark(self, tmp_path: Path) -> None:
+        message = self._refusal(tmp_path / ".env", "\ufeffDB_PASSWORD: hunter2\nAPI_KEY=abc\n")
+
+        assert "dotenvx loads DB_PASSWORD, written as `KEY: value`" in message
+
+    def test_a_colon_line_under_a_name_dotenvx_cannot_read(self, tmp_path: Path) -> None:
+        message = self._refusal(tmp_path / ".env", "API_KEY=abc\nCAFÉ: secretvalue1\n")
+
+        assert "dotenvx cannot read the name 'CAFÉ', so it skips that line" in message
+
     def test_a_plain_key_is_refused_where_an_envfile_has_dotenvx_encrypt_it(
         self, tmp_path: Path
     ) -> None:
@@ -211,6 +239,23 @@ class TestAnEncryptionThatLeftPlaintextNamesIt:
 
         assert f"{secret} still contains plaintext values (API_KEY)." in str(error)
 
+    @pytest.mark.parametrize(
+        ("content", "name"),
+        [
+            (f"\ufeffDB_PASSWORD: hunter2\nTOKEN={_CIPHERTEXT}\n", "DB_PASSWORD"),
+            (f"CAFÉ: secretvalue1\nTOKEN={_CIPHERTEXT}\n", "CAFÉ"),
+        ],
+        ids=["byte-order-mark", "unreadable-colon"],
+    )
+    def test_the_check_after_dotenvx_counts_what_it_left(
+        self, tmp_path: Path, content: str, name: str
+    ) -> None:
+        secret = tmp_path / ".env.production.secret"
+        secret.write_text(content, encoding="utf-8")
+
+        assert has_plaintext_secret_value(secret, plain_keys=True)
+        assert plaintext_secret_names(secret, plain_keys=True) == [name]
+
     def test_a_file_that_cannot_be_read_has_no_names(self, tmp_path: Path) -> None:
         assert plaintext_secret_names(tmp_path / "missing") == []
         assert "plaintext values. This" in str(
@@ -240,6 +285,28 @@ class TestEncryptCheckSeesAColonAssignment:
             "'STRIPE_KEY' is written as `STRIPE_KEY: value`, which dotenvx loads but never "
             "encrypts: write it as STRIPE_KEY=value"
         ) in report.warnings
+
+    def test_colon_form_ciphertext_alone_is_fully_encrypted(self) -> None:
+        """dotenvx decrypts ``TOKEN: encrypted:...``, so nothing in this file is plaintext."""
+        report = EncryptionReport(path=Path(".env"))
+
+        EncryptionDetector().add_colon_assignments(report, f"TOKEN: {_CIPHERTEXT}\n")
+
+        assert report.encrypted_vars == {"TOKEN"}
+        assert report.is_fully_encrypted
+
+    def test_the_public_key_and_sops_metadata_are_no_variables(self) -> None:
+        """The artifacts ``analyze`` skips are skipped in colon form too."""
+        report = EncryptionReport(path=Path(".env"), is_fully_encrypted=True)
+        text = (
+            "DOTENV_PUBLIC_KEY_PRODUCTION: 02a3f53b749aecd26bba2f2986a54e822a9dade9b0\n"
+            "sops_version: 3.9.0\n"
+        )
+
+        EncryptionDetector().add_colon_assignments(report, text)
+
+        assert report.is_fully_encrypted
+        assert not (report.plaintext_vars or report.plaintext_secrets or report.empty_vars)
 
     def test_a_schema_sensitive_name_is_a_secret(self) -> None:
         region = FieldMetadata(

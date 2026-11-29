@@ -144,3 +144,54 @@ def test_encrypt_check_fails_on_a_colon_assignment_beside_ciphertext(
     assert "PLAINTEXT SECRETS DETECTED" in output
     assert "'STRIPE_KEY' is written as `STRIPE_KEY: value`" in output
     assert "File is fully encrypted" not in output
+
+
+# dotenvx reads past a UTF-8 byte order mark, and skips a colon line under a name it cannot read.
+_MORE_LEFT_PLAINTEXT = [
+    ("\ufeffDB_PASSWORD: secretvalue1\nAPI_KEY=" + _API_KEY + "\n", "DB_PASSWORD"),
+    ("API_KEY=" + _API_KEY + "\nCAFÉ: secretvalue1\n", "CAFÉ"),
+]
+
+
+@pytest.mark.parametrize(
+    ("content", "name"), _MORE_LEFT_PLAINTEXT, ids=["bom-colon", "unreadable-colon"]
+)
+def test_dotenvx_leaves_these_values_plaintext(tmp_path: Path, content: str, name: str) -> None:
+    """The premise: dotenvx encrypts API_KEY and leaves the other value as written."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(content, encoding="utf-8")
+
+    _dotenvx("encrypt", "-f", ".env", "-fk", ".env.keys", cwd=tmp_path)
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "API_KEY=encrypted:" in text
+    assert f"{name}: secretvalue1" in text
+
+
+@pytest.mark.parametrize(
+    ("content", "name"), _MORE_LEFT_PLAINTEXT, ids=["bom-colon", "unreadable-colon"]
+)
+def test_encrypt_refuses_these_before_dotenvx_runs(
+    git_repo: Path,
+    integration_pythonpath: str,
+    envdrift_cmd: list[str],
+    content: str,
+    name: str,
+) -> None:
+    """encrypt printed [OK] Encrypted with the value left plaintext (exit 0)."""
+    env_file = git_repo / ".env"
+    env_file.write_text(content, encoding="utf-8")
+
+    result = _run_envdrift(
+        ["encrypt", ".env"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    output = _flat(result)
+    assert result.returncode == 1, output
+    assert "Refusing to encrypt .env: dotenvx" in output
+    assert name in output
+    assert env_file.read_text(encoding="utf-8") == content
+    assert not (git_repo / ".env.keys").exists()

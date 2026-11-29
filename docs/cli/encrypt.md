@@ -95,7 +95,9 @@ exit code (dotenvx can exit `0` without encrypting):
   file before dotenvx runs, name the variables and change nothing: write the value with
   `=`, or rename the variable with ASCII letters, digits and underscores. An empty value,
   such as `NOTE: # a comment`, holds nothing to encrypt, and a `_PLAIN` key is plaintext
-  by design. `encrypt --check` counts a `KEY: value` line as plaintext too, and warns.
+  by design, unless an `Envfile` where dotenvx runs sets its own policy. A colon line
+  after a UTF-8 byte order mark is refused as well, since dotenvx reads past the mark.
+  `encrypt --check` counts a `KEY: value` line as plaintext too, and warns.
 - **Encrypts with the key the folder already holds.** dotenvx 2.x creates a brand-new
   key whenever a file has no `DOTENV_PUBLIC_KEY` header, even when `.env.keys` already
   holds the file's key, and the file then needs a key only this machine has. So before

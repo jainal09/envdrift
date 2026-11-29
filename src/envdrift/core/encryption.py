@@ -250,6 +250,9 @@ class EncryptionDetector:
         """
         schema_sensitive = set(schema.sensitive_fields) if schema else set()
         for name, value in colon_assignments(text):
+            # The artifacts ``analyze`` skips among the parsed variables, for the same reasons.
+            if is_dotenvx_public_key_var(name) or _is_sops_metadata_key(name):
+                continue
             if not value:
                 report.empty_vars.add(name)
                 continue
@@ -261,14 +264,18 @@ class EncryptionDetector:
                 f"'{name}' is written as `{name}: value`, which dotenvx loads but never "
                 f"encrypts: write it as {name}=value"
             )
-            if (
-                self.is_value_suspicious(value)
-                or self.is_name_sensitive(name)
-                or name in schema_sensitive
-            ):
+            if self._is_secret(name, value, schema_sensitive):
                 report.plaintext_secrets.add(name)
-        if report.plaintext_vars:
-            report.is_fully_encrypted = False
+        # As ``analyze`` decides it, now over every value: a file whose only values are
+        # ciphertext written as ``KEY: value`` is fully encrypted, as dotenvx decrypts them.
+        if report.encrypted_vars or report.plaintext_vars:
+            report.is_fully_encrypted = not report.plaintext_vars
+
+    def _is_secret(self, name: str, value: str, schema_sensitive: set[str]) -> bool:
+        """Whether a plaintext ``name=value`` is a secret: by its value, its name or the schema."""
+        if name in schema_sensitive:
+            return True
+        return self.is_value_suspicious(value) or self.is_name_sensitive(name)
 
     def should_block_commit(self, report: EncryptionReport) -> bool:
         """

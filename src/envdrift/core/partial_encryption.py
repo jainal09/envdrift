@@ -156,8 +156,19 @@ def _build_warning_header(clear_file: str, secret_file: str) -> str:
 
 # dotenvx reads ``KEY: value`` as an assignment too: a name, a colon, then whitespace. Its
 # encrypt rewrites only ``KEY=value`` lines, so it leaves such a value plaintext, and sops
-# refuses the line.
-_COLON_ASSIGNMENT_RE = re.compile(r"(?:export\s+)?[A-Za-z0-9_.-]+:\s")
+# refuses the line. A line is in that form when no ``=`` comes before its first ``: ``,
+# whatever the name: dotenvx skips one under a name it cannot read, such as ``CAFÉ: x``,
+# and its value stays plaintext as well.
+_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#][^=]*?:\s")
+
+
+def _assignment_text(line: str) -> str:
+    """``line`` without the whitespace around it, nor a byte order mark before it.
+
+    dotenvx reads past a UTF-8 byte order mark, so a first line of ``\\ufeffKEY: value``
+    is an assignment for it, and must be one for every check here as well (#1050).
+    """
+    return line.lstrip("﻿").strip()
 
 
 def _secret_assignment(line: str) -> tuple[str, str] | None:
@@ -175,7 +186,7 @@ def _secret_assignment(line: str) -> tuple[str, str] | None:
     plaintext. One whose value is empty to dotenvx, such as ``KEY: # a note``, holds
     nothing it loads, and is none. The name keeps an ``export`` before it.
     """
-    stripped = line.strip()
+    stripped = _assignment_text(line)
     if stripped.startswith("#") or stripped.startswith(_DOTENVX_PUBLIC_KEY_PREFIX):
         return None
     separator = ":" if _COLON_ASSIGNMENT_RE.match(stripped) else "="
@@ -524,9 +535,10 @@ def values_dotenvx_leaves_plaintext(
 
     The first list names the values written as ``KEY: value``: dotenvx loads such a line,
     but encrypts only a ``KEY=value`` one (#1050). The second names the lines whose name
-    dotenvx cannot read, such as ``CAFÉ=x`` or ``MY KEY=x``: it skips them (#1051). Only a
-    value the outcome check counts as plaintext is named (``_line_has_plaintext_secret``),
-    so an empty value, ciphertext and, with ``plain_keys``, a ``_PLAIN`` key are not.
+    dotenvx cannot read, such as ``CAFÉ=x``, ``MY KEY=x`` or ``CAFÉ: x``: it skips them
+    (#1051). Only a value the outcome check counts as plaintext is named
+    (``_line_has_plaintext_secret``), so an empty value, ciphertext and, with
+    ``plain_keys``, a ``_PLAIN`` key are not.
     """
     colon: list[str] = []
     unreadable: list[str] = []
@@ -534,10 +546,12 @@ def values_dotenvx_leaves_plaintext(
         if not _line_has_plaintext_secret(line, plain_keys=plain_keys):
             continue
         assignment = _secret_assignment(line)
-        if _COLON_ASSIGNMENT_RE.match(line.strip()):
-            colon.append(_bare_name(assignment))
-        elif assignment is not None and not dotenvx_reads_name(assignment[0]):
+        if assignment is None:
+            continue
+        if not dotenvx_reads_name(assignment[0]):
             unreadable.append(_bare_name(assignment))
+        elif _COLON_ASSIGNMENT_RE.match(_assignment_text(line)):
+            colon.append(_bare_name(assignment))
     return colon, unreadable
 
 

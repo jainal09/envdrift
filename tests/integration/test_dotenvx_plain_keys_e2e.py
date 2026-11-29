@@ -512,6 +512,7 @@ class TestAColonAssignmentIsChecked:
         assert "Nothing was changed." in output
         assert "the encryption key was missing" not in output
         assert env_file.read_text(encoding="utf-8") == content
+        assert not (git_repo / ".env.keys").exists()
 
     def test_encrypt_passes_beside_one_that_holds_only_a_comment(
         self, git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
