@@ -442,3 +442,32 @@ def test_names_are_checked_and_sanitized_as_python_folds_them(name: str, sanitiz
     """#1011: both checks see the NFKC fold, the name Python binds, not the name as written."""
     assert _needs_sanitizing(name)
     assert _sanitize_identifier(name) == sanitized
+
+
+# --- #1083: a key holding a character no identifier may hold -------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "attribute"),
+    [("A༳", "A_"), ("Bⸯ", "B_"), ("༳X", "field__X")],
+    ids=["tibetan-half-zero", "vertical-tilde", "leading"],
+)
+def test_a_character_no_identifier_may_hold_becomes_an_underscore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, attribute: str
+) -> None:
+    """#1083: ``\\W`` kept characters ``str.isalnum()`` accepts but identifiers do not.
+
+    U+0F33 is a number (category No) and U+2E2F a letter Unicode excludes from
+    identifiers; the module did not compile, so init could write none for the key.
+    """
+    monkeypatch.delenv(key, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{key}=1\n", encoding="utf-8")
+    output = tmp_path / "settings.py"
+
+    _generate(env_file, output, "cli")
+
+    settings_cls = _load(output).Settings
+    assert list(settings_cls.model_fields) == [attribute]
+    assert settings_cls.model_fields[attribute].alias == key
+    assert getattr(settings_cls(), attribute) == 1

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import keyword
-import re
 import shlex
 import sys
 import unicodedata
@@ -83,8 +82,8 @@ def _sanitize_identifier(name: str) -> str:
     (#1011): ``class`` written in fullwidth letters becomes ``class_``, not a
     field named ``class``.
     """
-    sanitized = re.sub(r"\W", "_", _nfkc(name))
-    if not sanitized or sanitized[0].isdigit() or sanitized.startswith("_"):
+    sanitized = _identifier_text(_nfkc(name))
+    if not sanitized.isidentifier() or sanitized.startswith("_"):
         sanitized = f"field_{sanitized}"
     if _is_pydantic_reserved(sanitized):
         sanitized = f"field_{sanitized}"
@@ -112,6 +111,16 @@ def _needs_sanitizing(name: str) -> bool:
         or keyword.iskeyword(folded)
         or _is_pydantic_reserved(folded)
     )
+
+
+def _identifier_text(name: str) -> str:
+    """``name`` with ``_`` in place of each character no identifier may continue with.
+
+    ``\\W`` is not that test: it keeps every character ``str.isalnum()`` accepts,
+    such as U+0F33 (a number) or U+2E2F (a letter Unicode excludes from
+    identifiers), and the module would not compile (#1083).
+    """
+    return "".join(char if f"a{char}".isidentifier() else "_" for char in name)
 
 
 def _nfkc(name: str) -> str:

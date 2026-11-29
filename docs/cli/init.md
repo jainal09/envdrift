@@ -198,6 +198,10 @@ The generated module is always valid, importable Python:
   MY_DASH_VAR: str = Field(alias='MY-DASH-VAR')
   ```
 
+  Each character that cannot be part of a Python identifier becomes `_`, including
+  letters and numbers Unicode keeps out of identifiers, such as `ⸯ` (U+2E2F) or `༳`
+  (U+0F33): the key `A༳` becomes `A_: int = Field(alias='A༳', default=1)`.
+
 - **Valid non-ASCII identifiers are kept verbatim.** A key that passes
   `str.isidentifier()`, does not start with `_`, and is already NFKC-normalized
   (e.g. `CAFÉ`, `ΑΛΦΑ`) becomes a bare field with no alias. Python folds
