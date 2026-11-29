@@ -90,6 +90,8 @@ class _LockState:
     verification_issues: int = 0
     unusable_keys: int = 0
     relabeled: int = 0
+    # Files left in plaintext because encrypting them was declined at the prompt (#969).
+    declined: list[Path] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -554,6 +556,9 @@ def _encrypt_or_decline(file: _LockFile, context: _LockEncryptContext, state: _L
     if response not in ("y", "yes"):
         _print_line("  [dim]=[/dim] {} [dim]- skipped (user declined)[/dim]", file.env_file)
         state.skipped += 1
+        # Named in the warnings too, so a run that ends on another file's error lists it.
+        state.warnings.append(f"{file.env_file}: left in plaintext (encryption declined)")
+        state.declined.append(file.env_file)
         return
     _encrypt_interactive_file(file, context, state)
 
@@ -786,6 +791,15 @@ def _finish_lock(request: LockRequest, state: _LockState, partial: _LockPartialS
             raise typer.Exit(code=1)
         print_success("Check complete! All files are already encrypted.")
         return
+    if state.declined:
+        # A declined file is still plaintext: "encrypted and ready to commit" would
+        # be false (#969), so name each one and fail, as --check would for it.
+        print_warning(
+            f"Not locked: {len(state.declined)} file(s) left in plaintext because "
+            f"encrypting them was declined: {', '.join(map(str, state.declined))}. "
+            f"Run 'envdrift lock' again to encrypt them."
+        )
+        raise typer.Exit(code=1)
     print_success("Lock complete! Your environment files are encrypted and ready to commit.")
 
 

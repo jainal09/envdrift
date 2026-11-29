@@ -74,6 +74,10 @@ GCP project ID for Secret Manager. Required for the `gcp` provider unless config
 
 Force encryption without prompting.
 
+Without `--force`, `lock` asks before it encrypts each file. A file you decline stays in
+plaintext, so `lock` does not say the files are encrypted and ready to commit: it names
+each declined file and exits 1.
+
 ```bash
 envdrift lock --force
 ```
@@ -484,6 +488,7 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | 1    | A key name holds two keys, or a file is encrypted with another key than the one held      |
 | 1    | A key change was refused (two keys for one file, or dotenvx did not reuse the held key)   |
 | 1    | `--all`: a skipped secrets-only environment still holds plaintext (run `envdrift push`)    |
+| 1    | A file was left in plaintext because encrypting it was declined at the prompt             |
 
 ## Configuration File Format
 
