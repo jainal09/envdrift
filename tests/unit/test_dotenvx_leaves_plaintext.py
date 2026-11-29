@@ -190,14 +190,17 @@ class TestValuesDotenvxLeavesPlaintext:
             ["CAFÉ_PLAIN"],
         )
 
-    @pytest.mark.xfail(
-        strict=False, reason="the check reads `=value1` as a line of its own (#1104)"
-    )
     def test_a_name_whose_equals_is_on_the_next_line_is_left_to_dotenvx(self) -> None:
-        """dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``, and encrypts it."""
-        content = "API_KEY=abc\nKEY\n=value1\n"
+        """#1104: dotenvx reads ``KEY``, then ``=value1``, as ``KEY=value1``, and encrypts it.
 
-        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == ([], [])
+        The check reads ``=value1`` as a line of its own, under a name ``''`` that dotenvx
+        cannot read. The test xfails on that result alone, so any other one still fails it.
+        """
+        found = values_dotenvx_leaves_plaintext("API_KEY=abc\nKEY\n=value1\n", plain_keys=True)
+
+        if found == ([], [""]):
+            pytest.xfail("the check reads `=value1` as a line of its own (#1104)")
+        assert found == ([], [])
 
 
 def _no_dotenvx(*_args: object, **_kwargs: object) -> None:
@@ -431,14 +434,13 @@ class TestEncryptCheckSeesAColonAssignment:
         assert "'STRIPE_KEY' is written as `STRIPE_KEY: value`" in output
         assert "Encryption ratio: 50%" in output
 
-    @pytest.mark.xfail(
-        strict=False,
-        reason="the parser reads a value on the line after its colon as a variable (#1104)",
-    )
     def test_a_value_on_the_line_after_its_colon_is_no_variable_of_its_own(
         self, tmp_path: Path
     ) -> None:
-        """dotenvx loads API_KEY and DB_PASSWORD: the check counted a third variable."""
+        """#1104: dotenvx loads API_KEY and DB_PASSWORD; the check counted a third variable.
+
+        The test xfails on that count alone, so any other failure still fails it.
+        """
         env_file = tmp_path / ".env"
         env_file.write_text(f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT}#x\n", "utf-8")
 
@@ -446,4 +448,6 @@ class TestEncryptCheckSeesAColonAssignment:
 
         output = " ".join(result.output.split())
         assert result.exit_code == 1, output
+        if "Encrypted: 1 Plaintext: 2" in output:
+            pytest.xfail("the parser reads a value on the line after its colon as one (#1104)")
         assert "Encrypted: 1 Plaintext: 1" in output
