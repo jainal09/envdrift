@@ -11,6 +11,7 @@ Key features:
 
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import platform
@@ -1351,7 +1352,7 @@ class DotenvxWrapper:
 
     @staticmethod
     def _redundant_blocks(
-        blocks: list[re.Match[str]], stale: list[re.Match[str]], own: set[str]
+        blocks: list[re.Match[str]], stale: list[re.Match[str]], own: builtins.set[str]
     ) -> list[re.Match[str]]:
         """The stale blocks that carry the same public key as the file's own block.
 

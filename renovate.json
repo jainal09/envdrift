@@ -264,6 +264,16 @@
         "major"
       ],
       "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Hold cross-spawn at 7.x in the VS Code extension. cross-spawn 8 is an ECMAScript module only, and the extension compiles to CommonJS, so tsc refuses its import (TS1479) and the extension no longer builds (#1079). Lift this hold when the extension moves to ESM.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "cross-spawn"
+      ],
+      "allowedVersions": "<8"
     }
   ],
   "prBodyTemplate": "{{{warnings}}}\n\n{{{table}}}\n\n---\n\n\ud83e\udd16 **Auto-generated version bump PR**\n\nThis PR was automatically created by Renovate to update dependency versions.\n\n- **Minor/Patch updates**: auto-merged by the `automerge-version-bump` workflow once all required CI checks pass \u2014 no human review\n- **Major updates**: require manual review and approval; never auto-merged\n\n{{{controls}}}\n",
