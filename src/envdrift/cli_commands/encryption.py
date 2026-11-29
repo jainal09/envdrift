@@ -34,7 +34,7 @@ from envdrift.output.rich import (
     print_success,
     print_warning,
 )
-from envdrift.utils.git import ensure_gitignore_entries
+from envdrift.utils.git import GitError, ensure_gitignore_entries, git_tracks, unignored_paths
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
 if TYPE_CHECKING:
@@ -149,21 +149,74 @@ def _check_files_and_report(
     return should_block
 
 
-def _protect_private_keys(env_file: Path) -> None:
-    """Ensure the dotenvx ``.env.keys`` private-key file is gitignored.
+def _protect_private_keys(env_file: Path) -> bool:
+    """Ensure git ignores the dotenvx ``.env.keys`` private-key file; return whether it does.
 
     dotenvx writes the private decryption keys to ``.env.keys`` next to the
     encrypted file; committing it would defeat the encryption entirely. Add it to
     ``.gitignore`` if it exists and isn't already ignored (a no-op outside a git
     repo, and for SOPS which writes no ``.env.keys``), and tell the user.
+
+    An entry does not keep git from staging a file it already tracks, or one that a
+    later ``!`` rule re-includes: encrypt wrote the new private key into a tracked
+    ``.env.keys``, and `git add .` staged it without a word (#1057). So git is asked
+    whether it ignores the file, and when it does not, or cannot say, an error names
+    the file and what to do, and False is returned.
+
+    Raises:
+        OSError: ``.gitignore`` could not be read or written.
     """
     keys_file = env_file.parent / ".env.keys"
     if not keys_file.exists():
-        return
+        return True
     added = ensure_gitignore_entries([keys_file])
     if added:
         print_warning(
             f"Added {', '.join(added)} to .gitignore — never commit your private keys (.env.keys)."
+        )
+    exposed = unignored_paths([keys_file])
+    if not exposed:
+        return True
+    _report_stageable_keys(keys_file, exposed[0][1])
+    return False
+
+
+def _report_stageable_keys(keys_file: Path, reason: str | None) -> None:
+    """Say that `git add .` would stage ``keys_file``, why, and what to do about it.
+
+    ``reason`` is ``unignored_paths``'s: None when git says it does not ignore the file.
+    """
+    from envdrift.core.partial_encryption import _command_word
+
+    if reason is not None:
+        print_error(
+            f"git could not say whether it ignores {keys_file} ({reason}), which holds the "
+            "private key, so envdrift cannot make sure `git add .` would not stage it. "
+            "Never commit it."
+        )
+        return
+    untrack = f"`git rm --cached -- {_command_word(str(keys_file))}`"
+    try:
+        tracked: bool | None = git_tracks(keys_file)
+    except GitError:
+        tracked = None
+    if tracked:
+        print_error(
+            f"git tracks {keys_file}, which holds the private key, so .gitignore does not "
+            f"keep `git add .` from staging it, and the keys it held are in the history. "
+            f"Run {untrack}, commit that, and rotate those keys."
+        )
+    elif tracked is False:
+        print_error(
+            f"git does not ignore {keys_file}, which holds the private key: a rule in your "
+            "git ignore files re-includes it (a `!` pattern, for example), so `git add .` "
+            "would stage it. Remove that rule or make it more specific."
+        )
+    else:
+        print_error(
+            f"git does not ignore {keys_file}, which holds the private key, so `git add .` "
+            "would stage it: git tracks it, or a rule in your git ignore files re-includes "
+            f"it. If `git ls-files` lists it, run {untrack} and rotate the keys it held."
         )
 
 
@@ -172,10 +225,11 @@ def _protect_private_keys_or_exit(env_file: Path) -> None:
 
     The key is on disk by then. A ``.gitignore`` that cannot be read or written raised a
     traceback that named neither the key nor the risk, and `git add .` staged the key
-    (#1030): the error now names the key file.
+    (#1030): the error now names the key file. A key file git would stage all the same,
+    one it tracks say, fails the command too (#1057).
     """
     try:
-        _protect_private_keys(env_file)
+        protected = _protect_private_keys(env_file)
     except (OSError, UnicodeError) as exc:
         keys_file = env_file.parent / ".env.keys"
         print_error(
@@ -183,6 +237,8 @@ def _protect_private_keys_or_exit(env_file: Path) -> None:
             "the private key it holds: add it to .gitignore yourself and never commit it."
         )
         raise typer.Exit(code=1) from None
+    if not protected:
+        raise typer.Exit(code=1)
 
 
 def _report_not_installed(encryption_backend) -> None:

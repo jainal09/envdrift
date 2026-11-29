@@ -81,6 +81,13 @@ exit code (dotenvx can exit `0` without encrypting):
   `.gitignore` cannot be read or written, `encrypt` exits 1 with
   `` Could not add <dir>/.env.keys to .gitignore (<why>), so `git add .` would stage the
   private key it holds ``: the key is on disk by then, so add it to `.gitignore` yourself.
+- **Checks that git really ignores the key file.** A `.gitignore` entry has no effect on
+  a file git already tracks, nor on one that a later `!` rule re-includes (in a deeper
+  `.gitignore`, say). So after the entry is written, git is asked whether it ignores
+  `.env.keys`. When it does not, or cannot say, `encrypt` exits 1 even though the file
+  was encrypted: for a committed `.env.keys` the error says to run
+  `git rm --cached -- .env.keys`, commit that, and rotate the keys its history holds;
+  for a `!` rule it says to remove or narrow that rule.
 - **Refuses a value dotenvx would cut at a `#`.** dotenvx ends an unquoted value at its
   first `#` and keeps the rest of the line as a comment, while python-dotenv (and so
   envdrift) starts a comment only at a `#` after whitespace. `DB_PASSWORD=hunter2#Spring2024!`
