@@ -83,6 +83,28 @@ class TestValuesDotenvxLeavesPlaintext:
 
         assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (["DB_PASSWORD"], [])
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "API_KEY=abc\nDB_PASSWORD:\nhunter2secret\n",
+            "DB_PASSWORD:\n  hunter2secret\nAPI_KEY=abc\n",
+        ],
+        ids=["next-line", "next-line-indented"],
+    )
+    def test_a_colon_value_on_the_next_line_is_named(self, content: str) -> None:
+        """dotenvx's colon takes a line break as its whitespace: it loads ``hunter2secret``."""
+        assert values_dotenvx_leaves_plaintext(content, plain_keys=True) == (["DB_PASSWORD"], [])
+
+    def test_a_colon_value_on_the_next_line_is_plaintext_after_encryption(
+        self, tmp_path: Path
+    ) -> None:
+        """The check after an encryption counts it, and names it, as the refusal does."""
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\nhunter2secret\n", "utf-8")
+
+        assert has_plaintext_secret_value(env_file, plain_keys=True)
+        assert plaintext_secret_names(env_file, plain_keys=True) == ["DB_PASSWORD"]
+
     def test_a_colon_line_under_a_name_dotenvx_cannot_read_is_named(self) -> None:
         """dotenvx skips ``CAFÉ: x`` as it skips ``CAFÉ=x``: the value stays plaintext."""
         content = "CAFÉ: secretvalue1\nMY KEY: secretvalue2\nAPI_KEY=abc\n"

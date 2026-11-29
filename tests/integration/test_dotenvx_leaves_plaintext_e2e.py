@@ -199,16 +199,17 @@ def test_encrypt_reads_no_assignment_past_the_first_colon(
     assert "NOTE : context: hello\n" in text and "a:b: c\n" in text
 
 
-# dotenvx reads past a UTF-8 byte order mark, and skips a colon line under a name it cannot read.
+# dotenvx reads past a UTF-8 byte order mark, skips a colon line under a name it cannot read,
+# and takes a line break after a colon as its whitespace, so the next line is the value.
 _MORE_LEFT_PLAINTEXT = [
     ("\ufeffDB_PASSWORD: secretvalue1\nAPI_KEY=" + _API_KEY + "\n", "DB_PASSWORD"),
     ("API_KEY=" + _API_KEY + "\nCAFÉ: secretvalue1\n", "CAFÉ"),
+    ("API_KEY=" + _API_KEY + "\nDB_PASSWORD:\nsecretvalue1\n", "DB_PASSWORD"),
 ]
+_MORE_LEFT_PLAINTEXT_IDS = ["bom-colon", "unreadable-colon", "colon-value-on-the-next-line"]
 
 
-@pytest.mark.parametrize(
-    ("content", "name"), _MORE_LEFT_PLAINTEXT, ids=["bom-colon", "unreadable-colon"]
-)
+@pytest.mark.parametrize(("content", "name"), _MORE_LEFT_PLAINTEXT, ids=_MORE_LEFT_PLAINTEXT_IDS)
 def test_dotenvx_leaves_these_values_plaintext(tmp_path: Path, content: str, name: str) -> None:
     """The premise: dotenvx encrypts API_KEY and leaves the other value as written."""
     env_file = tmp_path / ".env"
@@ -218,12 +219,19 @@ def test_dotenvx_leaves_these_values_plaintext(tmp_path: Path, content: str, nam
 
     text = env_file.read_text(encoding="utf-8")
     assert "API_KEY=encrypted:" in text
-    assert f"{name}: secretvalue1" in text
+    assert f"{name}:" in text and "secretvalue1" in text
 
 
-@pytest.mark.parametrize(
-    ("content", "name"), _MORE_LEFT_PLAINTEXT, ids=["bom-colon", "unreadable-colon"]
-)
+def test_dotenvx_loads_a_colon_value_from_the_next_line(tmp_path: Path) -> None:
+    """The premise of the next-line case: dotenvx loads the value, so it is a secret."""
+    (tmp_path / ".env").write_text("DB_PASSWORD:\nsecretvalue1\n", encoding="utf-8")
+
+    got = _dotenvx("get", "DB_PASSWORD", "-f", ".env", cwd=tmp_path)
+
+    assert got.stdout.strip() == "secretvalue1"
+
+
+@pytest.mark.parametrize(("content", "name"), _MORE_LEFT_PLAINTEXT, ids=_MORE_LEFT_PLAINTEXT_IDS)
 def test_encrypt_refuses_these_before_dotenvx_runs(
     git_repo: Path,
     integration_pythonpath: str,

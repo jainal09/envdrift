@@ -19,6 +19,7 @@ from envdrift.config import PartialEncryptionEnvironmentConfig
 from envdrift.env_files import _is_excluded_env_file
 from envdrift.integrations.dotenvx import DotenvxError, DotenvxFilenameError, DotenvxWrapper
 from envdrift.integrations.dotenvx_keys import (
+    colon_assignments,
     dotenvx_reads_name,
     is_plain_key,
     multiline_value_spans,
@@ -527,6 +528,7 @@ def plaintext_secret_names(file_path: Path, *, plain_keys: bool = False) -> list
     for line in _own_lines(content):
         if _line_has_plaintext_secret(line, plain_keys=plain_keys):
             names[_bare_name(_secret_assignment(line))] = None
+    names.update(dict.fromkeys(_colon_plaintext_names(content, plain_keys)))
     return list(names)
 
 
@@ -554,7 +556,24 @@ def values_dotenvx_leaves_plaintext(
             unreadable.append(_bare_name(assignment))
         elif _COLON_ASSIGNMENT_RE.match(_assignment_text(line)):
             colon.append(_bare_name(assignment))
+    colon.extend(name for name in _colon_plaintext_names(content, plain_keys) if name not in colon)
     return colon, unreadable
+
+
+def _colon_plaintext_names(content: str, plain_keys: bool) -> list[str]:
+    """The names of the plaintext ``KEY: value`` values in ``content``, read as dotenvx reads it.
+
+    dotenvx's colon takes any whitespace after it, a line break included, so it loads
+    ``DB_PASSWORD:`` and a value on the next line as one assignment, and its encrypt
+    leaves that value as written (#1050). A check that reads one line at a time sees no
+    assignment there, so these come from dotenvx's own reading (``colon_assignments``).
+    Each value is judged as ``_line_has_plaintext_secret`` judges one on a single line.
+    """
+    names: list[str] = []
+    for name, value in colon_assignments(content):
+        if _line_has_plaintext_secret(f"{name}={value}", plain_keys=plain_keys):
+            names.append(name)
+    return names
 
 
 def _bare_name(assignment: tuple[str, str] | None) -> str:
@@ -601,7 +620,7 @@ def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> 
     return any(
         _line_has_plaintext_secret(raw_line, plain_keys=plain_keys)
         for raw_line in _own_lines(content)
-    )
+    ) or bool(_colon_plaintext_names(content, plain_keys))
 
 
 def file_has_assignment(file_path: Path) -> bool:
