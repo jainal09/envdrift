@@ -19,9 +19,11 @@ from envdrift.config import PartialEncryptionEnvironmentConfig
 from envdrift.env_files import _is_excluded_env_file
 from envdrift.integrations.dotenvx import DotenvxError, DotenvxFilenameError, DotenvxWrapper
 from envdrift.integrations.dotenvx_keys import (
+    dotenvx_reads_name,
     is_plain_key,
     multiline_value_spans,
     plain_keys_apply,
+    written_assignments,
 )
 from envdrift.sync.operations import atomic_write
 from envdrift.utils.git import git_location_for, literal_pathspec_env
@@ -155,8 +157,21 @@ def _build_warning_header(clear_file: str, secret_file: str) -> str:
 
 # dotenvx reads ``KEY: value`` as an assignment too: a name, a colon, then whitespace. Its
 # encrypt rewrites only ``KEY=value`` lines, so it leaves such a value plaintext, and sops
-# refuses the line.
-_COLON_ASSIGNMENT_RE = re.compile(r"(?:export\s+)?[A-Za-z0-9_.-]+:\s")
+# refuses the line. A line is in that form when its colon follows the name directly and no
+# ``=`` comes before it, whatever the name: dotenvx skips one under a name it cannot read,
+# such as ``CAFÉ: x`` or ``MY KEY: x``, and its value stays plaintext as well. A space
+# before the colon (``KEY : x``) makes it no assignment, for dotenvx and here. The name holds
+# no colon: the first colon ends it, so ``NOTE : a: b`` and ``a:b: c`` are no assignments.
+_COLON_ASSIGNMENT_RE = re.compile(r"[^\s=#:](?:[^=:]*?[^\s=:])?:\s")
+
+
+def _assignment_text(line: str) -> str:
+    """``line`` without the whitespace around it, nor a byte order mark before it.
+
+    dotenvx reads past a UTF-8 byte order mark, so a first line of ``\\ufeffKEY: value``
+    is an assignment for it, and must be one for every check here as well (#1050).
+    """
+    return line.lstrip("﻿").strip()
 
 
 def _secret_assignment(line: str) -> tuple[str, str] | None:
@@ -174,7 +189,7 @@ def _secret_assignment(line: str) -> tuple[str, str] | None:
     plaintext. One whose value is empty to dotenvx, such as ``KEY: # a note``, holds
     nothing it loads, and is none. The name keeps an ``export`` before it.
     """
-    stripped = line.strip()
+    stripped = _assignment_text(line)
     if stripped.startswith("#") or stripped.startswith(_DOTENVX_PUBLIC_KEY_PREFIX):
         return None
     separator = ":" if _COLON_ASSIGNMENT_RE.match(stripped) else "="
@@ -263,16 +278,19 @@ class PartialEncryptionError(Exception):
         )
 
     @classmethod
-    def encryption_did_not_take_effect(cls, path: Path) -> PartialEncryptionError:
+    def encryption_did_not_take_effect(
+        cls, path: Path, names: list[str] | None = None
+    ) -> PartialEncryptionError:
         """Create error for an encrypt run that left plaintext behind (#471).
 
         dotenvx exits 0 *without* encrypting when it cannot write or use the
         private key (e.g. ``.env.keys`` is read-only, a directory, or garbage) —
         it only prints a warning. The exit code alone must never be trusted.
+        ``names`` are the variables left in plaintext (``plaintext_secret_names``).
         """
         return cls(
             f"Encryption did not take effect: {path} still contains plaintext "
-            "values. This usually means the encryption key was missing or "
+            f"values{_named(names)}. This usually means the encryption key was missing or "
             "invalid (e.g. an unwritable or malformed .env.keys)."
         )
 
@@ -490,6 +508,88 @@ def _holds_sops_ciphertext(content: str) -> bool:
     return False
 
 
+def _named(names: list[str] | None) -> str:
+    """`` (A, B)`` to put after "plaintext values" in a message; nothing without names."""
+    return f" ({', '.join(names)})" if names else ""
+
+
+def plaintext_secret_names(file_path: Path, *, plain_keys: bool = False) -> list[str]:
+    """Return the name of each value ``has_plaintext_secret_value`` counts, once, in file order.
+
+    A failed encryption names them, so the message points at the values left plaintext
+    instead of only at the key (#1051). A missing or unreadable file has none.
+    """
+    try:
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    plain_keys = _dotenvx_plain_keys(content, plain_keys)
+    names: dict[str, None] = {}
+    for line in _own_lines(content):
+        if _line_has_plaintext_secret(line, plain_keys=plain_keys):
+            names[_bare_name(_secret_assignment(line))] = None
+    names.update(
+        dict.fromkeys(_plaintext_names_across_lines(content, plain_keys, colon_only=False))
+    )
+    return list(names)
+
+
+def values_dotenvx_leaves_plaintext(
+    content: str, *, plain_keys: bool
+) -> tuple[list[str], list[str]]:
+    """Return the plaintext values of ``content`` that dotenvx's encrypt leaves as they are.
+
+    The first list names the values written as ``KEY: value``: dotenvx loads such a line,
+    but encrypts only a ``KEY=value`` one (#1050). The second names the lines whose name
+    dotenvx cannot read, such as ``CAFÉ=x``, ``MY KEY=x`` or ``CAFÉ: x``: it skips them
+    (#1051). Only a value the outcome check counts as plaintext is named
+    (``_line_has_plaintext_secret``), so an empty value, ciphertext and, with
+    ``plain_keys``, a ``_PLAIN`` key are not.
+    """
+    colon: list[str] = []
+    unreadable: list[str] = []
+    for line in _own_lines(content):
+        if not _line_has_plaintext_secret(line, plain_keys=plain_keys):
+            continue
+        assignment = _secret_assignment(line)
+        if assignment is None:
+            continue
+        if not dotenvx_reads_name(assignment[0]):
+            unreadable.append(_bare_name(assignment))
+        elif _COLON_ASSIGNMENT_RE.match(_assignment_text(line)):
+            colon.append(_bare_name(assignment))
+    across = _plaintext_names_across_lines(content, plain_keys, colon_only=True)
+    colon.extend(name for name in across if name not in colon)
+    return colon, unreadable
+
+
+def _plaintext_names_across_lines(content: str, plain_keys: bool, *, colon_only: bool) -> list[str]:
+    """The names of the plaintext values in ``content`` that one-line checks cannot read.
+
+    dotenvx loads a ``KEY: value`` line, but its encrypt leaves it as written (#1050). It
+    also reads a value on a later line than its name, as one assignment: whitespace around
+    its ``=``, or after its ``:``, can hold a line break, so ``DB_PASSWORD:`` and the next
+    line, or ``KEY`` and an ``=value`` line after it, are one assignment. A check that reads
+    one line at a time misreads both, so these come from dotenvx's own reading
+    (``written_assignments``): each colon value, and, unless ``colon_only``, each value on a
+    later line than its name. Each is judged as ``_line_has_plaintext_secret`` judges a
+    single line, with its quotes and any ``#`` after it as written (#947).
+    """
+    names: list[str] = []
+    for found in written_assignments(content):
+        misread = found.colon if colon_only else found.colon or found.split
+        line = f"{found.name}={found.value}"
+        if misread and _line_has_plaintext_secret(line, plain_keys=plain_keys):
+            names.append(found.name)
+    return names
+
+
+def _bare_name(assignment: tuple[str, str] | None) -> str:
+    """The name of an assignment (``_secret_assignment``) without the ``export`` before it."""
+    name = assignment[0] if assignment else ""
+    return re.sub(r"^export\s+", "", name)
+
+
 def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> bool:
     """Return True if the file still holds at least one PLAINTEXT secret value.
 
@@ -528,7 +628,7 @@ def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> 
     return any(
         _line_has_plaintext_secret(raw_line, plain_keys=plain_keys)
         for raw_line in _own_lines(content)
-    )
+    ) or bool(_plaintext_names_across_lines(content, plain_keys, colon_only=False))
 
 
 def file_has_assignment(file_path: Path) -> bool:
@@ -540,7 +640,9 @@ def file_has_assignment(file_path: Path) -> bool:
     ``X-API-KEY``, or a non-ASCII identifier). Used to decide whether a file has
     anything to encrypt — a parser-variable count would miss non-identifier-keyed
     secrets and wrongly report the file as empty, and ``EnvParser.parse`` would
-    raise ``UnicodeDecodeError`` on a non-UTF-8 file.
+    raise ``UnicodeDecodeError`` on a non-UTF-8 file. dotenvx's own reading counts
+    too (``written_assignments``): it loads ``KEY`` and an ``=value`` line after it,
+    and a ``KEY: value`` line, though no one line holds a name before an ``=``.
     """
     if not file_path.exists():
         return False
@@ -553,7 +655,7 @@ def file_has_assignment(file_path: Path) -> bool:
         key, sep, _ = line.partition("=")
         if sep and key.strip():
             return True
-    return False
+    return bool(written_assignments(content))
 
 
 def is_file_encrypted(file_path: Path) -> bool:
@@ -1200,8 +1302,11 @@ def _encrypt_and_verify(dotenvx: DotenvxWrapper, file: Path) -> None:
     except (DotenvxError, DotenvxFilenameError) as e:
         raise PartialEncryptionError.encrypt_failed(file, e) from e
     # dotenvx ran in the working directory, and leaves its _PLAIN keys plain (#1048).
-    if has_plaintext_secret_value(file, plain_keys=plain_keys_apply()):
-        raise PartialEncryptionError.encryption_did_not_take_effect(file)
+    plain_keys = plain_keys_apply()
+    if has_plaintext_secret_value(file, plain_keys=plain_keys):
+        raise PartialEncryptionError.encryption_did_not_take_effect(
+            file, plaintext_secret_names(file, plain_keys=plain_keys)
+        )
 
 
 def encrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> None:

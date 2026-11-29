@@ -54,9 +54,7 @@ exit code (dotenvx can exit `0` without encrypting):
 - **Reports silent encryption failures.** When the key is missing or malformed
   (a `.env.keys` that is a directory, garbage, or a mismatched key), the file is
   re-read after the call; if any plaintext value survives, the command fails
-  loudly instead of printing `[OK]`. A value written as `DB_PASSWORD: hunter2`, which
-  dotenvx loads like `DB_PASSWORD=hunter2` but never encrypts, is such a plaintext value,
-  for `push` and `lock` too: write it with `=` instead.
+  loudly instead of printing `[OK]`, and names the values left in plaintext.
 - **Leaves dotenvx's `_PLAIN` keys to dotenvx.** dotenvx never encrypts a key whose name
   ends with `_PLAIN` (case-sensitive: `NOTE_PLAIN` and `_PLAIN`, not `note_plain`),
   unless an `Envfile` in the directory it runs in sets its own policy. So with the
@@ -90,6 +88,27 @@ exit code (dotenvx can exit `0` without encrypting):
   sets its own policy (it still reads `DOCS_PLAIN=https://example.com/a#b` only up to the
   `#`). `encrypt --check` reports a file dotenvx already cut this way as holding
   plaintext, not as fully encrypted.
+- **Refuses a value dotenvx would leave as it is.** dotenvx loads a value written as
+  `DB_PASSWORD: hunter2` like `DB_PASSWORD=hunter2`, but encrypts only `KEY=value` lines,
+  and it skips a line whose name it cannot read, such as `CAFÉ=...` or `MY KEY=...`.
+  Either value would stay in the file as plaintext. So the same commands refuse such a
+  file before dotenvx runs, name the variables and change nothing: write the value with
+  `=`, or rename the variable with ASCII letters, digits and underscores. An empty value,
+  such as `NOTE: # a comment`, holds nothing to encrypt, and a `_PLAIN` key is plaintext
+  by design, unless an `Envfile` where dotenvx runs sets its own policy. A colon line
+  after a UTF-8 byte order mark is refused as well, since dotenvx reads past the mark.
+  `KEY : value`, with a space before the colon, is no assignment, and the first colon
+  ends a name, so `a:b: c` is none either. dotenvx's colon takes a line break as its
+  whitespace, so `DB_PASSWORD:` with the value on the next line is refused as well, and
+  that line is no variable of its own. Its `=` takes one too: `KEY` alone on a line, with
+  `=value` on the next, is `KEY=value` to dotenvx, which encrypts it, so it is not
+  refused. A line with nothing before its `=` is no variable to dotenvx, which leaves it
+  as it is, so it is refused. `encrypt --check` counts a `KEY: value` line as plaintext
+  too, and warns, even when its value is ciphertext with a `#` touching its unquoted end,
+  or with text after it in its quotes: dotenvx ends an unquoted value at that `#` and
+  keeps the rest of the line as plaintext, and in quotes a `#` is value text. `push` and
+  `lock` count such a value as plaintext as well, on its own line or the next, so they
+  never skip the file as already encrypted.
 - **Encrypts with the key the folder already holds.** dotenvx 2.x creates a brand-new
   key whenever a file has no `DOTENV_PUBLIC_KEY` header, even when `.env.keys` already
   holds the file's key, and the file then needs a key only this machine has. So before
@@ -137,7 +156,8 @@ command line. Without `--check`, each file is encrypted in turn.
 Only check encryption status without modifying the file. Exits with code 1 if plaintext secrets are detected.
 A backtick-quoted value is judged by the value inside the backticks, which is what dotenvx
 encrypts, so `` STRIPE=`sk_live_...` `` is reported as a plaintext secret, with a comment
-glued after the closing backtick or not.
+glued after the closing backtick or not. A `STRIPE: sk_live_...` line, which dotenvx loads
+but never encrypts, is a plaintext value as well, though python-dotenv does not read it.
 
 ```bash
 envdrift encrypt .env.production --check

@@ -154,7 +154,8 @@ class DotenvxValueError(DotenvxError):
 
     Raised before dotenvx runs, so the file is left as it was: dotenvx ends an
     unquoted value at a ``#`` that touches it and would leave the rest of the
-    value in the file as a plaintext comment (#947).
+    value in the file as a plaintext comment (#947), and it leaves a ``KEY: value``
+    line (#1050) and a line whose name it cannot read (#1051) as they are.
     """
 
 
@@ -285,13 +286,15 @@ def dotenvx_filename_needs_normalization(env_file: Path | str, environment: str)
     """Return True when a dotenvx file's metadata must be normalized to canonical.
 
     dotenvx derives ``DOTENV_*_<NAME>`` from the filename, so only the canonical
-    ``.env`` and ``.env.<environment>`` names already map to the
-    ``DOTENV_*_<ENVIRONMENT>`` key envdrift uses. Any other name — service-prefixed
-    or infix custom files, whether configured via ``env_file`` or auto-detected —
-    yields a non-canonical key that :func:`normalize_dotenvx_metadata` must rewrite.
+    ``.env.<environment>`` name already maps to the ``DOTENV_*_<ENVIRONMENT>`` key
+    envdrift uses. Any other name — service-prefixed or infix custom files, whether
+    configured via ``env_file`` or auto-detected — yields a non-canonical key that
+    :func:`normalize_dotenvx_metadata` must rewrite. So does a plain ``.env``:
+    dotenvx names its key a bare ``DOTENV_PRIVATE_KEY``, which ``vault-push --all``
+    and ``lock --verify-vault`` never found, so such a mapping could not be pushed
+    or verified (#1015).
     """
-    name = Path(env_file).name
-    return name != ".env" and name != f".env.{environment}"
+    return Path(env_file).name != f".env.{environment}"
 
 
 def _decode_utf8(data: bytes, path: Path) -> str:
@@ -478,21 +481,78 @@ def _public_key_assignments(text: str) -> list[tuple[str, str]]:
     ]
 
 
-def _refuse_comment_cut_values(env_file: Path, env_text: str, *, plain_keys: bool) -> None:
-    """Refuse ``env_file`` before anything is written if dotenvx would cut a value at a ``#``.
+def _refuse_values_left_plaintext(env_file: Path, env_text: str, *, plain_keys: bool) -> None:
+    """Refuse ``env_file`` before anything is written if dotenvx would leave a value plaintext.
 
     dotenvx ends an unquoted value at a ``#`` that touches it and keeps the rest as a
-    plaintext comment (#947). A ``_PLAIN`` key is no such value where dotenvx leaves those
-    keys plain (``plain_keys``, as ``plain_keys_apply`` says): it encrypts none of it (#1048).
+    plaintext comment (#947). It loads a ``KEY: value`` line but encrypts only ``KEY=value``
+    ones (#1050), and it skips a line whose name it cannot read, such as ``CAFÉ=x`` (#1051).
+    Each would stay in the file as plaintext, and the check after dotenvx ran blamed the
+    key. A ``_PLAIN`` key is none of them where dotenvx leaves those keys plain
+    (``plain_keys``, as ``plain_keys_apply`` says): it encrypts none of it (#1048).
     """
+    from envdrift.core.partial_encryption import values_dotenvx_leaves_plaintext
+
     cut = [name for name in comment_cut_names(env_text) if not (plain_keys and is_plain_key(name))]
-    if cut:
+    colon, unreadable = values_dotenvx_leaves_plaintext(env_text, plain_keys=plain_keys)
+    reasons = [
+        *_cut_reason(cut),
+        *_colon_reason(colon),
+        *_unreadable_reason(unreadable),
+    ]
+    if reasons:
         raise DotenvxValueError(
-            f"Refusing to encrypt {env_file}: dotenvx ends an unquoted value at a `#` "
-            "that touches it and keeps the rest as a plaintext comment, so it would "
-            f"leave part of {', '.join(cut)} unencrypted. Put each of those values in "
-            "quotes (for example KEY='a#b'), then encrypt again. Nothing was changed."
+            f"Refusing to encrypt {env_file}: {'. '.join(reasons)}, then encrypt again. "
+            "Nothing was changed."
         )
+
+
+def _cut_reason(names: list[str]) -> list[str]:
+    """The refusal's sentence for values dotenvx would cut at a ``#``, if there are any."""
+    if not names:
+        return []
+    return [
+        "dotenvx ends an unquoted value at a `#` that touches it and keeps the rest as a "
+        f"plaintext comment, so it would leave part of {', '.join(names)} unencrypted. Put "
+        "each of those values in quotes (for example KEY='a#b')"
+    ]
+
+
+def _colon_reason(names: list[str]) -> list[str]:
+    """The refusal's sentence for values written as ``KEY: value``, if there are any."""
+    if not names:
+        return []
+    them = "it" if len(names) == 1 else "them"
+    return [
+        f"dotenvx loads {', '.join(names)}, written as `KEY: value`, but encrypts only a "
+        f"`KEY=value` line, so it would leave {them} in plaintext. Write {them} with `=` "
+        f"instead (for example {names[0]}=value)"
+    ]
+
+
+def _unreadable_reason(names: list[str]) -> list[str]:
+    """The refusal's sentences for names dotenvx cannot read, if there are any.
+
+    An empty name is a line with nothing before its ``=``, such as ``=value``, which
+    dotenvx skips as well: it is described as such, not as a name.
+    """
+    named = [name for name in names if name]
+    reasons: list[str] = []
+    if named:
+        quoted = ", ".join(f"'{name}'" for name in named)
+        plural = len(named) > 1
+        reasons.append(
+            f"dotenvx cannot read the name{'s' if plural else ''} {quoted}, so it skips "
+            f"{'those lines' if plural else 'that line'} and would leave "
+            f"{'their values' if plural else 'its value'} in plaintext. Rename "
+            f"{'each' if plural else 'it'} with ASCII letters, digits and underscores"
+        )
+    if len(named) < len(names):
+        reasons.append(
+            "dotenvx skips a line with no name before its `=` and would leave its value in "
+            "plaintext. Put the variable's name before the `=`"
+        )
+    return reasons
 
 
 def _stand_in_values(output: bytes, stand_in: str, count: int) -> list[str] | None:
@@ -1461,8 +1521,9 @@ class DotenvxWrapper:
             DotenvxFilenameError: If the filename is not compatible with dotenvx.
             DotenvxKeyError: If the keys file cannot tell which key to use, or
                 dotenvx did not use it. Both files are left as they were.
-            DotenvxValueError: If dotenvx would end an unquoted value at a ``#``
-                and leave the rest of it in plaintext. Nothing is changed.
+            DotenvxValueError: If dotenvx would leave a value in plaintext: one it would
+                end at a ``#``, one written as ``KEY: value``, or one under a name it
+                cannot read. Nothing is changed.
             DotenvxError: If a file cannot be read or the encryption command fails.
         """
         env_file = Path(env_file)
@@ -1545,7 +1606,7 @@ class DotenvxWrapper:
                 f"replace its undecodable bytes. Nothing was changed."
             ) from None
         env_text = env_text.replace("\r\n", "\n").replace("\r", "\n")
-        _refuse_comment_cut_values(env_file, env_text, plain_keys=plain_keys_apply(cwd))
+        _refuse_values_left_plaintext(env_file, env_text, plain_keys=plain_keys_apply(cwd))
         env_text = self._clean_mismatched_header_text(env_text, env_file.name, environment)
         if environment:
             key_name = f"DOTENV_PRIVATE_KEY_{environment.upper()}"
@@ -1623,6 +1684,40 @@ class DotenvxWrapper:
             # dotenvx gone missing since the caller checked for it too.
             exc.left_as_is = True  # type: ignore[attr-defined]
             raise
+
+    def check_decryption(
+        self,
+        env_file: Path | str,
+        env_keys_file: Path | str | None = None,
+        env: dict[str, str] | None = None,
+        cwd: Path | str | None = None,
+    ) -> int:
+        """Decrypt every ciphertext of ``env_file`` and discard it; return how many there are.
+
+        This checks that a key decrypts a file, and writes nothing. It never evaluates
+        a value either: ``dotenvx decrypt`` of the file itself runs each value the way
+        ``dotenvx run`` loads it, ``$(command)`` included, so a check that decrypted a
+        copy of the file ran any command an encrypted value held (#1054). dotenvx gets
+        the ciphertexts the way :meth:`decrypt` hands them over (#946).
+
+        Returns:
+            int: The number of values decrypted. 0 means the file holds no
+            ciphertext, so no key was tested.
+
+        Raises:
+            DotenvxError: If env_file does not exist or is not UTF-8 text, or a
+                value cannot be decrypted.
+            DotenvxNotFoundError: If the dotenvx binary cannot be located.
+        """
+        env_file = Path(env_file)
+        if not env_file.exists():
+            raise DotenvxError(f"File not found: {env_file}")
+        keys_file = _sibling_env_keys_file(env_file, env_keys_file)
+        _, text = self._decryptable_text(env_file)
+        values = ciphertext_values(text)
+        if values:
+            self._decrypted_values(env_file, keys_file, values, text, env, cwd)
+        return len(values)
 
     @staticmethod
     def _decryptable_text(env_file: Path) -> tuple[bytes, str]:

@@ -490,11 +490,13 @@ class TestAColonAssignmentIsChecked:
     @pytest.mark.parametrize(
         "beside", ["NOTE_PLAIN=hello", f"API_KEY={_API_KEY}"], ids=["a-plain-key", "a-secret"]
     )
-    def test_encrypt_fails_while_it_is_plaintext(
+    def test_encrypt_refuses_it_before_dotenvx_runs(
         self, git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str], beside: str
     ) -> None:
+        """The refusal names the value and how to write it, and changes nothing (#1050)."""
         env_file = git_repo / ".env"
-        env_file.write_text(f"{beside}\n{self._SECRET_LINE}\n", encoding="utf-8")
+        content = f"{beside}\n{self._SECRET_LINE}\n"
+        env_file.write_text(content, encoding="utf-8")
 
         result = _run_envdrift(
             ["encrypt", ".env"],
@@ -505,8 +507,12 @@ class TestAColonAssignmentIsChecked:
 
         output = _flat(result)
         assert result.returncode == 1, output
-        assert "Encryption did not take effect" in output
-        assert self._SECRET_LINE in env_file.read_text(encoding="utf-8")
+        assert "dotenvx loads DB_PASSWORD, written as `KEY: value`" in output
+        assert "Write it with `=` instead (for example DB_PASSWORD=value)" in output
+        assert "Nothing was changed." in output
+        assert "the encryption key was missing" not in output
+        assert env_file.read_text(encoding="utf-8") == content
+        assert not (git_repo / ".env.keys").exists()
 
     def test_encrypt_passes_beside_one_that_holds_only_a_comment(
         self, git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
@@ -561,7 +567,7 @@ class TestAColonAssignmentIsChecked:
         check = run("push", "--check")
 
         assert push.returncode == 1, _flat(push)
-        assert "Encryption did not take effect" in _flat(push)
+        assert "dotenvx loads DB_PASSWORD, written as `KEY: value`" in _flat(push)
         assert "Push complete" not in _flat(push)
         assert check.returncode == 1, _flat(check)
         assert "out of date" in _flat(check)

@@ -90,8 +90,19 @@ issue** — don't silently leave it. Cite `file:line` and evidence in the issue.
 
 ## Pull requests
 
-- **Small, themed PRs by subsystem.** Don't bundle unrelated fixes into a mega-PR;
-  don't open a separate PR per trivial change (CodeRabbit is rate-limited).
+- **Batch related fixes, by subsystem.** CodeRabbit reviews about one PR an hour and
+  `main` merges serially, so each PR's overhead adds up. Ship backlog fixes in PRs of
+  about 10–15 issues that touch related code, such as two user stories in one subsystem.
+  Use one Conventional Commit per issue, each with its own regression test. A fix that
+  stalls review moves to the next batch instead of holding the rest. Don't add an
+  unrelated subsystem just to fill a batch, and keep refactors out of a batch of fixes.
+- **One changelog line per fix.** The squash merge makes one commit of the batch, so
+  list each fix's Conventional Commit header in the PR body between
+  `BEGIN_COMMIT_OVERRIDE` and `END_COMMIT_OVERRIDE` lines. release-please then writes a
+  changelog line for each fix. It reads only the override then, so a `Release-As:` footer
+  the batch needs goes inside the override block too, and so does a `BREAKING CHANGE:`
+  footer a fix carries, right under that fix's header. Put a blank line between one fix
+  and the next: without it, release-please gives a footer to the batch's first fix.
 - **Batch review fixes into one commit/push**, resolve threads online on GitHub,
   and wait for CodeRabbit + other bots to finish before pushing again.
 - **Keep docs in sync** — update `docs/` in the same PR as the behavior change.

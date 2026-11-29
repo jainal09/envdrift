@@ -8,6 +8,7 @@ Supports multiple encryption backends:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ from envdrift.core.parser import EncryptionStatus, EnvFile, EnvParser, strip_bac
 from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
+from envdrift.integrations.dotenvx_keys import colon_assignments, comment_cut_names
 
 if TYPE_CHECKING:
     pass
@@ -25,6 +27,9 @@ if TYPE_CHECKING:
 # secret to encrypt or flag. Shared so the scanner and encryption analysis agree
 # on what the artifact looks like (single source of truth).
 DOTENVX_PUBLIC_KEY_PREFIX = "DOTENV_PUBLIC_KEY"
+
+# Decides what is ciphertext in a ``KEY: value`` line, as it does for ``KEY=value``.
+_PARSER = EnvParser()
 
 
 def is_dotenvx_public_key_var(var_name: str) -> bool:
@@ -37,6 +42,43 @@ def is_dotenvx_public_key_var(var_name: str) -> bool:
     return var_name == DOTENVX_PUBLIC_KEY_PREFIX or var_name.startswith(
         f"{DOTENVX_PUBLIC_KEY_PREFIX}_"
     )
+
+
+def _colon_variables(text: str) -> Iterator[tuple[str, str, bool]]:
+    """The ``KEY: value`` assignments dotenvx loads from ``text``, as variables (#1050).
+
+    Each comes with whether dotenvx cut its unquoted value at a ``#`` that touches it,
+    which leaves the rest of the line in the file as plaintext (#947). The dotenvx public
+    key and SOPS metadata are skipped, as ``analyze`` skips them among the parsed
+    variables, for the same reasons.
+    """
+    cut = set(comment_cut_names(text, colon_only=True))
+    for name, value in colon_assignments(text):
+        if not (is_dotenvx_public_key_var(name) or _is_sops_metadata_key(name)):
+            yield name, value, name in cut
+
+
+def _is_whole_ciphertext(value: str, cut: bool) -> bool:
+    """Whether a ``KEY: value`` line holds ciphertext and nothing else, as dotenvx reads it.
+
+    The parser's rule for ``KEY=value`` decides what is ciphertext. A value dotenvx cut at
+    a ``#`` is not all there is: the rest of the line stays in the file as plaintext.
+    """
+    return not cut and _PARSER._detect_encryption_status(value)[0] is EncryptionStatus.ENCRYPTED
+
+
+def _colon_warning(name: str, cut: bool) -> str:
+    """How to write the ``KEY: value`` line of ``name`` so that dotenvx encrypts all of it."""
+    warning = (
+        f"'{name}' is written as `{name}: value`, which dotenvx loads but never "
+        f"encrypts: write it as {name}=value"
+    )
+    if cut:
+        warning += (
+            ", in quotes: dotenvx ends an unquoted value at a `#` that touches it and keeps "
+            "the rest of the line as a plaintext comment"
+        )
+    return warning
 
 
 @dataclass
@@ -236,6 +278,39 @@ class EncryptionDetector:
             report.detected_backend = next(iter(detected_backends))
 
         return report
+
+    def add_colon_assignments(
+        self, report: EncryptionReport, text: str, schema: SchemaMetadata | None = None
+    ) -> None:
+        """Count each ``KEY: value`` line of ``text`` that dotenvx loads into ``report`` (#1050).
+
+        The parser follows python-dotenv, which drops such a line, but dotenvx loads it, and
+        its encrypt leaves the line as written. So the value is plaintext in the file, and the
+        check called a file fully encrypted while a secret written that way stayed plaintext.
+        It counts as any plaintext value does, and a warning says how to write it instead.
+        """
+        schema_sensitive = set(schema.sensitive_fields) if schema else set()
+        for name, value, cut in _colon_variables(text):
+            if not value:
+                report.empty_vars.add(name)
+                continue
+            if _is_whole_ciphertext(value, cut):
+                report.encrypted_vars.add(name)
+                continue
+            report.plaintext_vars.add(name)
+            report.warnings.append(_colon_warning(name, cut))
+            if self._is_secret(name, value, schema_sensitive):
+                report.plaintext_secrets.add(name)
+        # As ``analyze`` decides it, now over every value: a file whose only values are
+        # ciphertext written as ``KEY: value`` is fully encrypted, as dotenvx decrypts them.
+        if report.encrypted_vars or report.plaintext_vars:
+            report.is_fully_encrypted = not report.plaintext_vars
+
+    def _is_secret(self, name: str, value: str, schema_sensitive: set[str]) -> bool:
+        """Whether a plaintext ``name=value`` is a secret: by its value, its name or the schema."""
+        if name in schema_sensitive:
+            return True
+        return self.is_value_suspicious(value) or self.is_name_sensitive(name)
 
     def should_block_commit(self, report: EncryptionReport) -> bool:
         """

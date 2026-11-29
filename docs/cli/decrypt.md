@@ -127,6 +127,16 @@ envdrift decrypt .env.production --verify-vault --ci \
 
 Exit code 0 if the vault key can decrypt the file, 1 if it cannot.
 
+The key counts as verified only when it decrypted a real ciphertext. A file with no
+encrypted value gives it nothing to decrypt: a plaintext file, or one that was
+decrypted locally, which keeps its `DOTENV_PUBLIC_KEY` header and still looks like a
+dotenvx file. The check then exits 1 instead of reporting that the keys are in sync:
+
+```text
+[ERROR] ✗ .env.production holds no encrypted value, so the vault key could not be
+verified. Encrypt the file, or run --verify-vault on the encrypted version of it.
+```
+
 The vault value is normalized the same way `envdrift lock --verify-vault` and
 `envdrift sync` parse it: surrounding whitespace, one layer of quotes, and a
 `DOTENV_PRIVATE_KEY_<ENV>=` prefix are stripped. A vault secret stored as the
@@ -236,7 +246,9 @@ steps:
     against a byte-for-byte copy of the file in a throwaway temp dir, and discards
     everything (the original file is *not* decrypted and no `.env.keys` is
     written). The copy preserves the file exactly — encoding and line endings
-    included — on every platform. To actually fetch a key onto a machine and
+    included — on every platform. dotenvx gets only the copy's ciphertexts, as
+    `decrypt` hands them over, so no value is evaluated and no decrypted value is
+    written, not even to the temp dir. To actually fetch a key onto a machine and
     decrypt for use, see [`vault-pull`](vault-pull.md).
 
 ## Error Handling

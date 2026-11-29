@@ -135,7 +135,8 @@ def init(
 
     Raises:
         FileNotFoundError: If the specified env_file does not exist or cannot be read.
-        ValueError: If ``class_name`` is not a valid Python identifier.
+        ValueError: If ``class_name`` is not a valid Python identifier, or the
+            generated module would not compile. Nothing is written then.
     """
     from envdrift.cli_commands.init_cmd import generate_settings_module
 

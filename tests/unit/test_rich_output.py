@@ -324,6 +324,7 @@ class TestSyncOutput:
             backup_path=None,
             decryption_result=None,
             schema_valid=None,
+            schema_skip_reason=None,
         )
 
         with patch.object(console, "print") as mock_print:
@@ -353,6 +354,8 @@ class TestSyncOutput:
             decryption_tested=2,
             decryption_passed=1,
             decryption_failed=1,
+            schema_validated=0,
+            schema_skipped=0,
         )
         with patch.object(console, "print") as mock_print:
             print_sync_result(cast(SyncResult, sync_result))

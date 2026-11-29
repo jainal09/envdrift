@@ -142,10 +142,15 @@ envdrift init .env --output settings.py --class-name AppSettings
 | `true`, `false`             | `bool`        | Yes           |
 | `123`, `8000`               | `int`         | Yes           |
 | `012345678901`, `02134`     | `str`         | No (required) |
+| more than 4300 digits       | `str`         | No (required) |
 | `hello`, `postgres://...`   | `str`         | No (required) |
 
 Multi-digit values with a leading zero stay strings so account numbers and postal
 codes retain their original value. A single `0` is still inferred as an integer.
+A digit string longer than 4300 digits also stays a string: pydantic refuses to load
+a longer number into an `int` field, and Python's default limit refuses to convert one.
+If Python's limit is set lower (`PYTHONINTMAXSTRDIGITS`,
+`sys.set_int_max_str_digits()`), `init` uses that lower limit instead.
 Detected sensitive fields never receive defaults, even when inferred as `bool` or
 `int`, so their values are not copied into the generated module. They must be
 supplied by the environment or `.env` file when the application starts.
@@ -172,6 +177,16 @@ The generated module is always valid, importable Python:
   field_model_dump: str = Field(alias='model_dump')
   ```
 
+- **Names are checked as Python binds them.** Python folds identifiers with NFKC
+  at compile time, so a key written in other Unicode forms of the same letters,
+  such as the fullwidth `ｍｏｄｅｌ_config` or `ｃｌａｓｓ`, would bind `model_config`
+  or `class`. The keyword and reserved-name checks compare that folded name, so
+  such a key is renamed and aliased like the name it folds to:
+
+  ```python
+  field_model_config: int = Field(alias='ｍｏｄｅｌ_config', default=1)
+  ```
+
 - **Non-identifier keys are aliased, not dropped.** Keys that are not
   identifier-style (a leading digit like `2FA_ENABLED`, a dash like
   `MY-DASH-VAR`, a dot, or an emoji) are emitted with a sanitized attribute name
@@ -181,6 +196,19 @@ The generated module is always valid, importable Python:
   ```python
   field_2FA_ENABLED: str = Field(alias='2FA_ENABLED')
   MY_DASH_VAR: str = Field(alias='MY-DASH-VAR')
+  ```
+
+  Each character that cannot be part of a Python identifier becomes `_`, including
+  letters and numbers Unicode keeps out of identifiers, such as `ⸯ` (U+2E2F) or `༳`
+  (U+0F33): the key `A༳` becomes `A_: int = Field(alias='A༳', default=1)`.
+
+- **Names the module itself uses get an alias.** The generated module calls
+  `Field(...)` and writes the type hints `str`, `int` and `bool`. Written bare, a key
+  with one of those names would replace it for every field after it, and the module
+  would not import, so it is renamed and aliased:
+
+  ```python
+  field_int: int = Field(alias='int', default=5)
   ```
 
 - **Valid non-ASCII identifiers are kept verbatim.** A key that passes
@@ -211,9 +239,27 @@ The generated module is always valid, importable Python:
   comments, and valid python-dotenv bare bindings are not reported as malformed.
 
 - **Invalid class names fail fast.** A `--class-name` that is not a valid Python
-  identifier (e.g. `123Bad`) or is a keyword (e.g. `class`) errors with a
-  non-zero exit code instead of writing a module that would raise `SyntaxError`
-  on import.
+  identifier (e.g. `123Bad`) or is a keyword (e.g. `class`, or the fullwidth
+  `ｃｌａｓｓ` that Python folds to it) errors with a non-zero exit code instead of
+  writing a module that would raise `SyntaxError` on import, or define a class
+  that no code can import. `init` also refuses a name that starts with `_`, or
+  that names a pydantic settings attribute, such as `schema`, `copy` or any name
+  that starts with `model_`. Any other name is written as Python binds it: the
+  fullwidth `Ｓｅｔｔｉｎｇｓ` becomes `Settings`, in the module and in the `validate`
+  command `init` prints. A name such as `int` or `Field` is a valid class name.
+
+- **The module is compiled before it is written.** The `.env` path in the class
+  docstring is escaped, so a path holding `"""` or a backslash stays in the
+  docstring as written and never runs as code. A control character, such as a
+  newline or a tab, is shown as its escape (`\n`, `\t`), so the docstring reads
+  the same on every Python: Python 3.13 and later would rewrite it. If the
+  generated module would not compile anyway, `init` errors with a non-zero exit
+  code instead of reporting `[OK]`, and writes nothing: an existing output file
+  stays as it was, even with `--force`.
+
+  ```text
+  [ERROR] The generated settings module does not compile, so it was not written: ...
+  ```
 
 ## Sensitive Detection
 

@@ -6,9 +6,11 @@ import contextlib
 import os
 import re
 import stat
+import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -266,3 +268,58 @@ def honest_decrypt_in_place(path: Path) -> None:
         else:
             lines.append(raw)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class DotenvxRun:
+    """One run of :class:`DotenvxStandIn`: what dotenvx was given."""
+
+    args: list[str]
+    env: dict[str, str]
+    cwd: Path | None
+    copy: str  # the text of the file it decrypted
+    keys: str | None  # the text of the keys file it was given; None when there is none
+
+
+class DotenvxStandIn:
+    """The dotenvx binary behind ``DotenvxWrapper._run_raw``, for decryption checks.
+
+    ``DotenvxWrapper.check_decryption`` hands dotenvx a copy holding only the public
+    keys and the ciphertexts, single-quoted, and reads the decrypted copy back from
+    ``dotenvx decrypt --stdout``. This prints the copy back as it is, so every value
+    reads as decrypted, or fails as dotenvx does when ``returncode`` is not 0. Each
+    run is recorded as a :class:`DotenvxRun`. Everything envdrift does around the
+    binary runs for real.
+    """
+
+    def __init__(self, returncode: int = 0, stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+        self.runs: list[DotenvxRun] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> DotenvxStandIn:
+        """Make every ``DotenvxWrapper`` find this stand-in and run it."""
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
+        monkeypatch.setattr(DotenvxWrapper, "_find_binary", lambda _self: Path("dotenvx"))
+        monkeypatch.setattr(
+            DotenvxWrapper, "_run_raw", lambda _self, args, env, cwd: self(args, env, cwd)
+        )
+        return self
+
+    def __call__(
+        self, args: list[str], env: dict[str, str] | None, cwd: Path | str | None
+    ) -> subprocess.CompletedProcess[bytes]:
+        copy = Path(args[args.index("-f") + 1])
+        keys = Path(args[args.index("-fk") + 1])
+        self.runs.append(
+            DotenvxRun(
+                args=list(args),
+                env=dict(env or {}),
+                cwd=Path(cwd) if cwd is not None else None,
+                copy=copy.read_text(encoding="utf-8"),
+                keys=keys.read_text(encoding="utf-8") if keys.exists() else None,
+            )
+        )
+        stdout = copy.read_bytes() if self.returncode == 0 else b""
+        return subprocess.CompletedProcess(args, self.returncode, stdout, self.stderr.encode())

@@ -300,7 +300,16 @@ underlying issue with a regression test, then resolve — **never resolve-to-unb
 
 - Conventional Commits (commitlint + `semantic-pr` enforce it): header ≤ 100 chars,
   every body line ≤ 100, hard-wrapped with real newlines. Merge commits are exempt.
-- Small, themed PRs by subsystem; keep `docs/` in sync in the same PR as the
-  behavior change.
+- Batch related fixes by subsystem: about 10–15 issues per PR, one Conventional Commit per
+  issue, each with its regression test. Per-PR overhead dominates here (CodeRabbit reviews
+  about one PR an hour, and `main` merges serially). A fix that stalls review moves to the
+  next batch; don't add an unrelated subsystem to fill a batch, and keep refactors out of a
+  batch of fixes. List each fix's header between `BEGIN_COMMIT_OVERRIDE` and
+  `END_COMMIT_OVERRIDE` lines in the PR body, so release-please writes a changelog line
+  for each fix from the squash merge. It reads only the override then: a `Release-As:`
+  footer the batch needs goes inside the block too, and so does a `BREAKING CHANGE:`
+  footer a fix carries, right under that fix's header. Put a blank line between one fix
+  and the next: without it, release-please gives a footer to the batch's first fix.
+- Keep `docs/` in sync in the same PR as the behavior change.
 - Any PR touching `pyproject.toml` must regenerate `uv.lock` in the same PR or
   `uv sync --locked` fails in CI.

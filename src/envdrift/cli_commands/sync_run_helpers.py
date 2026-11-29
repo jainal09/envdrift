@@ -60,6 +60,13 @@ def _require_decryption_tool(request: SyncRequest, runtime: SyncRuntime) -> None
         raise typer.Exit(code=1)
 
 
+def _require_schema(request: SyncRequest) -> None:
+    # Without a schema nothing is validated, yet every mapping read "Schema: valid" (#958).
+    if request.validate_schema and not request.schema:
+        print_error("--validate-schema requires --schema: without a schema nothing is validated")
+        raise typer.Exit(code=1)
+
+
 def _raise_hook_errors(config_file: Path | None) -> None:
     from envdrift.integrations.hook_check import ensure_git_hook_setup
 
@@ -117,6 +124,8 @@ def _new_sync_engine(request: SyncRequest, context: _SyncContext):
         schema_path=request.schema,
         service_dir=request.service_dir,
         check_extra=_strict_extra(request.config_file) if request.validate_schema else True,
+        # --ci cannot prompt: a key it would ask to update stays stale, an error (#944).
+        interactive=not _prompting_disabled(request),
     )
 
     def progress_callback(message: str) -> None:
@@ -151,6 +160,8 @@ def _prompting_disabled(request: SyncRequest) -> bool:
 def _print_sync_header(request: SyncRequest, context: _SyncContext) -> None:
     console.print()
     mode = "VERIFY" if request.verify else ("FORCE" if request.force else "Interactive")
+    if mode == "Interactive" and request.ci:
+        mode = "CI"  # --ci never prompts: a key it would ask about is an error (#944)
     profile_info = f" | Profile: {request.profile}" if request.profile else ""
     console.print(styled_text("[bold]Vault Sync[/bold] - Mode: {}{}", mode, profile_info))
     console.print(
@@ -192,6 +203,7 @@ def execute_sync(request: SyncRequest, runtime: SyncRuntime) -> None:
     """Run the sync workflow while keeping the Typer command as an adapter."""
 
     _require_decryption_tool(request, runtime)
+    _require_schema(request)
     context = _load_sync_context(request, runtime)
     engine = _new_sync_engine(request, context)
     _print_sync_header(request, context)

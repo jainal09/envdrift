@@ -300,11 +300,11 @@ _CheckDecryptionOption = Annotated[
 ]
 _ValidateSchemaOption = Annotated[
     bool,
-    typer.Option("--validate-schema", help="Run schema validation after sync"),
+    typer.Option("--validate-schema", help="Run schema validation after sync (needs --schema)"),
 ]
 _SchemaOption = Annotated[
     str | None,
-    typer.Option("--schema", "-s", help="Schema path for validation"),
+    typer.Option("--schema", "-s", help="Schema path for validation (with --validate-schema)"),
 ]
 _ServiceDirOption = Annotated[
     Path | None,
@@ -340,7 +340,9 @@ def sync(
     any sync errors occurred, whenever a --check-decryption test fails (even without --ci), and
     when --check-decryption is requested but dotenvx is not installed (nothing can be verified).
     In verify mode a configured secret that is missing from the vault is an error even when the
-    mapping has no local env file to compare against.
+    mapping has no local env file to compare against. --ci cannot prompt, so without --force a
+    local key that differs from the vault is left as it is and is an error; so is an env file
+    that fails --validate-schema.
     """
 
     from envdrift.cli_commands.sync_run_helpers import SyncRequest, SyncRuntime, execute_sync

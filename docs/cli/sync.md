@@ -124,6 +124,26 @@ a quoted value never becomes a second key in the copy's keys file. Stray
 relative `folder_path` values (the usual monorepo layout) verify correctly from
 the project root.
 
+The check never evaluates a value. `dotenvx decrypt` of a whole file treats each
+value the way `dotenvx run` loads it: it expands `$VAR` and runs `$(command)`. So
+dotenvx gets only the file's public key and its ciphertexts, single-quoted under
+names made up for the run, as [`decrypt`](decrypt.md) hands them over, and prints
+the result instead of writing it. A `$(command)` in a value, encrypted or not, is
+never run on the machine that runs `sync`, and no decrypted value is written to
+disk.
+
+The key counts as verified only when a real ciphertext was decrypted. A file
+whose values hold no ciphertext, such as a plaintext file whose comment or value
+merely mentions `encrypted:`, gives dotenvx nothing to decrypt, so its row says
+`Decryption: skipped (no encrypted file)` and the summary counts it under
+`Skipped`, never under `Passed`.
+
+An ephemeral mapping (`ephemeral_keys = true`) has no local key, so it is tested
+with the key sync fetched from the vault. dotenvx reads that key from a
+`DOTENV_PRIVATE_KEY_<ENV>` variable of its own environment, so the key is never
+written to disk. A file the vault key cannot decrypt fails the check, as it would
+fail `envdrift pull`.
+
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1
@@ -139,9 +159,20 @@ variable the schema does not declare is not an error. The setting comes from the
 config sync runs with, else from the `envdrift.toml` that `validate` finds. If that
 config cannot be read, sync keeps the check for undeclared variables.
 
+A file that fails validation is an error: its row says `Schema: invalid`, the summary
+counts it under `Schema Validation`, the run ends with `Sync completed with errors`,
+and `--ci` (or `--verify`) exits 1, as `envdrift validate --ci` does for the same file.
+
+`--validate-schema` needs `--schema`. Without a schema nothing could be validated, so
+sync refuses to start and exits 1 instead of reporting every mapping as valid. A
+mapping whose env file is not created yet (or that has several candidate files) is
+skipped by sync, and nothing is validated for it either: its row says
+`Schema: not validated (no env file found)`, or `(several env files found)`, and the
+summary counts it under `Not validated`, never under `Valid`.
+
 ### `--schema`, `-s`
 
-Schema path for validation (used with `--validate-schema`).
+Schema path for validation. Required with `--validate-schema`.
 
 ### `--service-dir`, `-d`
 
@@ -150,6 +181,18 @@ Service directory for schema imports.
 ### `--ci`
 
 CI mode. Exit with code 1 on any errors.
+
+CI mode never prompts. Without `--force`, a local key that differs from the vault
+is not updated, so it is reported as an error rather than skipped, and the run
+exits 1: after a key rotation in the vault, a CI runner or cache that still holds
+the old key fails instead of passing. The header reads `Mode: CI`. Add `--force`
+to install the vault key instead.
+
+```text
+  x services/myapp (myapp-key, env: production) - error
+    Error: Local value differs from vault and was not updated: this run cannot
+prompt to confirm the update (use --force to install the vault key)
+```
 
 ## Configuration File Format
 
@@ -452,6 +495,19 @@ the services whose keys were fetched but deliberately not stored locally:
 │ Errors: 0                            │
 ```
 
+With `--validate-schema`, the summary adds the schema results. An invalid file
+makes the run end with `Sync completed with errors`. A `Not validated:` line counts
+the mappings that had no env file to validate, and appears only when there are any:
+
+```text
+│ Schema Validation:                   │
+│   Valid: 1                           │
+│   Invalid: 1                         │
+│   Not validated: 1                   │
+╰──────────────────────────────────────╯
+Sync completed with errors
+```
+
 ## Exit Codes
 
 | Code | Meaning                                                                  |
@@ -459,6 +515,9 @@ the services whose keys were fetched but deliberately not stored locally:
 | 0    | Success (all synced, no errors)                                            |
 | 1    | Error (vault error, sync failure, decryption failure)                      |
 | 1    | `--ci`: any per-mapping error, including a `folder_path` that does not exist |
+| 1    | `--ci` without `--force`: a local key differs from the vault (not updated) |
+| 1    | `--ci --validate-schema`: an env file failed schema validation              |
+| 1    | `--validate-schema` without `--schema` (nothing would be validated)         |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
 

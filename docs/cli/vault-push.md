@@ -77,6 +77,12 @@ environment = "production"
 env_file = "postgresql.env"
 ```
 
+A plain `.env` file is handled the same way: dotenvx names its key a bare
+`DOTENV_PRIVATE_KEY`, and the key is renamed to the canonical name and pushed as
+`DOTENV_PRIVATE_KEY_<ENVIRONMENT>`. With `--skip-encrypt` nothing is renamed, so a
+folder whose keys file still holds the bare name fails with
+`DOTENV_PRIVATE_KEY_<ENVIRONMENT> not found in keys file`: run `envdrift lock` first.
+
 To overwrite existing secrets instead of skipping them, add `--force`:
 
 ```bash

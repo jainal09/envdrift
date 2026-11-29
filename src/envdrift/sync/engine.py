@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from envdrift.env_files import detect_env_file, resolve_mapping_env_file
 from envdrift.integrations.dotenvx_keys import (
+    ciphertext_values,
     distinct_keys,
     private_key_candidates,
     private_key_scalar,
@@ -40,36 +40,49 @@ from envdrift.vault.keymaterial import (
 
 if TYPE_CHECKING:
     from envdrift.env_files import EnvFileDetection
+    from envdrift.integrations.dotenvx import DotenvxWrapper
     from envdrift.vault import VaultClient
 
 logger = logging.getLogger(__name__)
 
 
-def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool:
-    """Stage the one key of the first ``key_name`` value in ``temp_dir/.env.keys``.
+def _one_key(value: str | None, source: object, key_name: str) -> tuple[bool, str | None]:
+    """Whether ``value`` holds at most one key, and that key as dotenvx reads it.
 
     dotenvx splits a value on "," into a key ring and decrypts with any of its
-    keys, so a first value of two different keys is no one key to test: that
-    returns False. The key is staged as the 64 hex digits dotenvx reads from it:
-    staged as written, a quoted value's next line became a key of its own.
-    Nothing is staged when the keys file holds no such value, or none dotenvx
-    could use.
+    keys, so a value of two different keys is no one key to test: ``(False,
+    None)``. The key comes back as the 64 hex digits dotenvx reads from it, or
+    None when ``value`` holds no key dotenvx could use. ``source`` names where
+    the value came from, in the warning.
     """
-    value = EnvKeysFile(env_keys_path).read_key(key_name)
     keys = [] if value is None else distinct_keys(private_key_candidates([value]))
     if len(keys) > 1:
         logger.warning(
-            "Decryption check failed: %s holds %d keys in its first %s value, "
+            "Decryption check failed: the %s value of %s holds %d keys, "
             "and dotenvx decrypts with any of them",
-            env_keys_path,
-            len(keys),
             key_name,
+            source,
+            len(keys),
         )
-        return False
+        return False, None
     scalar = private_key_scalar(keys[0]) if keys else None
-    if scalar is not None:
-        atomic_write(temp_dir / ".env.keys", f"{key_name}={scalar:064x}\n")
-    return True
+    return True, None if scalar is None else f"{scalar:064x}"
+
+
+def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool:
+    """Stage the one key of the first ``key_name`` value in ``temp_dir/.env.keys``.
+
+    A first value of two different keys is no one key to test (``_one_key``):
+    that returns False. The key is staged as the 64 hex digits dotenvx reads
+    from it: staged as written, a quoted value's next line became a key of its
+    own. Nothing is staged when the keys file holds no such value, or none
+    dotenvx could use.
+    """
+    value = EnvKeysFile(env_keys_path).read_key(key_name)
+    single, key = _one_key(value, env_keys_path, key_name)
+    if key is not None:
+        atomic_write(temp_dir / ".env.keys", f"{key_name}={key}\n")
+    return single
 
 
 def _write_after_backup(
@@ -99,6 +112,9 @@ class SyncMode:
     # ``[validation].strict_extra``: False skips the check for undeclared variables, as in validate.
     # Last, so a positional SyncMode(...) call keeps its meaning.
     check_extra: bool = True
+    # False when nothing can answer the update prompt (``sync --ci``): a mismatch
+    # it would ask about stays unsynced, so it is an error, never a skip (#944).
+    interactive: bool = True
 
 
 class _ServiceSyncContext(NamedTuple):
@@ -145,21 +161,39 @@ class SyncEngine:
             service_result = self._sync_service(mapping)
             result.services.append(service_result)
 
-            # Decryption test if enabled and sync succeeded (skip for ephemeral mode)
-            if (
-                self.mode.check_decryption
-                and service_result.action != SyncAction.ERROR
-                and service_result.action != SyncAction.EPHEMERAL
-            ):
+            # Decryption test if enabled and sync succeeded. An ephemeral mapping
+            # stores no key, so it is tested with the key fetched from the vault:
+            # skipping it let a file no vault key decrypts pass --ci (#968).
+            if self.mode.check_decryption and service_result.action != SyncAction.ERROR:
                 self._progress(f"Testing decryption: {mapping.folder_path}")
-                service_result.decryption_result = self._test_decryption(mapping)
+                service_result.decryption_result = self._test_decryption(
+                    mapping, service_result.vault_key_value
+                )
 
             # Schema validation if enabled
             if self.mode.validate_schema and service_result.action != SyncAction.ERROR:
                 self._progress(f"Validating schema: {mapping.folder_path}")
-                service_result.schema_valid = self._validate_schema(mapping)
+                self._record_schema_check(mapping, service_result)
 
         return result
+
+    def _record_schema_check(
+        self, mapping: ServiceMapping, service_result: ServiceSyncResult
+    ) -> None:
+        """Validate the mapping's env file; a file that was not validated says why.
+
+        A check that validated nothing used to count as valid, so sync printed
+        "Schema: valid" with no schema given, or with no env file to read (#958).
+        """
+        service_result.schema_valid = self._validate_schema(mapping)
+        if service_result.schema_valid is not None:
+            return
+        if not self.mode.schema_path:
+            service_result.schema_skip_reason = "no schema given"
+        elif resolve_mapping_env_file(mapping).status == "multiple_found":
+            service_result.schema_skip_reason = "several env files found"
+        else:
+            service_result.schema_skip_reason = "no env file found"
 
     def _sync_service(self, mapping: ServiceMapping) -> ServiceSyncResult:
         """Sync a single service."""
@@ -402,28 +436,25 @@ class SyncEngine:
         """Update a mismatched local key (verify errors; prompt unless forced).
 
         ``held`` is every local value compared with the vault: the write is
-        refused if the keys file holds anything else by then.
+        refused if the keys file holds anything else by then. A run that cannot
+        prompt and is not forced leaves the mismatch in place, which is an error.
         """
         if self.mode.verify_only:
-            error = "Local value differs from vault"
-            if len(held) > 1:
-                error += (
-                    f" ({env_keys_file.path.name} holds {len(held)} values for "
-                    f"{ctx.effective_key_name})"
-                )
-            return ServiceSyncResult(
-                secret_name=ctx.mapping.secret_name,
-                folder_path=ctx.mapping.folder_path,
-                environment=ctx.mapping.effective_environment,
-                action=SyncAction.ERROR,
-                message="Value mismatch detected",
-                vault_value_preview=ctx.vault_preview,
-                local_value_preview=local_preview,
-                error=error,
-            )
+            return self._mismatch_error(ctx, env_keys_file, local_preview, held, "")
 
         # Check if we should update
         should_update = self.mode.force_update
+        if not should_update and not self.mode.interactive:
+            # Declining the update here used to read as "Update skipped by user"
+            # and let ``sync --ci`` pass with the stale key in place (#944).
+            return self._mismatch_error(
+                ctx,
+                env_keys_file,
+                local_preview,
+                held,
+                " and was not updated: this run cannot prompt to confirm the update "
+                "(use --force to install the vault key)",
+            )
         if not should_update and self.prompt_callback:
             prompt_msg = (
                 f"Value mismatch for {ctx.mapping.secret_name}:\n"
@@ -458,6 +489,32 @@ class SyncEngine:
                 vault_value_preview=ctx.vault_preview,
                 local_value_preview=local_preview,
             )
+
+    @staticmethod
+    def _mismatch_error(
+        ctx: _ServiceSyncContext,
+        env_keys_file: EnvKeysFile,
+        local_preview: str | None,
+        held: list[str],
+        outcome: str,
+    ) -> ServiceSyncResult:
+        """The ERROR row for a local key left differing from the vault; ``outcome`` says why."""
+        error = "Local value differs from vault"
+        if len(held) > 1:
+            error += (
+                f" ({env_keys_file.path.name} holds {len(held)} values for "
+                f"{ctx.effective_key_name})"
+            )
+        return ServiceSyncResult(
+            secret_name=ctx.mapping.secret_name,
+            folder_path=ctx.mapping.folder_path,
+            environment=ctx.mapping.effective_environment,
+            action=SyncAction.ERROR,
+            message="Value mismatch detected",
+            vault_value_preview=ctx.vault_preview,
+            local_value_preview=local_preview,
+            error=error + outcome,
+        )
 
     def _verify_secret_usable(self, mapping: ServiceMapping) -> None:
         """Verify the configured secret exists in the vault and is usable.
@@ -529,13 +586,18 @@ class SyncEngine:
 
         return None
 
-    def _test_decryption(self, mapping: ServiceMapping) -> DecryptionTestResult:
+    def _test_decryption(
+        self, mapping: ServiceMapping, vault_key: str | None = None
+    ) -> DecryptionTestResult:
         """
         Verify that the synchronized key can decrypt the service's env file.
 
-        Locates the mapping's environment file, checks whether it appears
-        encrypted, and runs ``dotenvx decrypt`` against a copy in an isolated
-        temporary directory (together with a copy of the local keys file).
+        ``vault_key`` is the key of an ephemeral mapping, fetched from the vault
+        and never stored: it is the key tested then, not one from the keys file.
+
+        Locates the mapping's environment file, checks that it holds a value
+        dotenvx decrypts, and has dotenvx decrypt the ciphertexts of a copy in an
+        isolated temporary directory (together with a copy of the local keys file).
         The live working-tree file is NEVER decrypted, rewritten, or touched
         in any way — a check must not modify files (#473). The previous
         implementation decrypted and re-encrypted the live file in place,
@@ -543,12 +605,14 @@ class SyncEngine:
         non-deterministic) and left the file plaintext if interrupted.
 
         Returns:
-            DecryptionTestResult.PASSED if the temp copy decrypts successfully.
+            DecryptionTestResult.PASSED if every ciphertext of the copy decrypts.
             DecryptionTestResult.FAILED if decryption fails, the file cannot be
             read, or an unexpected error occurs.
             DecryptionTestResult.SKIPPED if no suitable env file exists, the
-            file does not appear encrypted, or ``dotenvx`` is not available.
+            file holds no encrypted value, or ``dotenvx`` is not available.
         """
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
         detection = resolve_mapping_env_file(mapping)
         if detection.status != "found" or detection.path is None:
             return DecryptionTestResult.SKIPPED
@@ -564,45 +628,58 @@ class SyncEngine:
         except (OSError, UnicodeDecodeError):
             return DecryptionTestResult.FAILED
 
-        # Check if file is encrypted (contains dotenvx markers)
-        if "encrypted:" not in content.lower():
+        # Only a value dotenvx decrypts counts, found by dotenvx's own scanner. The
+        # whole-file substring test took a comment such as "# not encrypted: dev
+        # only" for ciphertext; dotenvx then had nothing to decrypt, exited 0, and
+        # the key that was never used read as PASSED (#1024).
+        if not ciphertext_values(content.replace("\r\n", "\n").replace("\r", "\n")):
             return DecryptionTestResult.SKIPPED
 
-        dotenvx_path = shutil.which("dotenvx")
-        if not dotenvx_path:
+        dotenvx = DotenvxWrapper()
+        if not dotenvx.is_installed():
             return DecryptionTestResult.SKIPPED
 
         environment = detection.environment or mapping.effective_environment
-        return self._verify_decryption_on_copy(dotenvx_path, target_file, mapping, environment)
+        return self._verify_decryption_on_copy(
+            dotenvx, target_file, mapping, environment, vault_key
+        )
 
     def _verify_decryption_on_copy(
         self,
-        dotenvx_path: str,
+        dotenvx: DotenvxWrapper,
         target_file: Path,
         mapping: ServiceMapping,
         environment: str,
+        vault_key: str | None = None,
     ) -> DecryptionTestResult:
         """
-        Run ``dotenvx decrypt`` against a temp-dir copy of ``target_file``.
+        Have dotenvx decrypt the ciphertexts of a temp-dir copy of ``target_file``.
 
         The env file is copied into an isolated ``TemporaryDirectory`` next to
         a ``.env.keys`` that holds only the first ``DOTENV_PRIVATE_KEY_<ENV>``
         value of the mapping's keys file (always named ``.env.keys`` so dotenvx
         finds it regardless of a custom ``env_keys_filename``): one key, not
-        every key the file happens to hold (#938). dotenvx runs with ``cwd`` set to that
-        directory and only the file *name* on the command line. This fixes the
-        relative-``folder_path`` false FAILURE of the old in-place roundtrip,
-        which ran ``dotenvx decrypt -f <folder>/<file>`` with ``cwd=<folder>``
-        — a doubled relative path (#473).
+        every key the file happens to hold (#938). An ephemeral mapping's
+        ``vault_key`` goes into dotenvx's environment instead, so it is never
+        written to disk (#968). dotenvx runs with ``cwd`` set
+        to that directory, so a relative ``folder_path`` resolves as it should:
+        the old in-place roundtrip ran ``dotenvx decrypt -f <folder>/<file>``
+        with ``cwd=<folder>``, a doubled relative path (#473).
+
+        dotenvx never decrypts the copy itself: ``dotenvx decrypt`` of a file
+        runs each value the way ``dotenvx run`` loads it, so the check ran any
+        ``$(command)`` an encrypted value held (#1054).
+        :meth:`DotenvxWrapper.check_decryption` hands it the ciphertexts alone,
+        as ``decrypt`` does, and writes no plaintext anywhere.
 
         Stray ``DOTENV_PRIVATE_KEY*`` / ``DOTENV_KEY`` variables are scrubbed
-        from the child environment so the verdict reflects the synced keys
-        file, not whatever key happens to be exported in the parent shell.
+        from the child environment so the verdict reflects the key under test,
+        not whatever key happens to be exported in the parent shell.
 
-        The temp directory (and its transient plaintext) is always discarded;
-        the live file is never written to.
+        The temp directory is always discarded; the live file is never written to.
         """
-        env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
+        from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError
+
         child_env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
         child_env.pop("DOTENV_KEY", None)
         key_name = f"DOTENV_PRIVATE_KEY_{environment.upper()}"
@@ -619,31 +696,25 @@ class SyncEngine:
                 # DOTENV_PRIVATE_KEY_<ENV> name from it.
                 temp_copy = temp_dir_path / target_file.name
                 shutil.copy2(target_file, temp_copy)
-                if not _stage_first_key(env_keys_path, key_name, temp_dir_path):
+                if not self._provide_key(mapping, vault_key, key_name, temp_dir_path, child_env):
                     return DecryptionTestResult.FAILED
 
                 try:
-                    result = subprocess.run(  # nosec B603
-                        [dotenvx_path, "decrypt", "-f", temp_copy.name],
-                        cwd=str(temp_dir_path),
+                    decrypted = dotenvx.check_decryption(
+                        temp_copy,
+                        env_keys_file=temp_dir_path / ".env.keys",
                         env=child_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
+                        cwd=temp_dir_path,
                     )
-                except FileNotFoundError:
-                    # dotenvx vanished between which() and run(). Nothing was
+                except DotenvxNotFoundError:
+                    # dotenvx vanished since it was found. Nothing was
                     # verified — and nothing in the working tree was touched.
                     return DecryptionTestResult.SKIPPED
-
-                if result.returncode == 0:
-                    return DecryptionTestResult.PASSED
-                logger.debug(
-                    "Decryption test failed for %s: %s",
-                    target_file,
-                    (result.stderr or result.stdout or "").strip(),
-                )
-                return DecryptionTestResult.FAILED
+                except DotenvxError as exc:
+                    logger.debug("Decryption test failed for %s: %s", target_file, exc)
+                    return DecryptionTestResult.FAILED
+                # A copy with no ciphertext tested no key (#1024).
+                return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
         except Exception:
             # Timeout, copy failure, vanished temp dir, … — the check could not
             # prove the key works, so it is a failed test; the live file was
@@ -654,10 +725,38 @@ class SyncEngine:
             )
             return DecryptionTestResult.FAILED
 
-    def _validate_schema(self, mapping: ServiceMapping) -> bool:
-        """Run schema validation for the service."""
+    def _provide_key(
+        self,
+        mapping: ServiceMapping,
+        vault_key: str | None,
+        key_name: str,
+        temp_dir: Path,
+        child_env: dict[str, str],
+    ) -> bool:
+        """Give dotenvx the one key to test; False when there is no one key to test.
+
+        A synced mapping's key is staged from its keys file. An ephemeral
+        mapping's key, fetched from the vault, goes into dotenvx's environment
+        (``child_env``): dotenvx reads a ``DOTENV_PRIVATE_KEY*`` variable as it
+        reads the keys file, and the key is never written to disk (#968).
+        """
+        if vault_key is None:
+            env_keys_path = mapping.folder_path / (self.config.env_keys_filename or ".env.keys")
+            return _stage_first_key(env_keys_path, key_name, temp_dir)
+        # Named by its folder: the warning must carry nothing read from the secret.
+        single, key = _one_key(vault_key, f"the vault for {mapping.folder_path}", key_name)
+        if key is not None:
+            child_env[key_name] = key
+        return single
+
+    def _validate_schema(self, mapping: ServiceMapping) -> bool | None:
+        """Run schema validation for the service.
+
+        Returns None when nothing was validated: no schema was given, or the
+        mapping has no env file to read. Neither is a pass (#958).
+        """
         if not self.mode.schema_path:
-            return True
+            return None
 
         try:
             from envdrift.core.parser import EnvParser
@@ -666,7 +765,7 @@ class SyncEngine:
 
             detection = resolve_mapping_env_file(mapping)
             if detection.status != "found" or detection.path is None:
-                return True  # No file to validate
+                return None  # No file to validate
             env_file_path = detection.path
 
             # Load schema

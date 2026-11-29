@@ -9,6 +9,7 @@ default interactive prompt.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 from textwrap import dedent
@@ -20,6 +21,7 @@ from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.engine import SyncEngine, SyncMode
 from envdrift.sync.result import DecryptionTestResult, SyncAction
 from envdrift.vault.base import SecretValue, VaultClient
+from tests.helpers import DotenvxStandIn
 
 
 @pytest.fixture
@@ -338,8 +340,14 @@ class TestDecryptionTestEdgeCases:
     def test_skipped_when_dotenvx_not_installed(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from envdrift.integrations.dotenvx import DotenvxNotFoundError, DotenvxWrapper
+
         mapping = self._encrypted_mapping(tmp_path)
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: None)
+
+        def not_found(_self: DotenvxWrapper) -> Path:
+            raise DotenvxNotFoundError("dotenvx not found")
+
+        monkeypatch.setattr(DotenvxWrapper, "_find_binary", not_found)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]),
@@ -360,12 +368,7 @@ class TestDecryptionTestEdgeCases:
         mapping = self._encrypted_mapping(tmp_path)
         env_file = tmp_path / ".env.production"
         original = env_file.read_text()
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
-        runner = MagicMock()
-        runner.return_value = subprocess.CompletedProcess(["decrypt"], 0)
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", runner)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]),
@@ -375,8 +378,8 @@ class TestDecryptionTestEdgeCases:
         result = engine._test_decryption(mapping)
 
         assert result == DecryptionTestResult.PASSED
-        assert runner.call_count == 1
-        assert "decrypt" in runner.call_args.args[0]
+        assert len(dotenvx.runs) == 1
+        assert dotenvx.runs[0].args[0] == "decrypt"
         # Live file untouched, no backup byproduct.
         assert env_file.read_text() == original
         assert not env_file.with_suffix(".backup_decryption_test").exists()
@@ -384,14 +387,18 @@ class TestDecryptionTestEdgeCases:
     def test_skipped_on_file_not_found(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """FileNotFoundError during run -> SKIPPED (lines 348-350)."""
+        """dotenvx gone missing during the run -> SKIPPED."""
+        from envdrift.integrations.dotenvx import DotenvxNotFoundError, DotenvxWrapper
+
         mapping = self._encrypted_mapping(tmp_path)
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
+        DotenvxStandIn().install(monkeypatch)
 
-        def raise_fnf(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
-            raise FileNotFoundError("dotenvx vanished")
+        def vanished(
+            _self: DotenvxWrapper, *_a: object, **_k: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            raise DotenvxNotFoundError("dotenvx vanished")
 
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", raise_fnf)
+        monkeypatch.setattr(DotenvxWrapper, "_run_raw", vanished)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]),
@@ -404,36 +411,50 @@ class TestDecryptionTestEdgeCases:
         assert not (tmp_path / ".env.production").with_suffix(".backup_decryption_test").exists()
 
     def test_failed_on_generic_exception_file_untouched(
-        self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        mock_vault_client: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A generic exception during run -> FAILED with the live file untouched."""
+        """A generic exception during run -> FAILED, logged, with the live file untouched."""
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
         mapping = self._encrypted_mapping(tmp_path)
         env_file = tmp_path / ".env.production"
         original = env_file.read_text()
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
+        DotenvxStandIn().install(monkeypatch)
 
-        def raise_runtime(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+        def raise_runtime(
+            _self: DotenvxWrapper, *_a: object, **_k: object
+        ) -> subprocess.CompletedProcess[bytes]:
             raise RuntimeError("unexpected decrypt failure")
 
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", raise_runtime)
+        monkeypatch.setattr(DotenvxWrapper, "_run_raw", raise_runtime)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]),
             vault_client=mock_vault_client,
             mode=SyncMode(),
         )
-        result = engine._test_decryption(mapping)
+        with caplog.at_level(logging.WARNING, logger="envdrift.sync.engine"):
+            result = engine._test_decryption(mapping)
 
         assert result == DecryptionTestResult.FAILED
         assert env_file.read_text() == original
+        # An infrastructure failure is logged with its cause, never swallowed.
+        assert any(
+            "failed unexpectedly" in record.message and record.exc_info for record in caplog.records
+        )
 
 
 class TestValidateSchema:
     """_validate_schema branches (lines 363-364, 394-395)."""
 
-    def test_returns_true_when_no_schema_path(
+    def test_validates_nothing_when_no_schema_path(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
+        """No schema is not a pass: nothing was validated (#958)."""
         service_dir = tmp_path / "service"
         service_dir.mkdir()
         (service_dir / ".env.production").write_text("NAME=x\n")
@@ -444,7 +465,7 @@ class TestValidateSchema:
             vault_client=mock_vault_client,
             mode=SyncMode(validate_schema=True, schema_path=None),
         )
-        assert engine._validate_schema(mapping) is True
+        assert engine._validate_schema(mapping) is None
 
     def test_returns_false_on_schema_load_error(
         self, mock_vault_client: MagicMock, tmp_path: Path

@@ -14,6 +14,7 @@ from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.engine import SyncEngine, SyncMode, normalize_vault_key_value
 from envdrift.sync.result import DecryptionTestResult, SyncAction
 from envdrift.vault.base import SecretNotFoundError, SecretValue, VaultClient, VaultError
+from tests.helpers import DotenvxStandIn
 
 
 @pytest.fixture
@@ -439,13 +440,12 @@ class TestSyncEngineDecryptionTest:
     def test_decryption_test_passes_single_decrypt_on_temp_copy(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A passing check runs ONE dotenvx decrypt against a temp-dir copy (#473).
+        """A passing check runs ONE dotenvx decrypt, isolated from the live file (#473).
 
         The old implementation decrypted the LIVE file in place and re-encrypted
-        it afterwards (two subprocess calls), churning the ciphertext on every
-        passing run. The check must decrypt a copy in an isolated temp dir, pass
-        only the file NAME with cwd set to that dir, and never touch the live
-        file or leave a backup behind.
+        it afterwards (two dotenvx runs), churning the ciphertext on every
+        passing run. The check runs dotenvx once, in an isolated temp dir, and
+        never touches the live file or leaves a backup behind.
         """
         mapping = ServiceMapping(
             secret_name="test-key", folder_path=tmp_path, environment="production"
@@ -453,15 +453,7 @@ class TestSyncEngineDecryptionTest:
         env_file = tmp_path / ".env.production"
         env_file.write_text('DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n', encoding="utf-8")
         original = env_file.read_bytes()
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-        calls: list[dict] = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append({"cmd": list(cmd), "kwargs": kwargs})
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
@@ -471,15 +463,14 @@ class TestSyncEngineDecryptionTest:
 
         assert result == DecryptionTestResult.PASSED
         # Exactly one decrypt; the old roundtrip's re-encrypt stage is gone.
-        assert len(calls) == 1
-        assert calls[0]["cmd"][1] == "decrypt"
-        # dotenvx gets the file NAME with cwd set to the isolated temp dir —
-        # never the live path, never the mapping folder as cwd.
-        tested_name = calls[0]["cmd"][-1]
-        run_cwd = Path(calls[0]["kwargs"]["cwd"])
-        assert tested_name == ".env.production"
-        assert run_cwd != tmp_path
-        assert (run_cwd / tested_name).exists() is False  # temp dir already cleaned up
+        assert len(dotenvx.runs) == 1
+        run = dotenvx.runs[0]
+        assert run.args[0] == "decrypt"
+        # dotenvx runs in the isolated temp dir, never in the mapping folder,
+        # and the dir is gone once the check is done.
+        assert run.cwd is not None
+        assert run.cwd != tmp_path
+        assert not run.cwd.exists()
         # The live file is byte-identical and no backup byproduct exists.
         assert env_file.read_bytes() == original
         assert not env_file.with_suffix(".backup_decryption_test").exists()
@@ -487,12 +478,11 @@ class TestSyncEngineDecryptionTest:
     def test_decryption_test_live_file_untouched_even_when_decrypt_writes(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The file dotenvx rewrites is the temp COPY, never the live file (#473).
+        """The file dotenvx rewrites is never the live file (#473).
 
-        Simulates dotenvx faithfully: the fake decrypt rewrites whatever file it
-        is pointed at with plaintext. With the old in-place roundtrip that was
-        the live working-tree file; now it must be the temp copy, so the live
-        bytes stay identical even though the subprocess "decrypted" something.
+        This dotenvx rewrites whatever file it is pointed at with plaintext. With
+        the old in-place roundtrip that was the live working-tree file; now it is
+        a copy in a temp dir, so the live bytes stay identical.
         """
         mapping = ServiceMapping(
             secret_name="test-key", folder_path=tmp_path, environment="production"
@@ -500,18 +490,20 @@ class TestSyncEngineDecryptionTest:
         env_file = tmp_path / ".env.production"
         env_file.write_text('DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n', encoding="utf-8")
         original = env_file.read_bytes()
+        stand_in = DotenvxStandIn().install(monkeypatch)
+        pointed_at: list[Path] = []
 
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
-        def fake_run(cmd, **kwargs):
-            # Resolve the file exactly like dotenvx would: -f arg against cwd.
-            target = Path(kwargs["cwd"]) / cmd[-1]
-            assert target.exists(), f"dotenvx pointed at a non-existent file: {target}"
+        def writing_dotenvx(args, env, cwd):
+            result = stand_in(args, env, cwd)
+            target = Path(args[args.index("-f") + 1])
+            pointed_at.append(target)
             target.write_text("SECRET=plaintext-secret\n", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0)
+            return result
 
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
-
+        monkeypatch.setattr(
+            "envdrift.integrations.dotenvx.DotenvxWrapper._run_raw",
+            lambda _self, args, env, cwd: writing_dotenvx(args, env, cwd),
+        )
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
         )
@@ -519,6 +511,7 @@ class TestSyncEngineDecryptionTest:
         result = engine._test_decryption(mapping)
 
         assert result == DecryptionTestResult.PASSED
+        assert len(pointed_at) == 1
         assert env_file.read_bytes() == original
         assert b"plaintext-secret" not in env_file.read_bytes()
 
@@ -530,16 +523,16 @@ class TestSyncEngineDecryptionTest:
         The old roundtrip ran ``dotenvx decrypt -f services/api/.env.production``
         with ``cwd=services/api`` — dotenvx resolved the doubled relative path
         ``services/api/services/api/.env.production`` (MISSING_ENV_FILE) and
-        every relative monorepo mapping reported FAILED. The fake dotenvx below
-        succeeds only when the path it is given actually exists from its cwd,
-        exactly like the real binary.
+        every relative monorepo mapping reported FAILED. The stand-in reads the
+        copy and the keys file at the paths it is given, from its cwd, exactly
+        like the real binary.
         """
         service_dir = tmp_path / "services" / "api"
         service_dir.mkdir(parents=True)
         env_file = service_dir / ".env.production"
         env_file.write_text('DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n', encoding="utf-8")
         (service_dir / ".env.keys").write_text(
-            "DOTENV_PRIVATE_KEY_PRODUCTION=key\n", encoding="utf-8"
+            f"DOTENV_PRIVATE_KEY_PRODUCTION={'a' * 64}\n", encoding="utf-8"
         )
 
         monkeypatch.chdir(tmp_path)
@@ -548,21 +541,14 @@ class TestSyncEngineDecryptionTest:
             folder_path=Path("services/api"),
             environment="production",
         )
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
-        def fake_run(cmd, **kwargs):
-            target = Path(kwargs["cwd"]) / cmd[-1]
-            returncode = 0 if target.exists() else 1
-            return subprocess.CompletedProcess(cmd, returncode)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
         )
 
         assert engine._test_decryption(mapping) == DecryptionTestResult.PASSED
+        assert dotenvx.runs[0].keys == f"DOTENV_PRIVATE_KEY_PRODUCTION={'a' * 64}\n"
 
     def test_decryption_test_fails_on_subprocess_error(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -574,13 +560,10 @@ class TestSyncEngineDecryptionTest:
         env_file = tmp_path / ".env.production"
         env_file.write_text('DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n', encoding="utf-8")
         original = env_file.read_bytes()
-
-        def fake_run(cmd, **kwargs):
-            """Simulate a dotenvx decrypt failure (wrong key)."""
-            return subprocess.CompletedProcess(cmd, 1)
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        # A dotenvx decrypt failure (wrong key).
+        DotenvxStandIn(returncode=1, stderr="[DECRYPTION_FAILED] could not decrypt").install(
+            monkeypatch
+        )
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
@@ -600,6 +583,8 @@ class TestSyncEngineDecryptionTest:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Timeouts are FAILED; the live file is untouched (no restore needed)."""
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
         mapping = ServiceMapping(
             secret_name="test-key", folder_path=tmp_path, environment="production"
         )
@@ -611,23 +596,20 @@ class TestSyncEngineDecryptionTest:
             """Simulate dotenvx hanging until the timeout fires."""
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
 
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        monkeypatch.setattr(DotenvxWrapper, "_find_binary", lambda _self: Path("dotenvx"))
+        monkeypatch.setattr("envdrift.integrations.dotenvx.subprocess.run", fake_run)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
         )
-        with caplog.at_level(logging.WARNING, logger="envdrift.sync.engine"):
+        with caplog.at_level(logging.DEBUG, logger="envdrift.sync.engine"):
             result = engine._test_decryption(mapping)
 
         assert result == DecryptionTestResult.FAILED
         assert env_file.read_text(encoding="utf-8") == original
-        # The unexpected-failure cause is logged so an infrastructure failure
-        # is distinguishable from a genuine wrong-key FAILED in post-incident
-        # diagnosis (it is not silently swallowed).
-        assert any(
-            "failed unexpectedly" in record.message and record.exc_info for record in caplog.records
-        )
+        # The cause is logged, so a timeout is distinguishable from a genuine
+        # wrong-key FAILED in post-incident diagnosis (it is not swallowed).
+        assert any("timed out" in record.getMessage() for record in caplog.records)
 
     def test_decryption_test_copy_failure_returns_failed(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -639,18 +621,12 @@ class TestSyncEngineDecryptionTest:
         env_file = tmp_path / ".env.production"
         original = 'DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n'
         env_file.write_text(original, encoding="utf-8")
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         def failing_copy(src, dst, *args, **kwargs):
             raise PermissionError(f"cannot copy to: {dst}")
 
         monkeypatch.setattr("envdrift.sync.engine.shutil.copy2", failing_copy)
-
-        def unreachable_run(*args, **kwargs):
-            raise AssertionError("subprocess.run must not run after a failed copy")
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", unreachable_run)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
@@ -659,6 +635,7 @@ class TestSyncEngineDecryptionTest:
         result = engine._test_decryption(mapping)
 
         assert result == DecryptionTestResult.FAILED
+        assert dotenvx.runs == []
         assert env_file.read_text(encoding="utf-8") == original
 
     def test_decryption_test_scrubs_stray_private_keys_from_env(
@@ -677,21 +654,14 @@ class TestSyncEngineDecryptionTest:
 
         monkeypatch.setenv("DOTENV_PRIVATE_KEY_PRODUCTION", "stray-shell-key")
         monkeypatch.setenv("DOTENV_KEY", "stray-dotenv-key")
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
-        captured_env: dict[str, str] = {}
-
-        def fake_run(cmd, **kwargs):
-            captured_env.update(kwargs["env"])
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
         )
 
         assert engine._test_decryption(mapping) == DecryptionTestResult.PASSED
+        captured_env = dotenvx.runs[0].env
         assert "DOTENV_PRIVATE_KEY_PRODUCTION" not in captured_env
         assert "DOTENV_KEY" not in captured_env
 
@@ -708,16 +678,7 @@ class TestSyncEngineDecryptionTest:
         (tmp_path / "custom.keys").write_text(
             f"DOTENV_PRIVATE_KEY_PRODUCTION={'a' * 64}\n", encoding="utf-8"
         )
-
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
-        staged: dict[str, bool] = {}
-
-        def fake_run(cmd, **kwargs):
-            staged["env_keys_present"] = (Path(kwargs["cwd"]) / ".env.keys").exists()
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping], env_keys_filename="custom.keys"),
@@ -726,12 +687,18 @@ class TestSyncEngineDecryptionTest:
         )
 
         assert engine._test_decryption(mapping) == DecryptionTestResult.PASSED
-        assert staged["env_keys_present"] is True
+        run = dotenvx.runs[0]
+        keys_arg = Path(run.args[run.args.index("-fk") + 1])
+        assert keys_arg.name == ".env.keys"
+        assert keys_arg.parent == run.cwd
+        assert run.keys == f"DOTENV_PRIVATE_KEY_PRODUCTION={'a' * 64}\n"
 
     def test_decryption_test_fnf_returns_skipped(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """dotenvx vanishing between which() and run() is a SKIP; file untouched."""
+        """dotenvx vanishing between the lookup and the run is a SKIP; file untouched."""
+        from envdrift.integrations.dotenvx import DotenvxWrapper
+
         mapping = ServiceMapping(
             secret_name="test-key", folder_path=tmp_path, environment="production"
         )
@@ -739,12 +706,11 @@ class TestSyncEngineDecryptionTest:
         original = 'DOTENV_PUBLIC_KEY="abc"\nSECRET="encrypted:xyz"\n'
         env_file.write_text(original, encoding="utf-8")
 
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-
         def raise_fnf(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
             raise FileNotFoundError(2, "No such file or directory: 'dotenvx'")
 
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", raise_fnf)
+        monkeypatch.setattr(DotenvxWrapper, "_find_binary", lambda _self: Path("dotenvx"))
+        monkeypatch.setattr("envdrift.integrations.dotenvx.subprocess.run", raise_fnf)
 
         engine = SyncEngine(
             config=SyncConfig(mappings=[mapping]), vault_client=mock_vault_client, mode=SyncMode()
@@ -1209,38 +1175,6 @@ class TestSyncEngineEphemeralKeys:
         assert result.ephemeral_count == 3
         assert result.created_count == 0
 
-    def test_ephemeral_mode_skips_decryption_test(
-        self, mock_vault_client: MagicMock, tmp_path: Path
-    ) -> None:
-        """Test that decryption test is skipped in ephemeral mode."""
-        mock_vault_client.get_secret.return_value = SecretValue(
-            name="test-key", value="ephemeral_secret"
-        )
-
-        service_dir = tmp_path / "service"
-        service_dir.mkdir()
-        (service_dir / ".env.production").write_text(
-            'DOTENV_PUBLIC_KEY="xyz"\nSECRET="encrypted:abc"\n'
-        )
-
-        config = SyncConfig(
-            mappings=[
-                ServiceMapping(secret_name="test-key", folder_path=service_dir),
-            ],
-            ephemeral_keys=True,
-        )
-
-        engine = SyncEngine(
-            config=config,
-            vault_client=mock_vault_client,
-            mode=SyncMode(check_decryption=True),  # Enable decryption test
-        )
-        result = engine.sync_all()
-
-        # Should be ephemeral action with no decryption result (skipped)
-        assert result.services[0].action == SyncAction.EPHEMERAL
-        assert result.services[0].decryption_result is None
-
 
 class TestSyncEngineSchemaValidation:
     """Schema validation behavior tests."""
@@ -1248,10 +1182,16 @@ class TestSyncEngineSchemaValidation:
     def test_validate_schema_uses_detected_env_file(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
-        """Validation should use detected .env.* files when expected env is missing."""
+        """Validation reads the env file detection finds when ``.env.<env>`` is missing.
+
+        This used to be a lone ``.env.staging``, which a production mapping no
+        longer adopts (#395): nothing was validated, and the check still said
+        True (#958). A plain ``.env`` is what detection finds for it.
+        """
         service_dir = tmp_path / "service"
         service_dir.mkdir()
-        (service_dir / ".env.staging").write_text("NAME=envdrift\n")
+        env_file = service_dir / ".env"
+        env_file.write_text("NAME=envdrift\n")
 
         module_path = service_dir / "service_settings.py"
         module_path.write_text(
@@ -1275,11 +1215,14 @@ class TestSyncEngineSchemaValidation:
         )
 
         assert engine._validate_schema(mapping) is True
+        # The file's content decides: the check really read it.
+        env_file.write_text("OTHER=envdrift\n")
+        assert engine._validate_schema(mapping) is False
 
-    def test_validate_schema_returns_true_without_env_file(
+    def test_validate_schema_validates_nothing_without_env_file(
         self, mock_vault_client: MagicMock, tmp_path: Path
     ) -> None:
-        """Validation should skip when no env file exists."""
+        """No env file is not a pass: nothing was validated (#958)."""
         service_dir = tmp_path / "service"
         service_dir.mkdir()
 
@@ -1292,7 +1235,7 @@ class TestSyncEngineSchemaValidation:
             mode=SyncMode(schema_path="service_settings:Settings"),
         )
 
-        assert engine._validate_schema(mapping) is True
+        assert engine._validate_schema(mapping) is None
 
 
 class TestNormalizeVaultKeyValue:
@@ -1522,31 +1465,19 @@ class TestEveryHeldValueIsCompared:
     ) -> None:
         """dotenvx decrypts with ANY key it is given, so the check gets one key only."""
         self._write_keys(tmp_path)
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-        staged: list[str] = []
-
-        def fake_run(cmd, **kwargs):
-            staged.append((Path(kwargs["cwd"]) / ".env.keys").read_text(encoding="utf-8"))
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn().install(monkeypatch)
         engine = self._engine(tmp_path, mock_vault_client, SyncMode())
 
         assert engine._test_decryption(engine.config.mappings[0]) == DecryptionTestResult.PASSED
-        assert staged == [f"DOTENV_PRIVATE_KEY_PRODUCTION={self.VAULT}\n"]
+        assert [run.keys for run in dotenvx.runs] == [
+            f"DOTENV_PRIVATE_KEY_PRODUCTION={self.VAULT}\n"
+        ]
 
     def test_decryption_check_with_no_local_key_stages_none(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("envdrift.sync.engine.shutil.which", lambda _: "/usr/bin/dotenvx")
-        staged: list[bool] = []
-
-        def fake_run(cmd, **kwargs):
-            staged.append((Path(kwargs["cwd"]) / ".env.keys").exists())
-            return subprocess.CompletedProcess(cmd, 1)
-
-        monkeypatch.setattr("envdrift.sync.engine.subprocess.run", fake_run)
+        dotenvx = DotenvxStandIn(returncode=1, stderr="[MISSING_PRIVATE_KEY]").install(monkeypatch)
         engine = self._engine(tmp_path, mock_vault_client, SyncMode())
 
         assert engine._test_decryption(engine.config.mappings[0]) == DecryptionTestResult.FAILED
-        assert staged == [False]
+        assert [run.keys for run in dotenvx.runs] == [None]

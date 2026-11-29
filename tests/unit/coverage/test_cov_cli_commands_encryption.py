@@ -278,7 +278,7 @@ class _Vault:
 def test_verify_vault_hashicorp_passes_url(monkeypatch, tmp_path: Path):
     """HashiCorp provider forwards url kwarg to the vault client (line 344)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     captured: dict[str, Any] = {}
 
@@ -293,8 +293,8 @@ def test_verify_vault_hashicorp_passes_url(monkeypatch, tmp_path: Path):
         lambda self: True,
     )
     monkeypatch.setattr(
-        "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-        lambda *_, **__: None,
+        "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+        lambda *_, **__: 1,  # one encrypted value decrypted
     )
 
     result = _verify_decryption_with_vault(
@@ -315,7 +315,7 @@ def test_verify_vault_hashicorp_passes_url(monkeypatch, tmp_path: Path):
 def test_verify_vault_empty_secret_returns_false(monkeypatch, tmp_path: Path):
     """An empty SecretValue.value should report the secret as empty (358-359)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     monkeypatch.setattr(
         "envdrift.vault.get_vault_client",
@@ -342,7 +342,7 @@ def test_verify_vault_empty_secret_returns_false(monkeypatch, tmp_path: Path):
 def test_verify_vault_non_str_secret_is_stringified(monkeypatch, tmp_path: Path):
     """A secret without .value that is not a str is coerced via str() (line 368)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     class RawSecret:
         """Truthy object with no .value attribute and a str() override."""
@@ -364,12 +364,13 @@ def test_verify_vault_non_str_secret_is_stringified(monkeypatch, tmp_path: Path)
 
     captured: dict[str, Any] = {}
 
-    def fake_decrypt(self, env_path, env_keys_file=None, env=None, cwd=None):
+    def fake_check(self, env_path, env_keys_file=None, env=None, cwd=None):
         captured["env"] = env
+        return 1  # one encrypted value decrypted
 
     monkeypatch.setattr(
-        "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-        fake_decrypt,
+        "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+        fake_check,
     )
 
     result = _verify_decryption_with_vault(
@@ -392,10 +393,10 @@ def _capture_verify_vault_env(
     """Run _verify_decryption_with_vault with a stubbed vault/dotenvx, capture the env.
 
     Returns a dict with ``result`` (bool) and ``env`` (the environment passed to
-    the dotenvx decrypt call).
+    the dotenvx check).
     """
     env_file = tmp_path / filename
-    env_file.write_text("SECRET=encrypted", encoding="utf-8")
+    env_file.write_text("SECRET=encrypted:abc", encoding="utf-8")
 
     monkeypatch.setattr(
         "envdrift.vault.get_vault_client",
@@ -408,12 +409,13 @@ def _capture_verify_vault_env(
 
     captured: dict[str, Any] = {}
 
-    def fake_decrypt(self, env_path, env_keys_file=None, env=None, cwd=None):
+    def fake_check(self, env_path, env_keys_file=None, env=None, cwd=None):
         captured["env"] = env
+        return 1  # one encrypted value decrypted
 
     monkeypatch.setattr(
-        "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-        fake_decrypt,
+        "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+        fake_check,
     )
 
     captured["result"] = _verify_decryption_with_vault(
@@ -494,7 +496,7 @@ def test_verify_vault_raw_value_plain_env_file_targets_suffixless_var(monkeypatc
 def test_verify_vault_dotenvx_not_installed_returns_false(monkeypatch, tmp_path: Path):
     """If dotenvx is not installed verification cannot proceed (381-382)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     monkeypatch.setattr(
         "envdrift.vault.get_vault_client",
@@ -530,7 +532,7 @@ def test_verify_vault_raw_key_env_name_matches_dotenvx(monkeypatch, tmp_path: Pa
     old envdrift-only rule that stripped the underscore named another key.
     """
     env_file = tmp_path / ".env..local"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     monkeypatch.setattr(
         "envdrift.vault.get_vault_client",
@@ -543,12 +545,13 @@ def test_verify_vault_raw_key_env_name_matches_dotenvx(monkeypatch, tmp_path: Pa
 
     captured: dict[str, Any] = {}
 
-    def fake_decrypt(self, env_path, env_keys_file=None, env=None, cwd=None):
+    def fake_check(self, env_path, env_keys_file=None, env=None, cwd=None):
         captured["env"] = env
+        return 1  # one encrypted value decrypted
 
     monkeypatch.setattr(
-        "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
-        fake_decrypt,
+        "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
+        fake_check,
     )
 
     result = _verify_decryption_with_vault(
@@ -570,7 +573,7 @@ def test_verify_vault_raw_key_env_name_matches_dotenvx(monkeypatch, tmp_path: Pa
 def test_verify_vault_failure_includes_region(monkeypatch, tmp_path: Path):
     """AWS failure guidance includes the --region flag (line 442)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     monkeypatch.setattr(
         "envdrift.vault.get_vault_client",
@@ -581,7 +584,7 @@ def test_verify_vault_failure_includes_region(monkeypatch, tmp_path: Path):
         lambda self: True,
     )
     monkeypatch.setattr(
-        "envdrift.integrations.dotenvx.DotenvxWrapper.decrypt",
+        "envdrift.integrations.dotenvx.DotenvxWrapper.check_decryption",
         lambda *_, **__: (_ for _ in ()).throw(DotenvxError("bad key")),
     )
 
@@ -610,7 +613,7 @@ def test_verify_vault_secret_not_found(monkeypatch, tmp_path: Path):
     from envdrift.vault.base import SecretNotFoundError
 
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     class MissingVault:
         # Mirrors AWSSecretsManagerClient: the region the client was
@@ -653,7 +656,7 @@ def test_verify_vault_not_found_names_explicit_region(monkeypatch, tmp_path: Pat
     from envdrift.vault.base import SecretNotFoundError
 
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     class MissingVault:
         def __init__(self, region: str | None = None) -> None:
@@ -695,7 +698,7 @@ def test_verify_vault_not_found_region_comes_from_client(monkeypatch, tmp_path: 
     from envdrift.vault.base import SecretNotFoundError
 
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     class MissingVault:
         # Deliberately reports a region that differs from both the CLI arg
@@ -734,7 +737,7 @@ def test_verify_vault_vault_error(monkeypatch, tmp_path: Path):
     from envdrift.vault.base import VaultError
 
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     class BrokenVault:
         def ensure_authenticated(self) -> None:
@@ -765,7 +768,7 @@ def test_verify_vault_vault_error(monkeypatch, tmp_path: Path):
 def test_verify_vault_import_error(monkeypatch, tmp_path: Path):
     """An ImportError from the vault layer is handled (456-458)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     def _raise(*_a, **_k):
         raise ImportError("missing sdk")
@@ -792,7 +795,7 @@ def test_verify_vault_import_error(monkeypatch, tmp_path: Path):
 def test_verify_vault_unexpected_error(monkeypatch, tmp_path: Path):
     """An unexpected exception is logged and returns False (459-465)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     def _raise(*_a, **_k):
         raise RuntimeError("kaboom")
@@ -824,7 +827,7 @@ def test_verify_vault_unexpected_error(monkeypatch, tmp_path: Path):
 def test_decrypt_verify_vault_azure_requires_url(monkeypatch, tmp_path: Path):
     """Azure verify-vault without --vault-url exits 1 (604-605)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     _no_hook_errors(monkeypatch)
     monkeypatch.setattr(f"{ENC_MOD}._load_encryption_config", lambda: (EnvdriftConfig(), None))
@@ -851,7 +854,7 @@ def test_decrypt_verify_vault_azure_requires_url(monkeypatch, tmp_path: Path):
 def test_decrypt_verify_vault_failure_exits_nonzero(monkeypatch, tmp_path: Path):
     """When vault verification fails, decrypt exits 1 (line 621)."""
     env_file = tmp_path / ".env.production"
-    env_file.write_text("SECRET=encrypted")
+    env_file.write_text("SECRET=encrypted:abc")
 
     _no_hook_errors(monkeypatch)
     monkeypatch.setattr(f"{ENC_MOD}._load_encryption_config", lambda: (EnvdriftConfig(), None))

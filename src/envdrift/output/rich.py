@@ -366,7 +366,7 @@ def print_service_sync_status(result: ServiceSyncResult) -> None:
     Parameters:
         result (ServiceSyncResult): Result of syncing a single service.
     """
-    from envdrift.sync.result import DecryptionTestResult, SyncAction
+    from envdrift.sync.result import SyncAction
 
     # Determine status icon and color
     if result.action == SyncAction.CREATED:
@@ -408,21 +408,71 @@ def print_service_sync_status(result: ServiceSyncResult) -> None:
     if result.backup_path:
         console.print(styled_text("    [dim]Backup: {}[/dim]", result.backup_path))
 
-    # Show decryption test result
-    if result.decryption_result is not None:
-        if result.decryption_result == DecryptionTestResult.PASSED:
-            console.print("    [green]Decryption: PASSED[/green]")
-        elif result.decryption_result == DecryptionTestResult.FAILED:
-            console.print("    [red]Decryption: FAILED[/red]")
-        else:
-            console.print("    [dim]Decryption: skipped (no encrypted file)[/dim]")
+    _print_decryption_status(result)
+    _print_schema_status(result)
 
-    # Show schema validation result
-    if result.schema_valid is not None:
-        if result.schema_valid:
-            console.print("    [green]Schema: valid[/green]")
-        else:
-            console.print("    [red]Schema: invalid[/red]")
+
+def _print_decryption_status(result: ServiceSyncResult) -> None:
+    """Print a service's ``--check-decryption`` result, when it was tested."""
+    from envdrift.sync.result import DecryptionTestResult
+
+    if result.decryption_result is None:
+        return
+    if result.decryption_result == DecryptionTestResult.PASSED:
+        console.print("    [green]Decryption: PASSED[/green]")
+    elif result.decryption_result == DecryptionTestResult.FAILED:
+        console.print("    [red]Decryption: FAILED[/red]")
+    else:
+        console.print("    [dim]Decryption: skipped (no encrypted file)[/dim]")
+
+
+def _print_schema_status(result: ServiceSyncResult) -> None:
+    """Print a service's ``--validate-schema`` result: nothing validated is never valid (#958)."""
+    if result.schema_valid is True:
+        console.print("    [green]Schema: valid[/green]")
+    elif result.schema_valid is False:
+        console.print("    [red]Schema: invalid[/red]")
+    elif result.schema_skip_reason:
+        console.print(
+            styled_text(
+                "    [yellow]Schema: not validated ({})[/yellow]", result.schema_skip_reason
+            )
+        )
+
+
+def _decryption_summary_lines(result: SyncResult) -> list[str]:
+    """The summary panel's lines for the decryption tests, when any ran."""
+    if result.decryption_tested == 0:
+        return []
+    lines = [
+        "",
+        "[bold]Decryption Tests:[/bold]",
+        f"  [green]Passed:[/green] {result.decryption_passed}",
+        f"  [red]Failed:[/red] {result.decryption_failed}",
+    ]
+    skipped = result.decryption_tested - result.decryption_passed - result.decryption_failed
+    if skipped > 0:
+        lines.append(f"  [dim]Skipped:[/dim] {skipped}")
+    return lines
+
+
+def _schema_summary_lines(result: SyncResult) -> list[str]:
+    """The summary panel's lines for schema validation, when it ran for any service.
+
+    A failed validation fails the run (#944), and a file that was not validated
+    is counted apart from the valid ones (#958).
+    """
+    if result.schema_validated == 0 and result.schema_skipped == 0:
+        return []
+    lines = [
+        "",
+        "[bold]Schema Validation:[/bold]",
+        f"  [green]Valid:[/green] {result.schema_passed}",
+        f"  [red]Invalid:[/red] {result.schema_failed}",
+    ]
+    if result.schema_skipped > 0:
+        lines.append(f"  [yellow]Not validated:[/yellow] {result.schema_skipped}")
+    return lines
 
 
 def print_sync_result(result: SyncResult) -> None:
@@ -447,16 +497,8 @@ def print_sync_result(result: SyncResult) -> None:
     if result.ephemeral_count:
         lines.append(f"[cyan]Ephemeral:[/cyan] {result.ephemeral_count} (not stored locally)")
     lines.append(f"[red]Errors:[/red] {result.error_count}")
-
-    # Add decryption stats if any were tested
-    if result.decryption_tested > 0:
-        lines.append("")
-        lines.append("[bold]Decryption Tests:[/bold]")
-        lines.append(f"  [green]Passed:[/green] {result.decryption_passed}")
-        lines.append(f"  [red]Failed:[/red] {result.decryption_failed}")
-        skipped = result.decryption_tested - result.decryption_passed - result.decryption_failed
-        if skipped > 0:
-            lines.append(f"  [dim]Skipped:[/dim] {skipped}")
+    lines += _decryption_summary_lines(result)
+    lines += _schema_summary_lines(result)
 
     console.print(Panel("\n".join(lines), title="Sync Summary"))
 

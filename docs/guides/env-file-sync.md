@@ -376,8 +376,8 @@ adopted — the mapping is skipped rather than synced under the wrong key. Compa
 files (`.example`, `.sample`, `.template`, `.keys`) are never picked. Set
 `env_file` only for a name
 that matches none of these conventions. `environment` remains the source of truth
-for key names, so these files still use keys like `DOTENV_PRIVATE_KEY_PRODUCTION`
-and `DOTENV_PRIVATE_KEY_STAGING`.
+for key names, so these files, a plain `.env` included, still use keys like
+`DOTENV_PRIVATE_KEY_PRODUCTION` and `DOTENV_PRIVATE_KEY_STAGING`.
 The installed git hook and `guard --staged` read these mappings and block
 plaintext custom env files before commit. The background agent also adds mapped
 `env_file` names to its watch patterns when project `[guardian]` is enabled; the
@@ -404,6 +404,9 @@ With ephemeral keys, `pull` fetches the key, passes it via `DOTENV_PRIVATE_KEY_*
 decrypts in place, and writes no key file. Ephemeral services render with their
 own `*` status row (`ephemeral (key not stored locally)`) and an `Ephemeral:`
 line in the sync summary — they are successes, not errors.
+`sync --check-decryption` tests an ephemeral mapping too, with the key it
+fetched, passed to dotenvx the same way: a file the vault key cannot decrypt
+fails the check (and `--ci`), and the key is still never written to disk.
 
 !!! warning
     In ephemeral mode there is no local fallback — if the vault is unavailable,
@@ -526,6 +529,10 @@ Exit `0` if the vault key can decrypt the file, `1` if it can't — with repair 
    `-c <resolved-config>` when a TOML config was discovered, and appends
    `--vault-url` / `--region` / `--project-id` when you passed them)
 3. `envdrift encrypt .env.production`
+
+A file with no encrypted value (plaintext, or decrypted locally) gives the vault
+key nothing to decrypt, so the check exits `1` and says the key could not be
+verified, rather than reporting the keys in sync.
 
 See [`decrypt`](../cli/decrypt.md) for the full verify-vault behavior.
 

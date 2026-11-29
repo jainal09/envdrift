@@ -73,6 +73,8 @@ _LINE_RE = re.compile(
     + _EOL
 )
 _SURROUNDING_QUOTES_RE = re.compile(_BOL + r"(['\"`])([\s\S]*)\1" + _EOL)
+# A line end in text with "\n" line ends, as ``_BOL`` and ``_EOL`` read one.
+_LINE_END_RE = re.compile(r"[\n\u2028\u2029]")
 # A value that is one token in a single pair of the quotes dotenvx reads.
 _QUOTED_TOKEN_RE = re.compile(r"(['\"`])[\s\S]*\1")
 
@@ -231,7 +233,73 @@ def has_encrypted_values(text: str) -> bool:
     )
 
 
-def comment_cut_names(text: str) -> list[str]:
+# A name as dotenvx reads it before a line's ``=``: an optional ``export``, then ASCII letters,
+# digits, ``_``, ``.`` and ``-`` only, as in ``_LINE_RE``.
+_READABLE_NAME_RE = re.compile(_S + "*(?:export" + _S + "+)?[A-Za-z0-9_.-]+" + _S + "*")
+
+
+def dotenvx_reads_name(name: str) -> bool:
+    """Return True if dotenvx reads ``name``, the text before a line's ``=``, as a name.
+
+    dotenvx skips a line whose name holds any other character, such as ``CAFÉ=x`` or
+    ``MY KEY=x``: it neither loads nor encrypts the value (#1051).
+    """
+    return _READABLE_NAME_RE.fullmatch(name) is not None
+
+
+def colon_assignments(text: str) -> list[tuple[str, str]]:
+    """Return each ``KEY: value`` assignment dotenvx reads in ``text``, as its name and value.
+
+    dotenvx loads such a line as it loads ``KEY=value``, but its encrypt rewrites only
+    ``KEY=value`` lines, so the value stays plaintext (#1050). python-dotenv, which
+    envdrift's parser follows, does not load it at all. The value is the one dotenvx stores.
+    """
+    flat = re.sub(r"\r\n?", "\n", text)
+    return [
+        (match.group(1), _clean_value(match.group(2)))
+        for match in _LINE_RE.finditer(flat)
+        if flat[match.end(1)] == ":"
+    ]
+
+
+@dataclass(frozen=True)
+class WrittenAssignment:
+    """One assignment dotenvx reads, with its value as written.
+
+    ``value`` runs from the value's first character to the end of the line it ends on, so
+    it keeps its quotes and any ``#`` text after it, as a ``KEY=value`` line shows them.
+    """
+
+    name: str
+    value: str
+    colon: bool  # written as ``KEY: value``
+    split: bool  # the value starts on a later line than the name
+
+
+def written_assignments(text: str) -> list[WrittenAssignment]:
+    """Return each assignment with a value that dotenvx reads in ``text``, in file order.
+
+    A check that reads one line at a time misreads two kinds: a ``KEY: value`` line, which
+    python-dotenv does not load (#1050), and a value on a later line than its name, which
+    dotenvx reads because the whitespace around its ``=``, or after its ``:``, can hold a
+    line break, as in ``DB_PASSWORD:`` or ``KEY`` with the value on the next line.
+    """
+    flat = re.sub(r"\r\n?", "\n", text)
+    found: list[WrittenAssignment] = []
+    for match in _LINE_RE.finditer(flat):
+        raw = match.group(2)
+        if raw is None:
+            continue
+        start = match.start(2) + len(raw) - len(raw.lstrip(_JS_SPACE_CHARS))
+        line_end = _LINE_END_RE.search(flat, match.end(2))
+        value = flat[start : line_end.start() if line_end else len(flat)].rstrip(_JS_SPACE_CHARS)
+        colon = flat[match.end(1)] == ":"
+        split = _LINE_END_RE.search(flat, match.end(1), start) is not None
+        found.append(WrittenAssignment(match.group(1), value, colon, split))
+    return found
+
+
+def comment_cut_names(text: str, *, colon_only: bool = False) -> list[str]:
     """Return the names whose unquoted value dotenvx ends at a ``#`` touching it (#947).
 
     dotenvx ends an unquoted value at its first ``#`` and reads the rest of the line
@@ -240,10 +308,16 @@ def comment_cut_names(text: str) -> list[str]:
     holds ``hunter2#Spring``: dotenvx would encrypt ``hunter2`` and leave ``#Spring``
     in the file as plaintext. A ``#`` right after ``=`` (``COLOR=#FF0000``) makes the
     whole value a comment to dotenvx. Inside quotes a ``#`` is value text to both.
+
+    With ``colon_only``, only ``KEY: value`` lines count, so a ``KEY=value`` line under
+    the same name does not: dotenvx stores such a value up to the ``#`` (what
+    ``colon_assignments`` returns), and the rest of the line stays plaintext.
     """
     flat = re.sub(r"\r\n?", "\n", text)
     names: list[str] = []
     for match in _LINE_RE.finditer(flat):
+        if colon_only and flat[match.end(1)] != ":":
+            continue
         if _cut_at_a_hash(flat, match) and match.group(1) not in names:
             names.append(match.group(1))
     return names
@@ -297,17 +371,26 @@ def ciphertext_values(text: str) -> list[CiphertextValue]:
 
 
 def multiline_value_spans(text: str) -> list[tuple[int, int]]:
-    """The ``(start, end)`` of each value of ``text`` that holds a line break (#1048).
+    """The ``(start, end)`` of each assignment of ``text`` whose value runs past its name's line.
 
     A quoted value can span lines, and dotenvx reads a line inside one, such as
-    ``TOKEN=hello``, as part of the value, never as an assignment of its own. The
-    positions are those of the value, quotes included, in ``text``.
+    ``TOKEN=hello``, as part of the value, never as an assignment of its own (#1048). A
+    value can also start on a later line than its name: the whitespace around dotenvx's
+    ``=``, or after its ``:``, can hold a line break, so it reads ``DB_PASSWORD:`` and the
+    line after it, or ``KEY`` and an ``=value`` line after it, as one assignment (#1050).
+    Each span runs from the end of the name to the end of the value, quotes included, so
+    every line of the value after the name's own line starts inside it. ``text`` is read
+    with ``\\n`` line ends, as dotenvx reads it: with ``\\r\\n`` ones, a colon would take
+    the ``\\r`` alone and miss the value on the next line. The positions are in ``text``.
     """
+    flat = text.replace("\r\n", "\n")
+    # Where ``flat`` holds a "\n" that was "\r\n": a position after it is one further in ``text``.
+    joined = [match.start() - index for index, match in enumerate(re.finditer("\r\n", text))]
     spans: list[tuple[int, int]] = []
-    for match in _LINE_RE.finditer(text):
-        value = match.group(2)
-        if value is not None and any(eol in value for eol in "\n\r\u2028\u2029"):
-            spans.append((match.start(2), match.end(2)))
+    for match in _LINE_RE.finditer(flat):
+        start, end = match.end(1), match.end(2)
+        if match.group(2) is not None and any(eol in flat[start:end] for eol in "\n\r\u2028\u2029"):
+            spans.append((start + bisect_left(joined, start), end + bisect_left(joined, end)))
     return spans
 
 
