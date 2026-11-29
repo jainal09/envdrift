@@ -11,6 +11,10 @@ per folder, and none was ignored.
 
 Every test runs the real ``envdrift`` CLI, the real dotenvx binary and real git,
 and asks git itself whether the key files are ignored.
+
+The combined file gets the same check (#1029): ``pull --merge`` writes the decrypted
+secrets into it, and a ``!`` rule that re-included it went unnoticed, so ``git add .``
+staged the plaintext.
 """
 
 from __future__ import annotations
@@ -294,6 +298,85 @@ def test_git_failing_to_answer_stops_the_command(
     assert "re-includes" not in out, out
     assert "stopped before it encrypted or decrypted any partial-encryption file" in out, out
     _assert_stopped_before_dotenvx(git_repo)
+
+
+@_EACH_COMMAND
+def test_a_rule_that_re_includes_the_combined_file_stops_the_command(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str], args: list[str]
+) -> None:
+    """Fail closed for the combined file too (#1029): it holds the decrypted secrets
+    after ``pull --merge``, and git would stage it."""
+    _write_command_config(git_repo, args)
+    (git_repo / "config" / ".gitignore").write_text("!.env.production\n", encoding="utf-8")
+
+    result = _run_envdrift(
+        args,
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    out = _flat(result)
+    assert result.returncode == 1, out
+    assert (
+        "git does not ignore config/.env.production, the combined file that `pull --merge` "
+        "writes the decrypted secrets into, so `git add .` would stage it." in out
+    ), out
+    assert "git does not ignore config/.env.keys" not in out, out
+    assert "stopped before it encrypted or decrypted any partial-encryption file" in out, out
+    _assert_stopped_before_dotenvx(git_repo)
+    assert not (git_repo / "config" / ".env.production").exists()
+
+
+@pytest.mark.parametrize("exposure", ["re-included", "tracked"])
+def test_pull_merge_writes_no_plaintext_into_a_combined_file_git_would_stage(
+    git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str], exposure: str
+) -> None:
+    """The issue's case: after a push, the combined file holds ciphertext. A ``!`` rule,
+    or a commit of it, lets git stage it, and ``pull --merge`` wrote the decrypted secret
+    into it with exit 0. It now stops with the file unchanged."""
+    _write_command_config(git_repo, ["pull"])
+    push = _run_envdrift(
+        ["push"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+    assert push.returncode == 0, _flat(push)
+    combined = git_repo / "config" / ".env.production"
+    secret = git_repo / "config" / ".env.production.secret"
+    pushed = (combined.read_bytes(), secret.read_bytes())
+    assert _JWT_VALUE.encode() not in pushed[0]
+    if exposure == "tracked":
+        _git(git_repo, "add", "-f", "config/.env.production")
+        _git(
+            git_repo,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "combined file",
+        )
+    else:
+        (git_repo / "config" / ".gitignore").write_text("!.env.production\n", encoding="utf-8")
+
+    result = _run_envdrift(
+        ["pull", "--skip-sync", "--merge"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    out = _flat(result)
+    assert result.returncode == 1, out
+    assert "git does not ignore config/.env.production" in out, out
+    assert (combined.read_bytes(), secret.read_bytes()) == pushed
+    assert _JWT_VALUE.encode() not in combined.read_bytes()
 
 
 @pytest.mark.parametrize("submodule_first", [False, True], ids=["main-first", "submodule-first"])

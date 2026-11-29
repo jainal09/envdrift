@@ -56,7 +56,11 @@ a file it already tracks: then the key is in the repository, and the message say
 encrypted or decrypted. The check fails closed: when git cannot answer
 for a key file in a repository (git fails, times out or is not installed), `push`
 exits 1 the same way, with `git could not say whether it ignores <key file> (<why>), ...`.
-`pull-partial` and `pull --merge` make the same check. `push --check` changes nothing, so it
+Each combined file gets the same check, since `pull --merge` writes the decrypted secrets
+into it: when a rule re-includes it, git tracks it, or git cannot say, `push` exits 1 with
+`` git does not ignore <combined file>, the combined file that `pull --merge` writes the
+decrypted secrets into, ... `` (or `git could not say ...`), and nothing is encrypted.
+`pull-partial` and `pull --merge` make the same checks. `push --check` changes nothing, so it
 writes no entries and makes no such check.
 
 This command requires partial encryption to be configured in `envdrift.toml`.
