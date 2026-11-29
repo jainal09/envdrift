@@ -167,6 +167,24 @@ def _protect_private_keys(env_file: Path) -> None:
         )
 
 
+def _protect_private_keys_or_exit(env_file: Path) -> None:
+    """``_protect_private_keys`` after an encryption, exiting 1 when it cannot be done.
+
+    The key is on disk by then. A ``.gitignore`` that cannot be read or written raised a
+    traceback that named neither the key nor the risk, and `git add .` staged the key
+    (#1030): the error now names the key file.
+    """
+    try:
+        _protect_private_keys(env_file)
+    except (OSError, UnicodeError) as exc:
+        keys_file = env_file.parent / ".env.keys"
+        print_error(
+            f"Could not add {keys_file} to .gitignore ({exc}), so `git add .` would stage "
+            "the private key it holds: add it to .gitignore yourself and never commit it."
+        )
+        raise typer.Exit(code=1) from None
+
+
 def _report_not_installed(encryption_backend) -> None:
     """Print the not-installed error, surfacing any auto-install failure cause.
 
@@ -389,7 +407,7 @@ def _encrypt_one_file(
         # Honest no-op (e.g. already encrypted): surface the backend's
         # message instead of an unconditional "Encrypted" banner (#475).
         print_warning(result.message)
-    _protect_private_keys(env_file)
+    _protect_private_keys_or_exit(env_file)
 
 
 def _encrypt_files(

@@ -187,16 +187,36 @@ def test_failed_encrypt_still_gitignores_the_key_it_wrote(
 def test_a_gitignore_it_cannot_read_does_not_hide_the_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A .gitignore that is not UTF-8 raised from the failure path, in place of its exit (#950).
+    """A .gitignore that cannot be read raised from the failure path, in place of its exit (#950).
 
     The failure is reported and exits 1 all the same, with a warning that the key file
-    may be staged.
+    may be staged. (A .gitignore that is not UTF-8 raised this way too, until #1030: it
+    is read as bytes now, and the key is gitignored.)
     """
     from envdrift.cli_commands import encryption
 
     printed: list[str] = []
     monkeypatch.setattr(encryption, "print_error", printed.append)
     monkeypatch.setattr(encryption, "print_warning", printed.append)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".gitignore").mkdir()  # cannot be read as a file
+    env_file = tmp_path / ".env"
+    env_file.write_text("API_KEY=x\n", encoding="utf-8")
+
+    with pytest.raises(typer.Exit) as exc:
+        _encrypt_one_file(env_file, _FailingBackend(), {}, smart_enabled=False)  # type: ignore[arg-type]
+
+    assert exc.value.exit_code == 1
+    assert printed[0] == "did not take effect"
+    assert printed[1].startswith("Could not add .env.keys to .gitignore")
+
+
+@_requires_git
+def test_a_failed_encrypt_gitignores_the_key_in_a_gitignore_that_is_not_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure path gitignores the key it wrote, a Latin-1 comment or not (#1030)."""
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".gitignore").write_bytes(b"caf\xe9\n")  # Latin-1, not UTF-8
@@ -207,5 +227,41 @@ def test_a_gitignore_it_cannot_read_does_not_hide_the_failure(
         _encrypt_one_file(env_file, _FailingBackend(), {}, smart_enabled=False)  # type: ignore[arg-type]
 
     assert exc.value.exit_code == 1
-    assert printed[0] == "did not take effect"
-    assert printed[1].startswith("Could not add .env.keys to .gitignore")
+    assert (tmp_path / ".gitignore").read_bytes() == b"caf\xe9\n.env.keys\n"
+
+
+class _EncryptingBackend:
+    """A backend whose encryption succeeded and wrote a new key."""
+
+    name = "dotenvx"
+
+    def encrypt(self, env_file: Path, **_kwargs: object) -> EncryptionResult:
+        (env_file.parent / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n", encoding="utf-8")
+        return EncryptionResult(success=True, message="", file_path=env_file, changed=True)
+
+
+@_requires_git
+def test_a_gitignore_it_cannot_write_after_a_success_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key is on disk: the error names it instead of a traceback (#1030)."""
+    from envdrift.cli_commands import encryption
+
+    errors: list[str] = []
+    monkeypatch.setattr(encryption, "print_error", errors.append)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".gitignore").mkdir()
+    env_file = tmp_path / ".env"
+    env_file.write_text("API_KEY=x\n", encoding="utf-8")
+
+    with pytest.raises(typer.Exit) as exc:
+        _encrypt_one_file(env_file, _EncryptingBackend(), {}, smart_enabled=False)  # type: ignore[arg-type]
+
+    assert exc.value.exit_code == 1
+    assert len(errors) == 1
+    assert errors[0].startswith(f"Could not add {tmp_path / '.env.keys'} to .gitignore (")
+    assert errors[0].endswith(
+        "so `git add .` would stage the private key it holds: add it to .gitignore "
+        "yourself and never commit it."
+    )

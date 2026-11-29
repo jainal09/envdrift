@@ -76,7 +76,11 @@ exit code (dotenvx can exit `0` without encrypting):
   reads it.
 - **Gitignores the key file on failure too.** `.env.keys` is added to `.gitignore`
   after a run that fails its outcome check as well, since dotenvx may already have
-  written a new private key to it.
+  written a new private key to it. A `.gitignore` that is not UTF-8 (a Latin-1 comment,
+  say), which git reads without complaint, is extended as it is, byte for byte. When
+  `.gitignore` cannot be read or written, `encrypt` exits 1 with
+  `` Could not add <dir>/.env.keys to .gitignore (<why>), so `git add .` would stage the
+  private key it holds ``: the key is on disk by then, so add it to `.gitignore` yourself.
 - **Refuses a value dotenvx would cut at a `#`.** dotenvx ends an unquoted value at its
   first `#` and keeps the rest of the line as a comment, while python-dotenv (and so
   envdrift) starts a comment only at a `#` after whitespace. `DB_PASSWORD=hunter2#Spring2024!`

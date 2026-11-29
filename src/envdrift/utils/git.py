@@ -650,16 +650,14 @@ def _nearest_folder(resolved: Path) -> Path | None:
 def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
     """Add each path in ``path_list`` that git does not ignore yet to ``git_root``'s .gitignore.
 
-    Returns the entries added, as written there.
+    Returns the entries added, as written there. The file is read and extended as bytes,
+    as ``_append_gitignore_entry`` does: git reads a ``.gitignore`` that is not UTF-8 (a
+    Latin-1 comment, say) without complaint, and decoding it as UTF-8 raised after dotenvx
+    had written the private key, which then stayed stageable (#1030).
     """
     gitignore_path = git_root / ".gitignore"
-    content = ""
-    existing_lines: list[str] = []
-    if gitignore_path.exists():
-        content = gitignore_path.read_text(encoding="utf-8")
-        existing_lines = content.splitlines()
-
-    existing = {line.strip() for line in existing_lines if line.strip()}
+    content = gitignore_path.read_bytes() if gitignore_path.exists() else b""
+    existing = {line.strip() for line in content.splitlines() if line.strip()}
     new_entries: list[str] = []
 
     for path in path_list:
@@ -673,26 +671,32 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
         entry = gitignore_escape(relative_path.as_posix())
         # Compared stripped, as the lines are: an escaped trailing space must not
         # make every run append the entry again.
-        if entry.strip() not in existing:
+        line = _entry_bytes(entry).strip()
+        if line not in existing:
             new_entries.append(entry)
-            existing.add(entry.strip())
+            existing.add(line)
 
     if new_entries:
         _append_lines(gitignore_path, content, new_entries)
     return new_entries
 
 
-def _append_lines(gitignore_path: Path, content: str, lines: list[str]) -> None:
-    """Append ``lines`` to ``gitignore_path``, whose text is ``content``, one per line.
+def _entry_bytes(entry: str) -> bytes:
+    """``entry`` as the bytes of a ``.gitignore`` line: UTF-8, a raw filename byte as it is."""
+    return entry.encode("utf-8", errors="surrogateescape")
+
+
+def _append_lines(gitignore_path: Path, content: bytes, lines: list[str]) -> None:
+    """Append ``lines`` to ``gitignore_path``, whose bytes are ``content``, one per line.
 
     A line break goes first when ``content`` does not end with one, so the first line is
     not glued to the last line already there.
     """
-    with gitignore_path.open("a", encoding="utf-8") as handle:
-        if content and not content.endswith("\n"):
-            handle.write("\n")
+    with gitignore_path.open("ab") as handle:
+        if content and not content.endswith(b"\n"):
+            handle.write(b"\n")
         for line in lines:
-            handle.write(f"{line}\n")
+            handle.write(_entry_bytes(line) + b"\n")
 
 
 def gitignore_escape(name: str) -> str:
