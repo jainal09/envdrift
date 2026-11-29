@@ -260,7 +260,7 @@ def colon_assignments(text: str) -> list[tuple[str, str]]:
     ]
 
 
-def comment_cut_names(text: str) -> list[str]:
+def comment_cut_names(text: str, *, colon_only: bool = False) -> list[str]:
     """Return the names whose unquoted value dotenvx ends at a ``#`` touching it (#947).
 
     dotenvx ends an unquoted value at its first ``#`` and reads the rest of the line
@@ -269,28 +269,19 @@ def comment_cut_names(text: str) -> list[str]:
     holds ``hunter2#Spring``: dotenvx would encrypt ``hunter2`` and leave ``#Spring``
     in the file as plaintext. A ``#`` right after ``=`` (``COLOR=#FF0000``) makes the
     whole value a comment to dotenvx. Inside quotes a ``#`` is value text to both.
+
+    With ``colon_only``, only ``KEY: value`` lines count, so a ``KEY=value`` line under
+    the same name does not: dotenvx stores such a value up to the ``#`` (what
+    ``colon_assignments`` returns), and the rest of the line stays plaintext.
     """
     flat = re.sub(r"\r\n?", "\n", text)
     names: list[str] = []
     for match in _LINE_RE.finditer(flat):
+        if colon_only and flat[match.end(1)] != ":":
+            continue
         if _cut_at_a_hash(flat, match) and match.group(1) not in names:
             names.append(match.group(1))
     return names
-
-
-def colon_comment_cut_names(text: str) -> list[str]:
-    """Return the ``KEY: value`` names whose unquoted value dotenvx cuts at a ``#`` (#947).
-
-    ``comment_cut_names`` for the colon form alone, so a ``KEY=value`` line under the same
-    name does not count. dotenvx stores the value up to the ``#`` (``colon_assignments``
-    returns that much), and the rest of the line stays in the file as plaintext.
-    """
-    flat = re.sub(r"\r\n?", "\n", text)
-    return [
-        match.group(1)
-        for match in _LINE_RE.finditer(flat)
-        if flat[match.end(1)] == ":" and _cut_at_a_hash(flat, match)
-    ]
 
 
 def _cut_at_a_hash(flat: str, match: re.Match[str]) -> bool:

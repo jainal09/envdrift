@@ -17,7 +17,7 @@ from envdrift.core.parser import EncryptionStatus, EnvFile, EnvParser, strip_bac
 from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
-from envdrift.integrations.dotenvx_keys import colon_assignments, colon_comment_cut_names
+from envdrift.integrations.dotenvx_keys import colon_assignments, comment_cut_names
 
 if TYPE_CHECKING:
     pass
@@ -52,7 +52,7 @@ def _colon_variables(text: str) -> Iterator[tuple[str, str, bool]]:
     key and SOPS metadata are skipped, as ``analyze`` skips them among the parsed
     variables, for the same reasons.
     """
-    cut = set(colon_comment_cut_names(text))
+    cut = set(comment_cut_names(text, colon_only=True))
     for name, value in colon_assignments(text):
         if not (is_dotenvx_public_key_var(name) or _is_sops_metadata_key(name)):
             yield name, value, name in cut
