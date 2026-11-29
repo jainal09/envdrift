@@ -270,7 +270,7 @@ def test_sync_check_decryption_never_runs_a_command_an_encrypted_value_holds(
     vault_key, _ = DOTENVX_KEY_PAIRS[0]
     project.store(f"{PRODUCTION}={vault_key}")
     marker = project.root / "MARKER"
-    _encrypt(project.svc, 0, f"PLAIN=$(touch {marker})\n")
+    _encrypt(project.svc, 0, f"PLAIN=$(echo x > {marker})\n")
     assert not marker.exists()
 
     code, out = project.run("sync", "--verify", "--check-decryption", "--ci")

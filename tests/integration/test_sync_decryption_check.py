@@ -18,6 +18,7 @@ from tests.helpers import DOTENVX_KEY_PAIRS
 from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.engine import SyncEngine, SyncMode
 from envdrift.sync.result import DecryptionTestResult
+from envdrift.vault.base import SecretValue
 
 pytestmark = [
     pytest.mark.integration,
@@ -85,7 +86,7 @@ def test_sync_decryption_check_never_runs_a_command_a_value_holds(tmp_path: Path
     folder.mkdir()
     env_file = folder / ".env.production"
     env_file.write_text(
-        f'DOTENV_PUBLIC_KEY_PRODUCTION="{public}"\nCMD=$(touch {encrypted_marker})\n'
+        f'DOTENV_PUBLIC_KEY_PRODUCTION="{public}"\nCMD=$(echo x > {encrypted_marker})\n'
     )
     (folder / ".env.keys").write_text(f"{PRODUCTION}={key}\n")
     dotenvx = shutil.which("dotenvx") or "dotenvx"
@@ -97,9 +98,9 @@ def test_sync_decryption_check_never_runs_a_command_a_value_holds(tmp_path: Path
         timeout=60,
     )
     assert encrypted.returncode == 0, encrypted.stderr
-    assert "encrypted:" in env_file.read_text() and "touch" not in env_file.read_text()
+    assert "encrypted:" in env_file.read_text() and "echo x" not in env_file.read_text()
     with env_file.open("a") as file:
-        file.write(f"LATER=$(touch {plain_marker})\n")
+        file.write(f"LATER=$(echo x > {plain_marker})\n")
     before = env_file.read_bytes()
     mapping = ServiceMapping(secret_name="k", folder_path=folder, environment="production")
     engine = SyncEngine(
@@ -110,3 +111,51 @@ def test_sync_decryption_check_never_runs_a_command_a_value_holds(tmp_path: Path
     assert not encrypted_marker.exists()
     assert not plain_marker.exists()
     assert env_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("which_key", "verdict"),
+    [(0, DecryptionTestResult.PASSED), (1, DecryptionTestResult.FAILED)],
+    ids=["its-key-passes", "another-key-fails"],
+)
+def test_an_ephemeral_plain_env_mapping_is_tested_with_the_vault_key(
+    tmp_path: Path, which_key: int, verdict: DecryptionTestResult
+) -> None:
+    """A plain ``.env`` names its key bare, yet the vault key decrypts it (#968, #1015).
+
+    The check hands dotenvx the vault key as ``DOTENV_PRIVATE_KEY_PRODUCTION``, the name
+    the mapping's environment gives it, while dotenvx encrypted this file under a bare
+    ``DOTENV_PUBLIC_KEY``. dotenvx 2.x reads any ``DOTENV_PRIVATE_KEY*`` variable, so the
+    file's own key passes, and a key from another pair fails.
+    """
+    key, public = DOTENVX_KEY_PAIRS[0]
+    env_file = tmp_path / ".env"
+    env_file.write_text(f'DOTENV_PUBLIC_KEY="{public}"\nSECRET=hello\n')
+    keys_file = tmp_path / ".env.keys"
+    keys_file.write_text(f"DOTENV_PRIVATE_KEY={key}\n")
+    dotenvx = shutil.which("dotenvx") or "dotenvx"
+    encrypted = subprocess.run(
+        [dotenvx, "encrypt", "-f", env_file.name],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert encrypted.returncode == 0, encrypted.stderr
+    assert "SECRET=encrypted:" in env_file.read_text()
+    keys_file.unlink()  # an ephemeral mapping keeps no keys file
+    vault = MagicMock()
+    vault.get_secret.return_value = SecretValue(
+        name="k", value=f"{PRODUCTION}={DOTENVX_KEY_PAIRS[which_key][0]}"
+    )
+    mapping = ServiceMapping(secret_name="k", folder_path=tmp_path, environment="production")
+    engine = SyncEngine(
+        config=SyncConfig(mappings=[mapping], ephemeral_keys=True),
+        vault_client=vault,
+        mode=SyncMode(check_decryption=True),
+    )
+
+    (service,) = engine.sync_all().services
+
+    assert service.decryption_result == verdict
+    assert not keys_file.exists()
