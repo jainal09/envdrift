@@ -561,7 +561,11 @@ def test_a_class_may_have_a_name_the_module_evaluates(
     assert settings.model_dump() == {"PORT": 8080, "API_TOKEN": _STRIPE_LIVE}
 
 
-@pytest.mark.xfail(strict=False, reason="init checks a class name with field-name rules (#1095)")
+@pytest.mark.xfail(
+    strict=False,
+    raises=AssertionError,
+    reason="init checks a class name with field-name rules (#1095)",
+)
 @pytest.mark.parametrize("class_name", ["schema", "model_x", "_Settings"])
 def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_name: str) -> None:
     """#1095: a leading ``_`` or a pydantic attribute name is refused for a field only.
