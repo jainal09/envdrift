@@ -47,11 +47,22 @@ Type validation mirrors what the real app does at startup:
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- Field and model validators run against the assembled settings values. A model-level
-  rejection appears as a `Model validation` type error instead of a false pass.
-- If custom validation raises an unexpected non-validation exception, validation
-  stays crash-safe and reports only the exception type as a warning; the exception
-  message is omitted because it may contain setting values.
+- A required field whose value is encrypted would stop those same checks, so for them the
+  ciphertext stands in for the value: as the field reads it (a `SecretStr` field gets a
+  `SecretStr`), or as its raw text when the field rejects it. The model's validators then
+  run on every plaintext value, and `PORT=0` fails beside an encrypted `API_KEY`. A check
+  that reads the encrypted value sees the stand-in, so a `Model validation` error names the
+  encrypted values the ciphertext stood in for. When the validators raise anything other
+  than a validation error with a stand-in in place, or envdrift cannot build the model the
+  stand-in needs, validation fails and says the checks could not run: it never reports
+  `PASSED` for checks that did not run.
+- Field and model validators run against the assembled settings values, and so do
+  `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
+  other check. A model-level rejection appears as a `Model validation` type error instead
+  of a false pass.
+- If custom validation raises an unexpected non-validation exception, and no stand-in was
+  in place, validation stays crash-safe and reports only the exception type as a warning;
+  the exception message is omitted because it may contain setting values.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an
   `extra="forbid"` schema.
@@ -348,6 +359,7 @@ else:
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
 | Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
+| Model checks that could not run    | Error         | An encrypted value's stand-in stopped them, or none could be built |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

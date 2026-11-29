@@ -405,13 +405,18 @@ class SchemaLoader:
             has_constraints = has_constraints or field_has_constraints
 
         # A custom @field_validator / @model_validator can reject otherwise
-        # plainly-typed values, so it too requires the real validator.
+        # plainly-typed values, so it too requires the real validator. So can a
+        # pydantic v1 style @root_validator or model_post_init: a schema whose only
+        # check was one of those was never run, and passed PORT=0 (#1034).
         decorators = getattr(settings_cls, "__pydantic_decorators__", None)
         if decorators is not None and (
             getattr(decorators, "field_validators", None)
             or getattr(decorators, "model_validators", None)
             or getattr(decorators, "validators", None)
+            or getattr(decorators, "root_validators", None)
         ):
+            has_constraints = True
+        if getattr(settings_cls, "__pydantic_post_init__", None) is not None:
             has_constraints = True
 
         schema.has_constraints = has_constraints

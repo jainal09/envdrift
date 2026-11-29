@@ -108,7 +108,7 @@ class TestValidator:
 
         assert Validator()._check_type(value, int) == f"Expected integer, got '{value}'"
         assert result.type_errors == {"PORT": f"Expected integer, got '{value}'"}
-        assert _collect_constraint_values(_int_schema(), env_by_name) == ({"PORT": value}, set())
+        assert _collect_constraint_values(_int_schema(), env_by_name) == ({"PORT": value}, {})
 
     def test_type_check_still_reads_a_backtick_plaintext_value(self) -> None:
         # python-dotenv keeps the backticks, so a pydantic-settings app loads "`8080`".
@@ -122,7 +122,8 @@ class TestValidator:
         values, ciphertext_fields = _collect_constraint_values(_int_schema(), env_by_name)
 
         assert values == {}
-        assert ciphertext_fields == {"PORT"}
+        # The field, with the key the model reads it by and the ciphertext as the file holds it.
+        assert ciphertext_fields == {"PORT": ("PORT", f"`{_CIPHERTEXT}`")}
 
     def test_validate_passes_an_encrypted_int_field(self) -> None:
         env = EnvParser().parse_string(f"PORT=`{_CIPHERTEXT}`\n")

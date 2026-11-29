@@ -21,6 +21,7 @@ from envdrift.core.schema import FieldMetadata, SchemaMetadata
 
 if TYPE_CHECKING:
     from pydantic import ValidationError
+    from pydantic_settings import BaseSettings
 
 MODEL_ERROR_KEY = "__model__"
 
@@ -255,19 +256,21 @@ def _is_ciphertext(value: str) -> bool:
 
 def _collect_constraint_values(
     schema: SchemaMetadata, env_by_name: dict[str, EnvVar]
-) -> tuple[dict[str, Any], set[str]]:
+) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
     """Assemble the values dict the constraint pass feeds to the live model.
 
     Mirrors how pydantic-settings feeds the env source: raw strings for
     scalar fields, JSON-decoded values for complex fields (#472), skipping
     only ciphertext (and empties when env_ignore_empty says they're unset).
 
-    Also returns the fields skipped as ciphertext. Their plaintext is not known
-    here, so the model validates their defaults instead, and an error about a
-    default is not one about the file (``_record_constraint_errors``).
+    Also returns the fields skipped as ciphertext, each with the key the model
+    reads its value by and the ciphertext. Their plaintext is not known here: a
+    field left out is validated by its default, and an error about a default is
+    not one about the file (``_record_constraint_errors``), or it gets a stand-in
+    (``_stand_in_model``).
     """
     values: dict[str, Any] = {}
-    ciphertext_fields: set[str] = set()
+    ciphertext_fields: dict[str, tuple[str, str]] = {}
     for field_name, field_meta in schema.fields.items():
         binding = _bound_env_binding(
             field_meta,
@@ -281,7 +284,7 @@ def _collect_constraint_values(
         model_input_key = binding_name if field_meta.alias is not None else field_name
         value = env_var.value
         if _is_ciphertext(value):
-            ciphertext_fields.add(field_name)
+            ciphertext_fields[field_name] = (model_input_key, value)
             continue
         is_complex, allow_parse_failure = field_complexity(
             field_meta.field_type, field_meta.type_metadata
@@ -318,11 +321,78 @@ def _constraint_error_entry(
     return field_name, err.get("msg", "invalid value")
 
 
+def _stand_in_note(stand_ins: Collection[str]) -> str:
+    """Say which encrypted values the model saw the ciphertext of."""
+    return f"ciphertext stood in for the encrypted {', '.join(sorted(stand_ins))}"
+
+
+def _stand_in_model(
+    model_class: type[BaseSettings], field_names: Collection[str]
+) -> type[BaseSettings]:
+    """A subclass of the model in which ``field_names`` accept a stand-in for their value.
+
+    The model runs its ``mode="after"`` and ``"wrap"`` validators and ``model_post_init``
+    only once every field is valid. A field left out because its value is encrypted was
+    reported missing, so they never ran, and ``validate --ci`` passed what they reject
+    (#1034). The subclass's wrap validator runs outside every other check of those
+    fields: it keeps what the field's own validation makes of the ciphertext (a
+    ``SecretStr``, say), or the ciphertext itself when that validation rejects it, so
+    those fields never fail. Raises whatever building the subclass raises.
+    """
+    from pydantic import ValidatorFunctionWrapHandler, create_model, field_validator
+
+    def stand_in(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+        try:
+            return handler(value)
+        except Exception:  # a verdict on the ciphertext says nothing about the plaintext
+            return value
+
+    first, *rest = sorted(field_names)
+    return create_model(
+        model_class.__name__,
+        __base__=model_class,
+        __validators__={"_envdrift_stand_in": field_validator(first, *rest, mode="wrap")(stand_in)},
+    )
+
+
+def _model_with_stand_ins(
+    schema: SchemaMetadata,
+    model_class: type[BaseSettings],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    result: ValidationResult,
+) -> tuple[type[BaseSettings], set[str]]:
+    """The model the constraint pass validates with, and the fields given a stand-in.
+
+    A required field whose value is encrypted gets one when the model has checks that a
+    missing field stops (``SchemaMetadata.checks_after_fields``). When the subclass
+    cannot be built, those checks cannot run, and each such field says so as an error
+    rather than passing silently (#1034).
+    """
+    needed = (
+        {name for name in ciphertext_fields if schema.fields[name].required}
+        if schema.checks_after_fields
+        else set()
+    )
+    if not needed:
+        return model_class, set()
+    try:
+        return _stand_in_model(model_class, needed), needed
+    except Exception as exc:
+        for field_name in needed:
+            result.type_errors.setdefault(
+                field_name,
+                f"encrypted, and envdrift could not stand in for it ({type(exc).__name__}), "
+                "so the model's own validators could not run",
+            )
+        return model_class, set()
+
+
 def _record_constraint_errors(
     schema: SchemaMetadata,
     exc: ValidationError,
     result: ValidationResult,
     ciphertext_fields: Collection[str] = (),
+    stand_ins: Collection[str] = (),
 ) -> None:
     """Map a constraint-pass ValidationError onto field or model type_errors.
 
@@ -333,6 +403,9 @@ def _record_constraint_errors(
     unless the model has checks that a failed field stops
     (``SchemaMetadata.checks_after_fields``): those never ran, so the error
     stays, and says so.
+
+    A field in ``stand_ins`` was given its ciphertext as a stand-in. A model-level
+    error may then be about that stand-in rather than the file, so it names them.
     """
     alias_to_field = {
         binding_name: name
@@ -349,7 +422,9 @@ def _record_constraint_errors(
         if entry is None:
             continue
         field_name, message = entry
-        if field_name not in ciphertext_fields:
+        if field_name == MODEL_ERROR_KEY and stand_ins:
+            result.type_errors.setdefault(field_name, f"{message} ({_stand_in_note(stand_ins)})")
+        elif field_name not in ciphertext_fields:
             result.type_errors.setdefault(field_name, message)
         elif schema.checks_after_fields:
             result.type_errors.setdefault(
@@ -568,24 +643,39 @@ class Validator:
         ``_collect_constraint_values``). Skipped for trivially-typed schemas
         (no constraints), where it would only add cost.
         """
-        if schema.model_class is None or not schema.has_constraints:
+        model_class = schema.model_class
+        if model_class is None or not schema.has_constraints:
             return
 
         from pydantic import ValidationError
 
         values, ciphertext_fields = _collect_constraint_values(schema, env_by_name)
+        model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
+        for field_name in stand_ins:
+            input_key, ciphertext = ciphertext_fields[field_name]
+            values[input_key] = ciphertext
+        left_out = ciphertext_fields.keys() - stand_ins
         try:
-            schema.model_class.model_validate(values)
+            model.model_validate(values)
         except ValidationError as exc:
-            _record_constraint_errors(schema, exc, result, ciphertext_fields)
+            _record_constraint_errors(schema, exc, result, left_out, stand_ins)
         except Exception as exc:
             # A model-level @model_validator / model_post_init can raise a
             # non-ValidationError; the base-type check already ran, so a
             # constraint-pass failure must not crash validate (#443 review).
-            result.warnings.append(
-                f"Model-level validation raised {type(exc).__name__}; "
-                "re-run the model directly for details"
-            )
+            if stand_ins:
+                # The stand-in may be the cause: an encrypted int is its ciphertext text
+                # here. Either way the checks did not finish, which is no PASS (#1034).
+                result.type_errors.setdefault(
+                    MODEL_ERROR_KEY,
+                    f"the model's validators raised {type(exc).__name__} and did not "
+                    f"finish, so they did not check this file ({_stand_in_note(stand_ins)})",
+                )
+            else:
+                result.warnings.append(
+                    f"Model-level validation raised {type(exc).__name__}; "
+                    "re-run the model directly for details"
+                )
 
     def is_value_suspicious(self, value: str) -> bool:
         """

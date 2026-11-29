@@ -15,10 +15,6 @@ class _KnownModelDefaultError(AssertionError):
     """A model validator rejected an encrypted value's default (#1032)."""
 
 
-class _KnownSkippedModelCheckError(AssertionError):
-    """An encrypted required value stopped the model's validators from running (#1034)."""
-
-
 def _port_must_be_positive(model: Any) -> None:
     if model.PORT <= 0:
         raise ValueError("PORT must be positive")
@@ -584,21 +580,150 @@ NEW_FEATURE_FLAG=enabled
         assert set(result.type_errors) == {"API_KEY", "PORT"}, result.type_errors
         assert "could not run" in result.type_errors["API_KEY"]
 
-    @pytest.mark.xfail(
-        raises=_KnownSkippedModelCheckError,
-        strict=False,
-        reason="an encrypted required value stops the model's validators (see #1034)",
-    )
-    def test_an_encrypted_required_value_does_not_stop_the_model_validators(self, tmp_path):
-        """A required field whose value is encrypted is left out, so pydantic reports it missing.
+    @pytest.mark.parametrize("check", ["after", "wrap", "post-init"])
+    @pytest.mark.parametrize("port", ["0", "1"])
+    def test_an_encrypted_required_value_does_not_stop_the_model_validators(
+        self, tmp_path, check, port
+    ):
+        """A required field whose value is encrypted was left out, so pydantic reported it missing.
 
         That error is dropped (the base check sees the value), and the model's
-        ``mode="after"`` validator never ran: ``PORT=0`` passed ``validate --ci``.
+        ``mode="after"``/``"wrap"`` validators and ``model_post_init`` never ran:
+        ``PORT=0`` passed ``validate --ci`` (#1034). The ciphertext now stands in.
         """
+        if check == "after":
+
+            class Settings(BaseSettings):
+                API_KEY: str
+                PORT: int = 8080
+
+                @model_validator(mode="after")
+                def port_positive(self):
+                    _port_must_be_positive(self)
+                    return self
+
+        elif check == "wrap":
+
+            class Settings(BaseSettings):
+                API_KEY: str
+                PORT: int = 8080
+
+                @model_validator(mode="wrap")
+                @classmethod
+                def port_positive(cls, data, handler):
+                    model = handler(data)
+                    _port_must_be_positive(model)
+                    return model
+
+        else:
+
+            class Settings(BaseSettings):
+                API_KEY: str
+                PORT: int = 8080
+
+                def model_post_init(self, context, /):
+                    _port_must_be_positive(self)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY=encrypted:BAAAexample\nPORT={port}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        if port == "1":
+            assert result.valid is True, result.type_errors
+        else:
+            assert result.valid is False
+            assert set(result.type_errors) == {MODEL_ERROR_KEY}, result.type_errors
+            assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_an_encrypted_secret_stands_in_as_the_type_its_field_reads(self, tmp_path):
+        """The stand-in is what the field makes of the ciphertext: a ``SecretStr`` here."""
+        from pydantic import SecretStr
+
+        class Settings(BaseSettings):
+            API_KEY: SecretStr
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def checks(self):
+                if not self.API_KEY.get_secret_value():
+                    raise ValueError("API_KEY is required")
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_a_model_check_the_stand_in_rejects_names_the_encrypted_value(self, tmp_path):
+        """A check on the encrypted value's content sees the ciphertext, and the error says so."""
 
         class Settings(BaseSettings):
             API_KEY: str
             PORT: int = 8080
+
+            @model_validator(mode="after")
+            def live_key(self):
+                if not self.API_KEY.startswith("sk_"):
+                    raise ValueError("API_KEY must be a live key")
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors[MODEL_ERROR_KEY]
+        assert "API_KEY must be a live key" in message
+        assert "ciphertext stood in for the encrypted API_KEY" in message, message
+
+    def test_model_checks_that_cannot_finish_with_a_stand_in_fail_validation(self, tmp_path):
+        """An encrypted ``int`` stands in as its ciphertext text, and ``PORT <= 0`` raises TypeError.
+
+        The checks did not finish, so they did not check the file: that is no PASS.
+        """
+
+        class Settings(BaseSettings):
+            PORT: int
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("PORT=encrypted:BAAAexample\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors[MODEL_ERROR_KEY]
+        assert "raised TypeError" in message and "did not finish" in message, message
+        assert "encrypted PORT" in message
+        assert not result.warnings
+
+    def test_a_model_envdrift_cannot_derive_from_fails_validation(self, tmp_path):
+        """With no stand-in, the encrypted required value stops the checks, and the error says so."""
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            def __init_subclass__(cls, **kwargs):
+                raise TypeError("Settings is final")
 
             @model_validator(mode="after")
             def port_positive(self):
@@ -612,9 +737,48 @@ NEW_FEATURE_FLAG=enabled
         schema = SchemaLoader().extract_metadata(Settings)
         result = Validator().validate(env, schema, check_encryption=False)
 
-        if result.valid and not result.type_errors:
-            raise _KnownSkippedModelCheckError("PORT=0 passed: the model validator never ran")
-        assert "PORT must be positive" in result.type_errors.get(MODEL_ERROR_KEY, "")
+        assert result.valid is False
+        message = result.type_errors["API_KEY"]
+        assert "could not stand in" in message and "could not run" in message, message
+
+    @pytest.mark.parametrize("check", ["post-init", "root-validator"])
+    @pytest.mark.parametrize("api_key", ["plaintext", "encrypted:BAAAexample"])
+    def test_a_schema_whose_only_check_is_model_level_still_runs_it(self, tmp_path, check, api_key):
+        """With no constraint or other validator, the model pass did not run at all."""
+        if check == "post-init":
+
+            class Settings(BaseSettings):
+                API_KEY: str
+                PORT: int = 8080
+
+                def model_post_init(self, context, /):
+                    _port_must_be_positive(self)
+
+        else:
+            from pydantic import root_validator
+
+            with pytest.warns(DeprecationWarning):
+
+                class Settings(BaseSettings):
+                    API_KEY: str
+                    PORT: int = 8080
+
+                    @root_validator(skip_on_failure=True)
+                    @classmethod
+                    def port_positive(cls, values):
+                        if values["PORT"] <= 0:
+                            raise ValueError("PORT must be positive")
+                        return values
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={api_key}\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False, result.type_errors
+        assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_constraint_pass_skips_empty_when_env_ignore_empty(self, tmp_path):
         """With env_ignore_empty=True the env source drops '' (the field is
