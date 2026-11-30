@@ -95,11 +95,10 @@ def test_pull_partial_in_a_partial_commits_hook_names_the_file_unprotected(
     assert _SECRET in _git(git_repo, env, "add", "--dry-run", "-A").stdout
 
 
-@pytest.mark.parametrize("paths", [["a.txt"], ["-a"]], ids=["git commit <path>", "git commit -a"])
-def test_pull_partial_in_a_commits_hook_calls_a_file_marked_before_protected(
-    git_repo: Path, integration_env: dict[str, str], paths: list[str]
+def test_pull_partial_in_a_commit_a_hook_calls_a_file_marked_before_protected(
+    git_repo: Path, integration_env: dict[str, str]
 ) -> None:
-    """The secret file is marked skip-worktree in ``.git/index`` before the commit.
+    """The secret file is marked skip-worktree in ``.git/index`` before ``git commit -a``.
 
     The index git gives the hook inherits that mark, and the pull took it for one it had
     made there, which git may discard: it named the file in its DANGER warning. git keeps
@@ -109,7 +108,7 @@ def test_pull_partial_in_a_commits_hook_calls_a_file_marked_before_protected(
     _commit_the_encrypted_secret(git_repo, env)
     _git(git_repo, env, "update-index", "--skip-worktree", "--", _SECRET)
 
-    commit = _run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", *paths], git_repo, env)
+    commit = _run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "-a"], git_repo, env)
 
     out = " ".join((commit.stdout + commit.stderr).replace("│", " ").split())
     assert commit.returncode == 0, out
@@ -119,6 +118,32 @@ def test_pull_partial_in_a_commits_hook_calls_a_file_marked_before_protected(
     assert "They are marked skip-worktree" in out, out
     assert _git(git_repo, env, "ls-files", "-v", "--", _SECRET).stdout.split()[0] == "S"
     assert _SECRET not in _git(git_repo, env, "add", "--dry-run", "-A").stdout
+
+
+def test_pull_partial_in_a_partial_commits_hook_calls_no_file_protected(
+    git_repo: Path, integration_env: dict[str, str]
+) -> None:
+    """The secret file is marked skip-worktree in ``.git/index`` before ``git commit <path>``.
+
+    git keeps that mark here, but it tells the hook nothing of the index it keeps, which
+    is ``staging`` when ``GIT_INDEX_FILE`` names one, and a ``.git/index.lock`` there may be
+    another git's (CodeRabbit, PR #1107). So the pull names the file in its DANGER warning
+    rather than call it protected on a mark it cannot check.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in the panel is folded
+    _commit_the_encrypted_secret(git_repo, env)
+    _git(git_repo, env, "update-index", "--skip-worktree", "--", _SECRET)
+
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "a.txt"], git_repo, env
+    )
+
+    out = " ".join((commit.stdout + commit.stderr).replace("│", " ").split())
+    assert commit.returncode == 0, out
+    assert "Decrypted config/.env.production.secret" in out, out
+    assert "No Git Protection Applied" in out, out
+    assert "git does not tell a hook which index it keeps, so envdrift cannot check it" in out, out
+    assert _git(git_repo, env, "ls-files", "-v", "--", _SECRET).stdout.split()[0] == "S"
 
 
 @pytest.mark.parametrize("marked_in", [".git/index", "staging"])
@@ -156,8 +181,8 @@ def test_pull_partial_in_a_partial_commits_hook_with_an_index_of_the_users_own(
     shown = native_path(_SECRET)
     assert f"{shown} (marked only in the index of the commit in progress (next-index-" in out, out
     assert (
-        "which git may discard: envdrift cannot identify the index git keeps, the one your "
-        "GIT_INDEX_FILE named)"
+        "which git may discard: git does not tell a hook which index it keeps, so envdrift "
+        "cannot check it)"
     ) in out, out
     flag = _git(git_repo, own, "ls-files", "-v", "--", _SECRET).stdout.split()[0]
     assert flag == ("S" if marked_in == "staging" else "H")

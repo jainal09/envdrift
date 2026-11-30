@@ -208,6 +208,32 @@ class TestInjectHookBlock:
             hook_check._inject_hook_block(f"{first_line}\nprint(1)\n", _LINES)
 
     @pytest.mark.parametrize(
+        "first_line",
+        [
+            "#!/usr/bin/env -S -u bash python3",
+            "#!/usr/bin/env -u bash python3",
+            "#!/usr/bin/env -ubash python3",
+            "#!/usr/bin/env --unset bash python3",
+            "#!/usr/bin/env -iu bash python3",
+            "#!/usr/bin/env -C bash python3",
+            "#!/usr/bin/env -- python3",
+        ],
+    )
+    def test_takes_the_value_of_an_env_option_for_no_program(self, first_line: str):
+        """GNU env runs python3 for each of these: ``bash`` is the value of ``-u`` (the
+        variable it unsets) or ``-C`` (the folder it runs in). It was taken for the program,
+        so set-up wrote its shell block into a Python hook (CodeRabbit, PR #1107)."""
+        with pytest.raises(hook_check.HookScriptError, match="it runs with python3, not a shell"):
+            hook_check._inject_hook_block(f"{first_line}\nprint(1)\n", _LINES)
+
+    @pytest.mark.parametrize("first_line", ["#!/usr/bin/env -x bash", "#!/usr/bin/env --help"])
+    def test_refuses_a_hook_whose_env_option_envdrift_cannot_read(self, first_line: str):
+        """An option envdrift does not know may take a value, which would be taken for the
+        program, so such a hook is not taken for a shell script."""
+        with pytest.raises(hook_check.HookScriptError, match="it runs with env, not a shell"):
+            hook_check._inject_hook_block(f"{first_line}\necho ok\n", _LINES)
+
+    @pytest.mark.parametrize(
         "first_line", ["#!/usr/bin/env", "#!/usr/bin/env -i", "#!/usr/bin/env -S"]
     )
     def test_refuses_a_hook_whose_env_names_no_program(self, first_line: str):
@@ -224,6 +250,8 @@ class TestInjectHookBlock:
             ("#!/usr/bin/env -S bash -x -n", "bash -n"),
             ("#!/usr/bin/env -S sh -eo noexec", "sh -o noexec"),
             ("#!/bin/sh -s", "sh -s"),
+            ("#!/usr/bin/env -S bash -c true", "bash -c"),
+            ("#!/usr/bin/env -S sh -ec true", "sh -c"),
             ("#!/bin/bash -D", "bash -D"),
             ("#!/bin/bash -eD", "bash -D"),
             ("#!/bin/bash --dump-strings", "bash --dump-strings"),
@@ -257,6 +285,11 @@ class TestInjectHookBlock:
             "#!/bin/bash --noprofile",
             "#!/usr/bin/env -S bash -euo pipefail",
             "#!/usr/bin/env -Sbash",
+            # env's options with their values, and flags glued to -S.
+            "#!/usr/bin/env -vSbash",
+            "#!/usr/bin/env -C /tmp bash -e",
+            "#!/usr/bin/env --chdir /tmp sh",
+            "#!/usr/bin/env -u PYTHONPATH bash",
         ],
     )
     def test_accepts_every_shell(self, first_line: str):

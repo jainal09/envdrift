@@ -994,19 +994,18 @@ def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
     the user's own whose name ends in ``.lock`` is no commit's, and keeps its marks.
 
     ``git commit <path>`` gives its hooks ``next-index-<pid>.lock`` whatever index it
-    keeps, and names that one nowhere in their environment. The index it keeps is
-    ``.git/index`` unless the user named another with GIT_INDEX_FILE, and git holds it
-    locked through the commit: it is ``.git/index`` when ``.git/index.lock`` is there.
-    Else ``kept`` is None, an index envdrift cannot identify: ``.git/index`` was read in
-    its place, and a mark only that one had was called applied.
+    keeps, and names that one nowhere in their environment: ``.git/index``, or the index
+    the user named with GIT_INDEX_FILE. So ``kept`` is None, an index envdrift cannot
+    identify. ``.git/index`` was read in its place, and a mark only that one had was called
+    applied; a ``.git/index.lock`` next to the hook's index does not tell either, since
+    another git, or one that crashed, can leave one there during a commit of another index.
     """
     value = (os.environ if env is None else env).get("GIT_INDEX_FILE")
     if not value:
         return None
     index = Path(value)
     if _PARTIAL_COMMIT_INDEX.fullmatch(index.name):
-        kept = index.with_name("index")
-        return _CommitIndex(index, kept if index.with_name("index.lock").is_file() else None)
+        return _CommitIndex(index, None)
     if index.suffix == ".lock" and index.with_suffix("").is_file():
         return _CommitIndex(index, index.with_suffix(""))
     return None
@@ -1113,9 +1112,7 @@ def unprotected_reason(path: Path) -> str:
     ):
         reason = f"{_MARKED_ONLY_IN_A_COMMIT} ({commit.index.name}), which git may discard"
         if commit.kept is None:
-            reason += (
-                ": envdrift cannot identify the index git keeps, the one your GIT_INDEX_FILE named"
-            )
+            reason += ": git does not tell a hook which index it keeps, so envdrift cannot check it"
     else:
         reason = "skip-worktree failed"
     if _through_symlink(path):

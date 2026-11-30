@@ -377,16 +377,17 @@ def test_a_mark_git_may_discard_with_the_hooks_index_is_not_called_applied(
         ) in hook_output, hook_output
 
 
-@pytest.mark.parametrize("kind", list(_COMMITS))
+@pytest.mark.parametrize("kind", [kind for kind in _COMMITS if not kind.endswith("partial")])
 def test_a_mark_dot_git_index_had_before_the_commit_is_called_applied(
     tmp_path: Path, kind: str
 ) -> None:
     """The decrypted secret file is marked skip-worktree in ``.git/index`` before the commit.
 
-    The index git gives the hooks of ``git commit <path>`` or ``git commit -a`` inherits
-    that mark, and envdrift took it for one the hook had made there, which git may
-    discard: the file was named unprotected. git keeps the mark of ``.git/index``
-    whatever becomes of the commit, and ``git add .`` does not stage the plaintext.
+    The index git gives the hooks of ``git commit -a`` inherits that mark, and envdrift took
+    it for one the hook had made there, which git may discard: the file was named
+    unprotected. git keeps the mark of ``.git/index`` whatever becomes of the commit, and
+    ``git add .`` does not stage the plaintext. (``git commit <path>`` does not say which
+    index it keeps: see the test below.)
     """
     repo = _repo_tracking_a_secret(tmp_path)
     _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
@@ -401,9 +402,33 @@ def test_a_mark_dot_git_index_had_before_the_commit_is_called_applied(
     assert "config/.env.secret" not in _git(repo, "add", "--dry-run", "-A")
 
 
+@pytest.mark.parametrize("kind", [kind for kind in _COMMITS if kind.endswith("partial")])
+def test_a_partial_commits_hook_calls_no_mark_applied_even_one_dot_git_index_has(
+    tmp_path: Path, kind: str
+) -> None:
+    """``git commit <path>`` keeps ``.git/index`` here, but tells its hooks nothing of it.
+
+    A ``.git/index.lock`` there did not tell either: another git, or one that crashed, can
+    leave one during a commit of an index of the user's own (CodeRabbit, PR #1107). So no
+    mark is called applied from such a hook, even one ``.git/index`` has, which git keeps.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
+
+    commit = _commit_with_a_marking_hook(repo, kind)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
+    assert "MARKED=False" in hook_output, hook_output
+    assert "git does not tell a hook which index it keeps" in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret") == "S"
+
+
 # The index each kind of commit gives its hooks while git commits from it, a copy of
-# .git/index: git commit -a's lock on .git/index, or git commit <path>'s temporary index.
-_COMMIT_INDEXES = ["index.lock", "next-index-4242.lock"]
+# .git/index: git commit -a's lock on .git/index. (git commit <path>'s temporary index,
+# next-index-<pid>.lock, names no index git keeps: see the tests above and below.)
+_COMMIT_INDEXES = ["index.lock"]
 
 
 @pytest.mark.parametrize("name", _COMMIT_INDEXES)
@@ -420,8 +445,6 @@ def test_a_failed_mark_of_a_file_dot_git_index_marks_is_not_one_git_may_discard(
     _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
     git_dir = repo / ".git"
     shutil.copyfile(git_dir / "index", git_dir / name)
-    if name != "index.lock":  # git commit <path> holds .git/index locked too, as index.lock
-        shutil.copyfile(git_dir / "index", git_dir / "index.lock")
     (git_dir / f"{name}.lock").write_text("", encoding="utf-8")  # another git holds it
     monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / name))
     monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
@@ -453,8 +476,7 @@ def test_a_partial_commits_mark_is_not_called_applied_when_git_keeps_another_ind
 
     assert unprotected_reason(secret) == (
         "marked only in the index of the commit in progress (next-index-4242.lock), which git "
-        "may discard: envdrift cannot identify the index git keeps, the one your "
-        "GIT_INDEX_FILE named"
+        "may discard: git does not tell a hook which index it keeps, so envdrift cannot check it"
     )
 
 
@@ -534,6 +556,9 @@ def test_a_hooks_mark_in_an_index_named_dot_lock_is_called_applied_when_git_keep
 _OWN_INDEX_PARTIAL_COMMITS = {
     # .git/index, which git does not keep here: the hook's mark goes with next-index-<pid>.lock.
     ".git/index": "H",
+    # .git/index, with a .git/index.lock another git or a crashed one left there: it is not
+    # git's lock for this commit, which holds staging.lock.
+    ".git/index, and a .git/index.lock": "H",
     # staging, which git keeps, with its mark.
     "staging": "S",
 }
@@ -558,6 +583,8 @@ def test_a_partial_commits_hook_calls_no_mark_applied_with_an_index_of_the_users
     _git(repo, "read-tree", "HEAD", env=own)
     marking = own if marked_in == "staging" else None
     _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret", env=marking)
+    if marked_in.endswith(".git/index.lock"):
+        shutil.copyfile(repo / ".git" / "index", repo / ".git" / "index.lock")
     (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
 
     commit = _commit_with_a_marking_hook(repo, "partial", index)
@@ -569,8 +596,8 @@ def test_a_partial_commits_hook_calls_no_mark_applied_with_an_index_of_the_users
         "REASON=marked only in the index of the commit in progress (next-index-"
     ) in hook_output, hook_output
     assert (
-        "which git may discard: envdrift cannot identify the index git keeps, the one your "
-        "GIT_INDEX_FILE named"
+        "which git may discard: git does not tell a hook which index it keeps, so envdrift "
+        "cannot check it"
     ) in hook_output, hook_output
     assert _flag(repo, "config/.env.secret", index=index) == flag
     staged = _git(repo, "add", "--dry-run", "-A", env=own)

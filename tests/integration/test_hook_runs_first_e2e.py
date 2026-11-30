@@ -49,6 +49,8 @@ _EXEC_HOOK = '#!/usr/bin/env bash\nexec true "$@"\n'
 _PYTHON_HOOK = "#!/usr/bin/env python3\nimport sys\n\nsys.exit(0)\n"
 # The same hook, with python3 attached to env's -S: env runs it with python3 too.
 _ENV_S_PYTHON_HOOK = _PYTHON_HOOK.replace("env python3", "env -Spython3", 1)
+# The same hook, with env told to unset a variable named bash: env still runs python3.
+_ENV_UNSET_PYTHON_HOOK = _PYTHON_HOOK.replace("env python3", "env -S -u bash python3", 1)
 # The pre-commit block of an envdrift before #296, between the same begin and end lines as
 # the one envdrift writes now but without its guard step: the hooks it wrote still hold it.
 _OLDER_BLOCK = (
@@ -119,6 +121,7 @@ def _install_hook(repo: Path, env: dict[str, str], name: str, kind: str) -> Path
             "exec": _EXEC_HOOK,
             "python": _PYTHON_HOOK,
             "python, env -S": _ENV_S_PYTHON_HOOK,
+            "python, env -u bash": _ENV_UNSET_PYTHON_HOOK,
             "older envdrift": _older_hook(),
         }[kind],
         encoding="utf-8",
@@ -192,14 +195,15 @@ def test_the_pre_push_check_runs_in_the_pre_commit_frameworks_hook(
     assert "envdrift: lock --check failed" in out, out
 
 
-@pytest.mark.parametrize("kind", ["python", "python, env -S"])
+@pytest.mark.parametrize("kind", ["python", "python, env -S", "python, env -u bash"])
 def test_a_hook_that_is_not_a_shell_script_is_refused_not_broken(
     git_repo: Path, env: dict[str, str], kind: str
 ) -> None:
     """Fail loudly: a Python hook gets no shell lines (a SyntaxError on every commit).
 
-    With python3 attached to env's ``-S`` (``#!/usr/bin/env -Spython3``), envdrift took the
-    hook for a shell script and added them (CodeRabbit, PR #1107).
+    With python3 attached to env's ``-S`` (``#!/usr/bin/env -Spython3``), or after a
+    variable named bash that env unsets (``-S -u bash python3``), envdrift took the hook for
+    a shell script and added them (CodeRabbit, PR #1107).
     """
     hook = _install_hook(git_repo, env, "pre-commit", kind)
     original = hook.read_text(encoding="utf-8")
@@ -217,6 +221,37 @@ def test_a_hook_that_is_not_a_shell_script_is_refused_not_broken(
     _git(git_repo, env, "add", ".env.development")
     commit = _git(git_repo, env, "commit", "-q", "-m", "harmless")
     assert commit.returncode == 0, _flat(commit)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="git for Windows reads a #! line itself")
+def test_a_shell_hook_run_as_a_command_string_is_refused(
+    git_repo: Path, env: dict[str, str]
+) -> None:
+    """With ``-c`` sh runs the command string after it, ``true`` here, and not the hook, whose
+    path is only its ``$0``. envdrift counted its checks in such a hook as installed, though
+    none ran (CodeRabbit, PR #1107).
+    """
+    hook = git_repo / ".git" / "hooks" / "pre-commit"
+    original = "#!/usr/bin/env -S sh -c true\n" + _format_hook_block(_PRE_COMMIT_HOOK_LINES)
+    hook.write_text(original, encoding="utf-8")
+    hook.chmod(0o755)
+    (git_repo / "envdrift.toml").write_text(_DIRECT, encoding="utf-8")
+    (git_repo / ".env.development").write_text("DEBUG=" + "true\n", encoding="utf-8")
+
+    result = _run(["envdrift", "encrypt", "--check", ".env.development"], git_repo, env)
+
+    out = _flat(result)
+    assert result.returncode == 1, out
+    expected = f"{hook.resolve()}: it runs with sh -c, which runs none of its commands"
+    assert expected in out, out
+    assert hook.read_text(encoding="utf-8") == original
+    # The reason: git runs the hook, and the checks in it let a staged .env.keys through.
+    (git_repo / ".env.keys").write_text(_PRIVATE_KEY, encoding="utf-8")
+    _git(git_repo, env, "add", ".env.keys")
+    commit = _git(git_repo, env, "commit", "-q", "-m", "keys")
+    assert commit.returncode == 0, _flat(commit)
+    committed = _git(git_repo, env, "log", "--all", "--name-only", "--format=").stdout.split()
+    assert ".env.keys" in committed, committed
 
 
 @pytest.mark.parametrize(

@@ -144,13 +144,14 @@ with the reason:
   into the index git gave the hook (`next-index-<pid>.lock`, or `index.lock`: the
   index's name with `.lock` added). git deletes the first when the commit ends, and the
   second when a later hook aborts the commit, and it holds `.git/index` locked
-  meanwhile, so the mark there cannot be made as well. A file that `.git/index` marked
-  before the commit is not named: git keeps that mark whatever becomes of the commit.
+  meanwhile, so the mark there cannot be made as well. For `git commit -a`, a file that
+  `.git/index` marked before the commit is not named: git keeps that mark whatever
+  becomes of the commit. `git commit <path>` keeps `.git/index`, or the index you named
+  with `GIT_INDEX_FILE`, but does not tell its hooks which one, so envdrift cannot check
+  it: a file it marks in the hook's index is named whichever index has the mark, and the
+  reason ends with `git does not tell a hook which index it keeps, so envdrift cannot
+  check it`. Run `pull-partial` outside the commit to mark the file in the index git keeps.
   A plain `git commit` gives its hooks `.git/index` itself, whose mark lasts.
-  `git commit <path>` run with an index of your own (`GIT_INDEX_FILE`) keeps that index,
-  but does not tell its hooks which one it is, so envdrift cannot check it: a file it
-  marks in the hook's index is named whichever index has the mark, and the reason ends
-  with `envdrift cannot identify the index git keeps, the one your GIT_INDEX_FILE named`.
 
 ```text
 Decryption succeeded, but git skip-worktree could not be applied to these decrypted files:

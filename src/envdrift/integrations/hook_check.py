@@ -40,11 +40,30 @@ _ENVDRIFT_HOOK_MARKER = "# >>> envdrift hook"
 _SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh", "mksh", "zsh"})
 # The letters of the shell options that keep a shell from running the hook it is given: with
 # -n (noexec) it reads the hook's commands and runs none, with -s it reads its standard input,
-# and bash's -D lists the hook's translatable strings, which implies -n.
-_NO_RUN_OPTIONS = "nsD"
+# with -c it runs the command string after it (the hook's path is only its $0), and bash's -D
+# lists the hook's translatable strings, which implies -n.
+_NO_RUN_OPTIONS = "cnsD"
 # bash's long options that run no script either: they print something and exit 0.
 _NO_RUN_LONG_OPTIONS = frozenset(
     {"--dump-strings", "--dump-po-strings", "--help", "--pretty-print", "--version"}
+)
+# env's options, GNU's and BSD's, by the value they take. Their value is the rest of the
+# option's word or, when that is empty, the next word: in `env -u bash python3`, env unsets
+# `bash` and runs python3. Any other option is one envdrift cannot read, so it does not take
+# the hook for a shell script (an env --help, say, runs nothing).
+_ENV_VALUE_LETTERS = frozenset("CLPUau")
+_ENV_FLAG_LETTERS = frozenset("0iv")
+_ENV_LONG_VALUE_OPTIONS = frozenset({"--argv0", "--chdir", "--unset"})
+_ENV_LONG_FLAGS = frozenset(
+    {
+        "--block-signal",
+        "--debug",
+        "--default-signal",
+        "--ignore-environment",
+        "--ignore-signal",
+        "--list-signal-handling",
+        "--null",
+    }
 )
 _PRE_COMMIT_HOOK_LINES = [
     "# >>> envdrift hook: pre-commit",
@@ -127,11 +146,7 @@ def _hook_command(first_line: str) -> tuple[str, list[str]] | None:
     """The program a hook's first line, ``#!...``, runs it with, and that program's options.
 
     None when the line names no program: git runs the hook with sh. For ``#!/usr/bin/env bash``
-    the program is the one env runs (``bash``), past env's own options and variable
-    assignments. The value of env's ``-S`` (``--split-string``) is more of them, a word of its
-    own or not: ``-S python3``, ``-Spython3`` and ``--split-string=python3`` all run python3.
-    When envdrift finds no program there, it is env, so the hook is not taken for a shell
-    script: an env that names no program runs the hook itself again, and never a shell.
+    the program is the one env runs (``bash``), read by ``_env_command``.
     """
     if not first_line.startswith("#!"):
         return None
@@ -140,13 +155,62 @@ def _hook_command(first_line: str) -> tuple[str, list[str]] | None:
         return None
     if _program_name(words[0]) != "env":
         return _program_name(words[0]), words[1:]
-    words = words[1:]
-    while words and (words[0].startswith("-") or "=" in words[0]):
-        option = words.pop(0)
-        for prefix in ("-S", "--split-string="):
-            if option.startswith(prefix) and option != prefix:
-                words.insert(0, option.removeprefix(prefix))
+    return _env_command(words[1:])
+
+
+def _env_command(words: list[str]) -> tuple[str, list[str]]:
+    """The program env runs, and its options, from env's arguments ``words``.
+
+    That is the first word past env's options (with their values) and variable assignments,
+    or the one after ``--``. The value of env's ``-S`` (``--split-string``) is more of them, a
+    word of its own or not: ``-S python3``, ``-Spython3`` and ``--split-string=python3`` all
+    run python3. When envdrift finds no program, or an option it cannot read, the program is
+    env, so the hook is not taken for a shell script: an env that names no program runs the
+    hook itself again, and never a shell.
+    """
+    words = list(words)
+    while words and words[0] != "--":
+        word = words.pop(0)
+        if word.startswith("-") and len(word) > 1:
+            if not _take_env_option(word, words):
+                return "env", []
+        elif "=" not in word:
+            return _program_name(word), words
+    words = words[1:]  # past the "--", if any
     return (_program_name(words[0]), words[1:]) if words else ("env", [])
+
+
+def _take_env_option(option: str, words: list[str]) -> bool:
+    """Take env's option ``option``, and its value from ``words`` when it is the next word.
+
+    The value of ``-S`` goes back into ``words``, split, as env does with it. False for an
+    option envdrift cannot read (``_ENV_FLAG_LETTERS``, ``_ENV_VALUE_LETTERS``).
+    """
+    if option.startswith("--"):
+        name, attached, value = option.partition("=")
+        if name == "--split-string":
+            words[:0] = (value if attached else _next_word(words)).split()
+            return True
+        if name in _ENV_LONG_VALUE_OPTIONS and not attached:
+            _next_word(words)
+        return name in _ENV_LONG_VALUE_OPTIONS or name in _ENV_LONG_FLAGS
+    for index, letter in enumerate(option[1:], start=2):
+        rest = option[index:]
+        if letter == "S":
+            words[:0] = (rest or _next_word(words)).split()
+            return True
+        if letter in _ENV_VALUE_LETTERS:
+            if not rest:
+                _next_word(words)
+            return True
+        if letter not in _ENV_FLAG_LETTERS:
+            return False
+    return True
+
+
+def _next_word(words: list[str]) -> str:
+    """Take the first of ``words``: the value an option takes as a word of its own."""
+    return words.pop(0) if words else ""
 
 
 def _non_shell_interpreter(lines: list[str]) -> str | None:
@@ -159,8 +223,9 @@ def _shell_that_runs_none(lines: list[str]) -> str | None:
     """The command, such as ``sh -n``, the shell hook ``lines`` runs with, if it runs none of it.
 
     That is a shell given ``-n`` (also ``-o noexec``), which reads the hook's commands and runs
-    none, or ``-s``, which reads its standard input instead (``_NO_RUN_OPTIONS``), by itself or
-    among other letters (``-ne``), or one of bash's options that print something and exit 0,
+    none, ``-s``, which reads its standard input instead, or ``-c``, which runs the command
+    string after it (``_NO_RUN_OPTIONS``), by itself or among other letters (``-ne``,
+    ``-ec``), or one of bash's options that print something and exit 0,
     such as ``-D`` or ``--version`` (``_NO_RUN_LONG_OPTIONS``): envdrift's checks in the hook
     never run. None for any other hook: options that run its commands, such as ``-e``, ``-x``
     or ``+n``, are not these, nor are long ones such as ``--norc``.
@@ -170,15 +235,26 @@ def _shell_that_runs_none(lines: list[str]) -> str | None:
         return None
     program, options = command
     for index, option in enumerate(options):
-        if option in _NO_RUN_LONG_OPTIONS:
-            return f"{program} {option}"
-        if not option.startswith("-") or option.startswith("--"):
-            continue
-        letter = next((letter for letter in _NO_RUN_OPTIONS if letter in option), None)
-        if letter is not None:
-            return f"{program} -{letter}"
-        if "o" in option and options[index + 1 : index + 2] == ["noexec"]:
-            return f"{program} -o noexec"
+        named = _option_that_runs_none(option, options[index + 1 : index + 2])
+        if named is not None:
+            return f"{program} {named}"
+    return None
+
+
+def _option_that_runs_none(option: str, following: list[str]) -> str | None:
+    """``option``, as ``_shell_that_runs_none`` names it, when it keeps a shell from running.
+
+    ``following`` is the word after it: ``-o`` (alone or among letters) takes it as its value.
+    """
+    if option in _NO_RUN_LONG_OPTIONS:
+        return option
+    if not option.startswith("-") or option.startswith("--"):
+        return None
+    letter = next((letter for letter in _NO_RUN_OPTIONS if letter in option), None)
+    if letter is not None:
+        return f"-{letter}"
+    if "o" in option and following == ["noexec"]:
+        return "-o noexec"
     return None
 
 

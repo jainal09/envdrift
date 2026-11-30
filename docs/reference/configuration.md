@@ -426,12 +426,15 @@ hook counts as installed only when the checks envdrift writes, all of them, come
 every command in it: one that only mentions envdrift does not, nor one that has
 envdrift's begin and end lines around other lines. When the existing hook is not a shell
 script (a Python hook, say: `#!/usr/bin/env python3`, or `#!/usr/bin/env -S python3`), or
-its `#!` line gives the shell `-n` (or `-o noexec`) or `-s`, with which the shell runs
+its `#!` line gives the shell `-n` (or `-o noexec`), `-s` or `-c`, with which the shell runs
 none of the hook's commands (as with bash's `-D`, `--version` and its other options that
 print something and exit), envdrift adds nothing to it. The commands that set the hooks
 up exit 1 on such a hook: run that program from a shell hook, take that option out of the
 `#!` line, or use `method = "precommit.yaml"`. `lock --check` and `sync --verify` report
-it as a warning, and their exit code stays their verdict.
+it as a warning, and their exit code stays their verdict. For a `#!/usr/bin/env` line,
+envdrift reads env's options as env does, with their values (`-u NAME`, `-C DIR`, `-S`), so
+`#!/usr/bin/env -S -u bash python3` runs python3; a hook whose env has an option envdrift
+does not know is refused as well, since that option's value could be taken for the program.
 
 ### [partial_encryption] — Partial Encryption Settings
 
