@@ -30,6 +30,43 @@ def _write_hook(path: Path, content: str) -> None:
     path.chmod(0o700)
 
 
+# The pre-commit block of an envdrift before #296: between the begin and end lines of the
+# one envdrift writes now, but without its guard step. The hooks it wrote still hold it.
+_OLDER_PRE_COMMIT_LINES = [
+    "# >>> envdrift hook: pre-commit",
+    "if ! command -v envdrift >/dev/null 2>&1; then",
+    '  echo "envdrift not found; aborting commit" >&2',
+    "  exit 1",
+    "fi",
+    "staged_files=$(git diff --cached --name-only --diff-filter=ACM)",
+    'key_files=$(printf "%s\\n" "$staged_files" | grep -E "(^|/)\\.env\\.keys(\\.|$)" || true)',
+    'env_files=$(printf "%s\\n" "$staged_files" | grep -E "(^|/)\\.env(\\.|$)" || true)',
+    'if [ -n "$key_files" ]; then',
+    '  echo "envdrift: refusing to commit .env.keys files" >&2',
+    "  exit 1",
+    "fi",
+    'if [ -n "$env_files" ]; then',
+    "  failed=0",
+    "  for f in $env_files; do",
+    '    envdrift encrypt --check "$f" || failed=1',
+    "  done",
+    "  if [ $failed -ne 0 ]; then",
+    '    echo "envdrift: encryption check failed" >&2',
+    "    exit 1",
+    "  fi",
+    "fi",
+    "# <<< envdrift hook: pre-commit",
+]
+_LINES = hook_check._PRE_COMMIT_HOOK_LINES
+# envdrift's begin and end lines around other lines than its checks (cubic, PR #1107).
+_NOT_ENVDRIFTS_BLOCKS = {
+    "emptied": [_LINES[0], _LINES[-1]],
+    "exit-0": [_LINES[0], "exit 0", _LINES[-1]],
+    "cut-short": [*_LINES[:5], _LINES[-1]],
+    "older-envdrift": _OLDER_PRE_COMMIT_LINES,
+}
+
+
 class TestResolvePrecommitConfigPath:
     """Tests for resolve_precommit_config_path."""
 
@@ -47,14 +84,43 @@ class TestResolvePrecommitConfigPath:
 class TestInjectHookBlock:
     """Tests for hook block insertion."""
 
-    def test_noop_when_marker_present(self):
-        content = "#!/bin/sh\n# >>> envdrift hook: pre-commit\n# <<< envdrift hook: pre-commit\n"
-        new_content, updated = hook_check._inject_hook_block(
-            content, hook_check._PRE_COMMIT_HOOK_LINES
-        )
+    def test_noop_when_the_block_is_current(self):
+        content = "#!/bin/sh\n" + hook_check._format_hook_block(_LINES) + "exec true\n"
+        new_content, updated = hook_check._inject_hook_block(content, _LINES)
 
         assert new_content == content
         assert updated is False
+
+    @pytest.mark.parametrize("name", list(_NOT_ENVDRIFTS_BLOCKS))
+    def test_replaces_a_block_that_is_not_the_one_envdrift_writes(self, name: str):
+        """Its begin and end lines counted as installed and were kept, running no checks."""
+        old = "\n".join(_NOT_ENVDRIFTS_BLOCKS[name]) + "\n"
+        content = "#!/bin/sh\n# the user's hook\n\n" + old + 'exec true "$@"\n'
+
+        new_content, updated = hook_check._inject_hook_block(content, _LINES)
+
+        assert updated is True
+        block = hook_check._format_hook_block(_LINES)
+        assert new_content == "#!/bin/sh\n# the user's hook\n\n" + block + 'exec true "$@"\n'
+
+    def test_replaces_a_block_whose_lines_sh_reads_as_one(self):
+        """sh breaks lines at ``\\n`` only: joined by form feeds, the block is one comment."""
+        content = "#!/bin/sh\n" + "\x0c".join(_LINES) + "\nexec true\n"
+
+        new_content, updated = hook_check._inject_hook_block(content, _LINES)
+
+        assert updated is True
+        assert new_content == "#!/bin/sh\n" + hook_check._format_hook_block(_LINES) + "exec true\n"
+
+    def test_puts_the_checks_in_place_of_an_older_block_it_moves_up(self):
+        old = hook_check._format_hook_block(_OLDER_PRE_COMMIT_LINES)
+        content = '#!/bin/sh\nexec true "$@"\n' + old
+
+        new_content, updated = hook_check._inject_hook_block(content, _LINES)
+
+        assert updated is True
+        block = hook_check._format_hook_block(_LINES)
+        assert new_content == "#!/bin/sh\n" + block + 'exec true "$@"\n'
 
     def test_inserts_before_exit_zero(self):
         content = "#!/bin/sh\n\necho ok\nexit 0\n"
@@ -398,6 +464,32 @@ class TestCheckDirectHooks:
 
         assert check_direct_hooks(hooks_dir)["pre-commit"] is False
 
+    @pytest.mark.parametrize("name", [*_NOT_ENVDRIFTS_BLOCKS, "form-feed"])
+    def test_a_block_that_is_not_envdrifts_is_not_installed(self, tmp_path: Path, name: str):
+        """Matching the begin and end lines only, a truncated block counted as installed."""
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        separator = "\x0c" if name == "form-feed" else "\n"
+        block_lines = _LINES if name == "form-feed" else _NOT_ENVDRIFTS_BLOCKS[name]
+        _write_hook(hooks_dir / "pre-commit", "#!/bin/sh\n" + separator.join(block_lines) + "\n")
+
+        assert check_direct_hooks(hooks_dir)["pre-commit"] is False
+
+    def test_the_error_names_a_block_that_is_not_envdrifts(self, tmp_path: Path):
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        pre_push = hook_check._format_hook_block(hook_check._PRE_PUSH_HOOK_LINES)
+        _write_hook(hooks_dir / "pre-commit", "#!/bin/sh\n" + "\n".join(_OLDER_PRE_COMMIT_LINES))
+        _write_hook(hooks_dir / "pre-push", f"#!/bin/sh\n{pre_push}")
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path, auto_fix=False)
+
+        assert errors == [
+            f"Missing envdrift git hook(s) in {hooks_dir.resolve()}: pre-commit (its envdrift "
+            "block differs from the one this envdrift writes)"
+        ]
+
     def test_the_error_says_why_each_hook_does_not_count(self, tmp_path: Path):
         hooks_dir = tmp_path / ".git" / "hooks"
         hooks_dir.mkdir(parents=True)
@@ -572,6 +664,24 @@ class TestEnsureGitHookSetup:
         assert f"{hook}: it runs with python3, not a shell" in errors[0]
         assert (hooks_dir / "pre-commit").read_text() == original
 
+    @pytest.mark.parametrize("name", list(_NOT_ENVDRIFTS_BLOCKS))
+    def test_direct_puts_its_checks_in_place_of_a_block_that_is_not_envdrifts(
+        self, tmp_path: Path, name: str
+    ):
+        """It kept a truncated block and reported success, with none of its checks run."""
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        old = "\n".join(_NOT_ENVDRIFTS_BLOCKS[name]) + "\n"
+        _write_hook(hooks_dir / "pre-commit", "#!/bin/sh\n\n" + old + 'exec true "$@"\n')
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path)
+
+        assert errors == []
+        block = hook_check._format_hook_block(_LINES)
+        hook = (hooks_dir / "pre-commit").read_text()
+        assert hook == "#!/bin/sh\n\n" + block + 'exec true "$@"\n'
+
     def test_direct_missing_hooks_without_autofix(self, tmp_path: Path):
         hooks_dir = tmp_path / ".git" / "hooks"
         hooks_dir.mkdir(parents=True)
@@ -605,6 +715,48 @@ class TestCheckGitHookSetup:
 
         assert errors == []
         assert captured["auto_fix"] is False
+
+
+class TestCheckGitHookConfig:
+    """Tests for check_git_hook_config: the errors of the settings, in every checkout."""
+
+    @pytest.mark.parametrize(
+        ("section", "error"),
+        [
+            ('method = "husky"', "Unknown git_hook_check.method value."),
+            ('method = "precommit.yaml"', "git_hook_check.precommit_config is required"),
+        ],
+        ids=["unknown-method", "precommit-without-config"],
+    )
+    def test_returns_the_errors_of_the_settings(self, tmp_path: Path, section: str, error: str):
+        config_file = tmp_path / "envdrift.toml"
+        config_file.write_text(f"[git_hook_check]\n{section}\n", encoding="utf-8")
+
+        errors = hook_check.check_git_hook_config(config_file=config_file)
+
+        assert len(errors) == 1
+        assert errors[0].startswith(error)
+
+    @pytest.mark.parametrize(
+        "section",
+        [
+            "",
+            'method = "direct git hook"',
+            'method = "precommit.yaml"\nprecommit_config = "missing.yaml"',
+        ],
+        ids=["no-method", "direct", "precommit"],
+    )
+    def test_a_hook_that_is_missing_is_not_an_error_of_the_settings(
+        self, tmp_path: Path, section: str
+    ):
+        """No hook and no pre-commit config exists here: the settings are still right."""
+        config_file = tmp_path / "envdrift.toml"
+        config_file.write_text(f"[git_hook_check]\n{section}\n", encoding="utf-8")
+
+        assert hook_check.check_git_hook_config(config_file=config_file) == []
+
+    def test_no_config_has_no_errors(self, tmp_path: Path):
+        assert hook_check.check_git_hook_config(config_file=tmp_path / "envdrift.toml") == []
 
 
 class TestHookFileByteExactness:

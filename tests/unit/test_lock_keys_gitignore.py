@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 from envdrift.cli import app
 from envdrift.encryption import EncryptionProvider
 from envdrift.sync.config import ServiceMapping, SyncConfig
-from tests.helpers import DummyEncryptionBackend
+from tests.helpers import DummyEncryptionBackend, native_path
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -88,9 +88,10 @@ def test_a_tracked_keys_file_fails_the_run(repo: Path) -> None:
     result = runner.invoke(app, ["lock", "--force"])
 
     out = _flat(result.output)
+    keys = native_path("svc/.env.keys")  # the command names it unquoted on every platform
     assert result.exit_code == 1, result.output
-    assert "svc/.env.keys - error: git tracks svc/.env.keys, which holds the private key" in out
-    assert "Run `git rm --cached -- svc/.env.keys`, commit that, and rotate those keys." in out
+    assert f"{keys} - error: git tracks {keys}, which holds the private key" in out
+    assert f"Run `git rm --cached -- {keys}`, commit that, and rotate those keys." in out
     assert "Errors: 1" in out
     assert "ready to commit" not in out
 
@@ -103,7 +104,7 @@ def test_a_gitignore_that_cannot_be_read_fails_the_run(repo: Path) -> None:
 
     out = _flat(result.output)
     assert result.exit_code == 1, result.output
-    assert "Could not add svc/.env.keys to .gitignore" in out
+    assert f"Could not add {native_path('svc/.env.keys')} to .gitignore" in out
     assert "add it to .gitignore yourself and never commit it" in out
     assert "ready to commit" not in out
 
@@ -114,3 +115,50 @@ def test_check_writes_no_gitignore(repo: Path) -> None:
 
     assert result.exit_code == 1, result.output  # the file still needs encryption
     assert not (repo / ".gitignore").exists()
+
+
+PARTIAL_CONFIG = """\
+[partial_encryption]
+enabled = true
+
+[[partial_encryption.environments]]
+name = "production"
+clear_file = "partial/.env.production.clear"
+secret_file = "partial/.env.production.secret"
+combined_file = "partial/.env.production"
+"""
+
+
+@pytest.fixture
+def partial_repo(repo: Path) -> Path:
+    """``repo`` plus a partial-encryption environment in ``partial``, which holds no key."""
+    (repo / "envdrift.toml").write_text(PARTIAL_CONFIG, encoding="utf-8")
+    (repo / "partial").mkdir()
+    (repo / "partial" / ".env.production.clear").write_text("PUBLIC_URL=x\n", encoding="utf-8")
+    (repo / "partial" / ".env.production.secret").write_text("DB_PASSWORD=p\n", encoding="utf-8")
+    return repo
+
+
+@pytest.mark.skipif(shutil.which("dotenvx") is None, reason="dotenvx binary not installed")
+def test_the_keys_file_of_a_partial_secret_file_is_gitignored(partial_repo: Path) -> None:
+    """``--all`` encrypts the secret file with the real dotenvx, which writes a key beside it."""
+    result = runner.invoke(app, ["lock", "--all", "--force"])
+
+    out = _flat(result.output)
+    assert result.exit_code == 0, result.output
+    assert (partial_repo / "partial" / ".env.keys").is_file()
+    assert "Added partial/.env.keys to .gitignore" in out
+    assert "ready to commit" in out
+    assert _git(partial_repo, "check-ignore", "-q", "partial/.env.keys").returncode == 0
+
+
+def test_check_all_writes_no_gitignore(partial_repo: Path) -> None:
+    """``--all --check`` encrypts no secret file, so it has no keys file to gitignore."""
+    (partial_repo / "partial" / ".env.keys").write_text(
+        "DOTENV_PRIVATE_KEY_PRODUCTION=" + "cd" * 32 + "\n", encoding="utf-8"
+    )
+
+    result = runner.invoke(app, ["lock", "--all", "--check"])
+
+    assert result.exit_code == 1, result.output  # both files still need encryption
+    assert not (partial_repo / ".gitignore").exists()

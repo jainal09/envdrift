@@ -76,9 +76,10 @@ class TestEnsureHookFileExisting:
         assert "echo existing" in content
         assert "# >>> envdrift hook: pre-commit" in content
 
-    def test_existing_hook_with_marker_is_not_rewritten(self, tmp_path: Path):
+    def test_existing_hook_with_its_block_is_not_rewritten(self, tmp_path: Path):
         hook_path = tmp_path / "pre-commit"
-        original = "#!/bin/sh\n# >>> envdrift hook: pre-commit\n# <<< envdrift hook: pre-commit\n"
+        block = hook_check._format_hook_block(hook_check._PRE_COMMIT_HOOK_LINES)
+        original = "#!/bin/sh\n" + block
         hook_path.write_text(original)
         hook_path.chmod(0o755)
 

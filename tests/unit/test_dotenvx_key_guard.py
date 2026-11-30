@@ -309,14 +309,22 @@ def test_refusals_happen_before_dotenvx_and_change_nothing(tmp_path: Path):
     ],
     ids=["directory", "non-utf8"],
 )
-def test_an_unreadable_keys_file_is_a_clean_dotenvx_error(tmp_path: Path, make_keys, message):
-    """B2: a directory or non-UTF-8 keys file never escapes as a traceback."""
+@pytest.mark.parametrize("held_key", [None, K1], ids=["held-in-the-file", "given"])
+def test_an_unreadable_keys_file_is_a_clean_dotenvx_error(
+    tmp_path: Path, make_keys, message, held_key
+):
+    """B2: a directory or non-UTF-8 keys file never escapes as a traceback.
+
+    A key given to encrypt with (ephemeral mode's vault key, #966) does not change that:
+    dotenvx still reads the keys file it is handed and rewrites it, one that is not UTF-8
+    lossily, so it is refused before dotenvx runs.
+    """
     env_file, keys_file = _setup(tmp_path)
     make_keys(keys_file)
     wrapper, seen = _wrapper(_encrypt_values)
 
     with pytest.raises(DotenvxError, match=message):
-        wrapper.encrypt(env_file)
+        wrapper.encrypt(env_file, held_key=held_key)
 
     assert seen == []
 

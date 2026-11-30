@@ -116,7 +116,10 @@ def test_lock_check_leaves_the_pre_commit_config_as_it_is(
     assert (git_repo / ".pre-commit-config.yaml").read_text(encoding="utf-8") == _PRECOMMIT_CONFIG
     assert _status(git_repo, env) == ""
     assert "Missing envdrift pre-commit hook(s) in" in out, out
-    assert "`envdrift lock --check` does not set up git hooks: `envdrift lock` does." in out, out
+    assert (
+        "`envdrift lock --check` does not set up git hooks: `envdrift lock` does, "
+        "or says why it cannot." in out
+    ), out
 
 
 def test_lock_check_writes_no_direct_git_hook(git_repo: Path, env: dict[str, str]) -> None:
@@ -131,6 +134,32 @@ def test_lock_check_writes_no_direct_git_hook(git_repo: Path, env: dict[str, str
     assert result.returncode == 0, out
     assert sorted(path.name for path in hooks.iterdir()) == before
     assert "pre-commit (not found), pre-push (not found)" in out, out
+
+
+@pytest.mark.parametrize(
+    ("section", "error"),
+    [
+        ('method = "husky"', "Unknown git_hook_check.method value."),
+        ('method = "precommit.yaml"', "git_hook_check.precommit_config is required"),
+    ],
+    ids=["unknown-method", "precommit-without-config"],
+)
+def test_lock_check_fails_on_a_wrong_hook_setting_as_lock_does(
+    git_repo: Path, env: dict[str, str], section: str, error: str
+) -> None:
+    """It exited 0 with a warning that `envdrift lock` sets the hooks up, which fails too."""
+    _encrypted_project(git_repo, env)
+    (git_repo / "envdrift.toml").write_text(
+        f"[git_hook_check]\n{section}\n\n{_DUMMY_VAULT}", encoding="utf-8"
+    )
+
+    for args in (["lock", "--check"], ["lock"]):
+        result = _run(args, git_repo, env)
+
+        out = _flat(result)
+        assert result.returncode == 1, out
+        assert f"[ERROR] {error}" in out, out
+        assert "[WARN]" not in out, out
 
 
 _HVAC = importlib.util.find_spec("hvac") is not None
@@ -175,4 +204,7 @@ def test_sync_verify_leaves_the_pre_commit_config_as_it_is(
     assert result.returncode == 0, out
     assert (git_repo / ".pre-commit-config.yaml").read_text(encoding="utf-8") == _PRECOMMIT_CONFIG
     assert _status(git_repo, env) == ""
-    assert "`envdrift sync --verify` does not set up git hooks: `envdrift sync` does." in out, out
+    assert (
+        "`envdrift sync --verify` does not set up git hooks: `envdrift sync` does, "
+        "or says why it cannot." in out
+    ), out

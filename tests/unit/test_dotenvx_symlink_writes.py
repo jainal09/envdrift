@@ -93,3 +93,22 @@ def test_normalized_metadata_goes_to_the_target_of_a_symlinked_env_file(tmp_path
     assert target.read_bytes() == (
         b'DOTENV_PUBLIC_KEY_PRODUCTION="03ab"\n\n# .env.production\nA=encrypted:x\n'
     )
+
+
+def test_the_renamed_key_goes_to_the_target_of_a_symlinked_keys_file(tmp_path: Path) -> None:
+    """The keys file's rename is the other write: the link stays, its target gets the name."""
+    link, target = _link(
+        tmp_path, ".env.keys", b"# postgresql.env\nDOTENV_PRIVATE_KEY_POSTGRESQLDEVELOPMENT=1f\n"
+    )
+    env_file = tmp_path / "config" / "postgresql.env"
+    env_file.write_bytes(b'DOTENV_PUBLIC_KEY_POSTGRESQLDEVELOPMENT="03ab"\nA=encrypted:x\n')
+
+    normalize_dotenvx_metadata(env_file, link, "production")
+
+    _assert_still_linked(link, target)
+    assert target.read_bytes() == b"# .env.production\nDOTENV_PRIVATE_KEY_PRODUCTION=1f\n"
+    assert env_file.read_bytes() == b'DOTENV_PUBLIC_KEY_PRODUCTION="03ab"\nA=encrypted:x\n'
+    assert sorted(path.name for path in (tmp_path / "config").iterdir()) == [
+        ".env.keys",
+        "postgresql.env",
+    ]

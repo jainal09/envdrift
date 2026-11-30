@@ -151,5 +151,6 @@ def test_declined_custom_env_file_keeps_its_header(
 
     result = CliRunner().invoke(app, ["lock"], input="n\n")
 
+    assert result.exit_code == 1, result.output  # a declined file is left in plaintext (#969)
     assert "skipped (user declined)" in " ".join(result.output.split())
     assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before

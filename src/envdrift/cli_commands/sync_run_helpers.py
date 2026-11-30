@@ -68,14 +68,14 @@ def _require_schema(request: SyncRequest) -> None:
 
 
 def _raise_hook_errors(config_file: Path | None, *, verify: bool = False) -> None:
-    from envdrift.integrations.hook_check import check_git_hook_setup, ensure_git_hook_setup
+    from envdrift.integrations.hook_check import ensure_git_hook_setup
 
     if verify:
         # --verify modifies nothing, git hooks included: it wrote the pre-commit config
         # (#942). It reports a missing hook, and its exit code stays the drift verdict.
-        from .sync_helpers import warn_hook_problems
+        from .sync_helpers import report_hook_problems
 
-        warn_hook_problems(check_git_hook_setup(config_file=config_file), "sync", "--verify")
+        report_hook_problems(config_file, "sync", "--verify")
         return
     errors = ensure_git_hook_setup(config_file=config_file)
     for error in errors:

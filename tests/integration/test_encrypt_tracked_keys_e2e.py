@@ -12,12 +12,13 @@ The tests run the real ``envdrift`` CLI, the real dotenvx binary and real git.
 from __future__ import annotations
 
 import re
-import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from tests.helpers import native_path, run_printed
 
 pytestmark = [
     pytest.mark.integration,
@@ -67,7 +68,8 @@ def test_encrypt_fails_closed_on_a_tracked_keys_file(
     assert "encrypted:" in (git_repo / "t.env").read_text(encoding="utf-8")
     untrack = re.search(r"Run `(git rm --cached -- [^`]+)`, commit that", out)
     assert untrack, out
-    _git(git_repo, env, *shlex.split(untrack.group(1))[1:])
+    untracked = run_printed(untrack.group(1), git_repo, env)
+    assert untracked.returncode == 0, _flat(untracked)
     assert ".env.keys" not in _git(git_repo, env, "add", "--dry-run", "-A")
     ignored = _run(["git", "check-ignore", "-q", ".env.keys"], git_repo, env)
     assert ignored.returncode == 0, _flat(ignored)
@@ -88,8 +90,8 @@ def test_encrypt_fails_closed_when_a_rule_re_includes_the_keys_file(
     out = _flat(result)
     assert result.returncode == 1, out
     assert (
-        "git does not ignore config/.env.keys, which holds the private key: a rule in your "
-        "git ignore files re-includes it" in out
+        f"git does not ignore {native_path('config/.env.keys')}, which holds the private key: "
+        "a rule in your git ignore files re-includes it" in out
     ), out
     assert "config/.env.keys" in _git(git_repo, env, "add", "--dry-run", "-A")
 
@@ -103,3 +105,97 @@ def test_encrypt_still_succeeds_when_git_ignores_the_new_keys_file(
 
     assert result.returncode == 0, _flat(result)
     assert ".env.keys" not in _git(git_repo, env, "add", "--dry-run", "-A")
+
+
+def _symlink(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("making a symlink needs privileges on Windows")
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+class TestSymlinkedKeysFile:
+    """`git add .` stages a symlinked ``.env.keys`` as the link, and its target where that is.
+
+    Only the target was gitignored and checked. A link to a keys file outside the
+    repository got no entry at all, encrypt exited 0, and `git add .` staged the link. In
+    a clone without that file the link is broken, and dotenvx writes the next private key
+    in its place, a tracked path that `git commit -a` commits.
+    """
+
+    def test_the_link_to_a_keys_file_outside_the_repository_is_not_staged(
+        self,
+        git_repo: Path,
+        env: dict[str, str],
+        envdrift_cmd: list[str],
+        tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        shared = tmp_path_factory.mktemp("shared")
+        (shared / ".env.keys").write_bytes(b"")
+        _symlink(git_repo / ".env.keys", shared / ".env.keys")
+        (git_repo / "t.env").write_text("API_KEY=" + "abc-" + "123\n", encoding="utf-8")
+
+        result = _run([*envdrift_cmd, "encrypt", "t.env"], git_repo, env)
+
+        assert result.returncode == 0, _flat(result)
+        assert (git_repo / ".env.keys").is_symlink()
+        keys = (shared / ".env.keys").read_text(encoding="utf-8")
+        assert re.search(r"^DOTENV_PRIVATE_KEY_\w+=\w", keys, re.MULTILINE), keys
+        assert ".env.keys" not in _git(git_repo, env, "add", "--dry-run", "-A")
+
+    def test_a_tracked_target_is_named_and_the_advice_untracks_it(
+        self, git_repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """The error named the link: its `git rm --cached -- .env.keys` matched no file."""
+        (git_repo / "keys").mkdir()
+        (git_repo / "keys" / ".env.keys").write_text(
+            "DOTENV_PRIVATE_KEY_T=" + "old\n", encoding="utf-8"
+        )
+        _git(git_repo, env, "add", "keys/.env.keys")
+        _git(git_repo, env, "commit", "-q", "-m", "keys")
+        _symlink(git_repo / ".env.keys", Path("keys") / ".env.keys")
+        (git_repo / "t.env").write_text("API_KEY=" + "abc-" + "123\n", encoding="utf-8")
+
+        result = _run([*envdrift_cmd, "encrypt", "t.env"], git_repo, env)
+
+        out = _flat(result)
+        assert result.returncode == 1, out
+        assert (
+            "git tracks keys/.env.keys, which holds the private key (.env.keys leads to it "
+            "through a symlink)" in out
+        ), out
+        untrack = re.search(r"Run `(git -C keys rm --cached -- [^`]+)`, commit that", out)
+        assert untrack, out
+        untracked = run_printed(untrack.group(1), git_repo, env)
+        assert untracked.returncode == 0, _flat(untracked)
+        staged = _git(git_repo, env, "add", "--dry-run", "-A")
+        assert ".env.keys" not in staged.replace(".gitignore", ""), staged
+
+    def test_a_tracked_link_fails_closed_and_the_advice_untracks_it(
+        self,
+        git_repo: Path,
+        env: dict[str, str],
+        envdrift_cmd: list[str],
+        tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        shared = tmp_path_factory.mktemp("shared")
+        (shared / ".env.keys").write_bytes(b"")
+        _symlink(git_repo / ".env.keys", shared / ".env.keys")
+        _git(git_repo, env, "add", ".env.keys")
+        _git(git_repo, env, "commit", "-q", "-m", "link")
+        (git_repo / "t.env").write_text("API_KEY=" + "abc-" + "123\n", encoding="utf-8")
+
+        result = _run([*envdrift_cmd, "encrypt", "t.env"], git_repo, env)
+
+        out = _flat(result)
+        assert result.returncode == 1, out
+        assert "git tracks .env.keys, a symlink to the private-key file" in out, out
+        assert "encrypted:" in (git_repo / "t.env").read_text(encoding="utf-8")
+        untrack = re.search(r"Run `(git rm --cached -- [^`]+)` and commit that", out)
+        assert untrack, out
+        untracked = run_printed(untrack.group(1), git_repo, env)
+        assert untracked.returncode == 0, _flat(untracked)
+        assert ".env.keys" not in _git(git_repo, env, "add", "--dry-run", "-A")
+        assert (git_repo / ".env.keys").is_symlink()

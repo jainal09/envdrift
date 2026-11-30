@@ -11,12 +11,13 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from tests.helpers import native_path, run_printed
 
 from envdrift.integrations.dotenvx_keys import private_key_scalar, public_key_for
 from envdrift.sync.operations import EnvKeysFile
@@ -110,15 +111,16 @@ class TestDeclinedPrompt:
         )
 
         out = _norm(result)
+        env_file = native_path("svc/.env.production")
         assert result.returncode == 1, out
-        assert "svc/.env.production - skipped (user declined)" in out
+        assert f"{env_file} - skipped (user declined)" in out
         assert "ready to commit" not in out
         assert "Lock complete" not in out
         assert (
             "Not locked: 1 file(s) left in plaintext because encrypting them was declined: "
-            "svc/.env.production." in out
+            f"{env_file}." in out
         )
-        assert "svc/.env.production: left in plaintext (encryption declined)" in out
+        assert f"{env_file}: left in plaintext (encryption declined)" in out
         assert files["svc"].read_bytes() == before
 
     def test_declined_file_is_named_when_another_file_fails(
@@ -138,9 +140,10 @@ class TestDeclinedPrompt:
         )
 
         out = _norm(result)
+        env_file = native_path("svc/.env.production")
         assert result.returncode == 1, out
         assert "gone - error: folder does not exist" in out
-        assert "svc/.env.production: left in plaintext (encryption declined)" in out
+        assert f"{env_file}: left in plaintext (encryption declined)" in out
         assert "ready to commit" not in out
         assert files["svc"].read_bytes() == before
 
@@ -155,9 +158,9 @@ class TestDeclinedPrompt:
 
         out = _norm(result)
         assert result.returncode == 1, out
-        assert "api/.env.production - encrypted" in out
-        assert "encrypting them was declined: web/.env.production." in out
-        assert "declined: api/" not in out
+        assert f"{native_path('api/.env.production')} - encrypted" in out
+        assert f"encrypting them was declined: {native_path('web/.env.production')}." in out
+        assert f"declined: api{os.sep}" not in out
         assert "encrypted:" in files["api"].read_text(encoding="utf-8")
         assert files["web"].read_text(encoding="utf-8") == "API_TOKEN=web-plain-secret\n"
 
@@ -271,7 +274,8 @@ class TestCustomEnvFileHeaderPutBack:
         result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
 
         out = _norm(result)
-        assert "svc/custom.env - skipped (user declined)" in out
+        assert result.returncode == 1, out
+        assert f"{native_path('svc/custom.env')} - skipped (user declined)" in out
         assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
 
     def test_declined_file_decrypted_for_editing_keeps_both_key_names(
@@ -288,7 +292,8 @@ class TestCustomEnvFileHeaderPutBack:
         result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
 
         out = _norm(result)
-        assert "svc/custom.env - skipped (user declined)" in out
+        assert result.returncode == 1, out
+        assert f"{native_path('svc/custom.env')} - skipped (user declined)" in out
         assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
 
     def test_undone_re_label_leaves_both_files_as_they_were(
@@ -377,7 +382,8 @@ class TestPlainEnvHeaderPutBack:
         result = _lock(envdrift_cmd, [], tmp_path / "project", _child_env(integration_env), "n\n")
 
         out = _norm(result)
-        assert "svc/.env - skipped (user declined)" in out
+        assert result.returncode == 1, out
+        assert f"{native_path('svc/.env')} - skipped (user declined)" in out
         assert ((svc / ".env").read_bytes(), (svc / ".env.keys").read_bytes()) == before
 
     def test_encrypted_file_gets_the_environment_names(
@@ -397,6 +403,18 @@ class TestPlainEnvHeaderPutBack:
         assert "DOTENV_PUBLIC_KEY=" not in env_text
         assert "DOTENV_PRIVATE_KEY_PRODUCTION=" in keys_text
         assert "DOTENV_PRIVATE_KEY=" not in keys_text
+
+
+PARTIAL_CONFIG = """
+[partial_encryption]
+enabled = true
+
+[[partial_encryption.environments]]
+name = "production"
+clear_file = "partial/.env.production.clear"
+secret_file = "partial/.env.production.secret"
+combined_file = "partial/.env.production"
+"""
 
 
 def _git(repo: Path, env: dict[str, str], *args: str) -> str:
@@ -487,12 +505,13 @@ class TestKeysFileStaysUnstaged:
 
         out = _norm(result)
         assert result.returncode == 1, out
-        assert "git tracks svc/.env.keys, which holds the private key" in out
+        assert f"git tracks {native_path('svc/.env.keys')}, which holds the private key" in out
         assert "ready to commit" not in out
         assert "Lock complete" not in out
         untrack = re.search(r"Run `(git rm --cached -- [^`]+)`, commit that", out)
         assert untrack, out
-        _git(repo, env, *shlex.split(untrack.group(1))[1:])
+        untracked = run_printed(untrack.group(1), repo, env)
+        assert untracked.returncode == 0, untracked.stdout + untracked.stderr
         assert "svc/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
 
     def test_a_re_included_keys_file_fails_closed(
@@ -506,8 +525,87 @@ class TestKeysFileStaysUnstaged:
         out = _norm(result)
         assert result.returncode == 1, out
         assert (
-            "git does not ignore svc/.env.keys, which holds the private key: a rule in your "
-            "git ignore files re-includes it"
+            f"git does not ignore {native_path('svc/.env.keys')}, which holds the private key: "
+            "a rule in your git ignore files re-includes it"
         ) in out
         assert "ready to commit" not in out
         assert "svc/.env.keys" in _git(repo, env, "add", "-A", "--dry-run")
+
+    def _partial_environment(self, repo: Path) -> Path:
+        """A partial-encryption environment in ``partial``, a folder that holds no key."""
+        config = repo / "envdrift.toml"
+        config.write_text(config.read_text(encoding="utf-8") + PARTIAL_CONFIG, encoding="utf-8")
+        folder = repo / "partial"
+        folder.mkdir()
+        (folder / ".env.production.clear").write_text("PUBLIC_URL=x\n", encoding="utf-8")
+        (folder / ".env.production.secret").write_text("DB_PASSWORD=plain\n", encoding="utf-8")
+        return folder
+
+    @pytest.mark.parametrize(
+        ("args", "answers"),
+        [(["--all", "--force"], None), (["--all"], "y\n")],
+        ids=["force", "interactive"],
+    )
+    def test_the_keys_file_lock_all_writes_for_a_secret_file_is_gitignored(
+        self,
+        args: list[str],
+        answers: str | None,
+        repo: Path,
+        env: dict[str, str],
+        envdrift_cmd: list[str],
+    ) -> None:
+        """``--all`` encrypts a ``.secret`` file after the mappings, writing a key beside it."""
+        folder = self._partial_environment(repo)
+
+        result = _lock(envdrift_cmd, args, repo, env, answers)
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert f"{native_path('partial/.env.production.secret')} - encrypted" in out
+        assert "ready to commit" in out
+        assert (folder / ".env.keys").is_file()
+        assert "partial/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+        _git(repo, env, "check-ignore", "-q", "partial/.env.keys")
+
+    def test_a_re_included_keys_file_of_a_secret_file_fails_closed(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        folder = self._partial_environment(repo)
+        (folder / ".gitignore").write_text("!.env.keys\n", encoding="utf-8")
+
+        result = _lock(envdrift_cmd, ["--all", "--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert (
+            f"git does not ignore {native_path('partial/.env.keys')}, which holds the private key: "
+            "a rule in your git ignore files re-includes it"
+        ) in out
+        assert "ready to commit" not in out
+        assert "partial/.env.keys" in _git(repo, env, "add", "-A", "--dry-run")
+
+    def test_a_symlinked_keys_file_is_gitignored_as_the_link(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """`git add -A` stages the link itself: its target outside the repository got the
+        only check, so lock said the files were ready to commit and the link was staged."""
+        if sys.platform == "win32":
+            pytest.skip("making a symlink needs privileges on Windows")
+        shared = repo.parent / "shared"
+        shared.mkdir()
+        (shared / "svc.keys").write_bytes(b"")
+        link = repo / "svc" / ".env.keys"
+        try:
+            link.symlink_to(Path("..") / ".." / "shared" / "svc.keys")
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not permitted here")
+
+        result = _lock(envdrift_cmd, ["--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "ready to commit" in out
+        assert link.is_symlink(), "the link was replaced by a regular file"
+        assert "DOTENV_PRIVATE_KEY_PRODUCTION=" in (shared / "svc.keys").read_text(encoding="utf-8")
+        assert "svc/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+        _git(repo, env, "check-ignore", "-q", "svc/.env.keys")

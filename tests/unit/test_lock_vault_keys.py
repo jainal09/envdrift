@@ -56,12 +56,15 @@ class _Vault:
 def lock_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Point ``lock`` at one mapping of ``svc`` and the in-memory vault it is given."""
 
-    def _use(vault: _Vault, *, ephemeral: bool = False) -> Path:
+    def _use(vault: _Vault, *, ephemeral: bool = False, env_file: str | None = None) -> Path:
         (tmp_path / "svc").mkdir(exist_ok=True)
         config = SyncConfig(
             mappings=[
                 ServiceMapping(
-                    secret_name="svc-key", folder_path=tmp_path / "svc", environment="production"
+                    secret_name="svc-key",
+                    folder_path=tmp_path / "svc",
+                    environment="production",
+                    env_file=Path(env_file) if env_file else None,
                 )
             ],
             ephemeral_keys=ephemeral,
@@ -246,3 +249,66 @@ class TestEphemeralEncryptedFile:
 
         assert result.exit_code == 0, result.output
         assert "skipped (already encrypted)" in _flat(result.output)
+
+
+@needs_dotenvx
+class TestEphemeralLeftoverKeysFile:
+    """An ephemeral mapping encrypts with the vault key: a keys file left in its folder is not it.
+
+    For a custom ``env_file`` or a plain ``.env``, lock renamed the key names in that file
+    first, so an old generated key next to a different canonical one refused the file, and
+    the vault key lock had fetched never encrypted it. dotenvx still reads and rewrites the
+    keys file it is handed, though, and re-encodes one that is not UTF-8, so that one is
+    refused before dotenvx runs.
+    """
+
+    GENERATED = {"custom.env": "DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT", ".env": "DOTENV_PRIVATE_KEY"}
+
+    @pytest.mark.parametrize("name", ["custom.env", ".env"])
+    @pytest.mark.parametrize(
+        ("args", "answers"), [(["--force"], None), ([], "y\n")], ids=["force", "interactive"]
+    )
+    def test_old_keys_there_do_not_stop_the_vault_key(
+        self, lock_project, name: str, args: list[str], answers: str | None
+    ) -> None:
+        vault_key = _new_key()
+        svc = lock_project(
+            _Vault({"svc-key": f"{KEY_NAME}={vault_key}"}), ephemeral=True, env_file=name
+        )
+        (svc / name).write_text("API_TOKEN=plain\n", encoding="utf-8")
+        # What dotenvx and an earlier, non-ephemeral sync left: neither is the vault key.
+        keys = f"# {name}\n{self.GENERATED[name]}={_new_key()}\n{KEY_NAME}={_new_key()}\n"
+        (svc / ".env.keys").write_text(keys, encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--sync-keys", *args], input=answers)
+
+        out = _flat(result.output)
+        assert result.exit_code == 0, result.output
+        assert "holds two different keys" not in out
+        text = (svc / name).read_text(encoding="utf-8")
+        assert "encrypted:" in text
+        assert public_key_values(text) == [public_key_for(vault_key)]
+        assert "DOTENV_PUBLIC_KEY_PRODUCTION=" in text  # the header still gets the canonical name
+        assert (svc / ".env.keys").read_text(encoding="utf-8") == keys
+
+    @pytest.mark.parametrize("name", ["custom.env", ".env.production"])
+    def test_a_keys_file_that_is_not_utf8_is_refused_before_dotenvx_rewrites_it(
+        self, lock_project, name: str
+    ) -> None:
+        """dotenvx 2.x rewrites its ``-fk`` file on every encrypt, and this one lossily."""
+        svc = lock_project(
+            _Vault({"svc-key": f"{KEY_NAME}={_new_key()}"}),
+            ephemeral=True,
+            env_file=name if name == "custom.env" else None,
+        )
+        (svc / name).write_text("API_TOKEN=plain\n", encoding="utf-8")
+        keys = b"\xff\xfe not a keys file \x80\n"
+        (svc / ".env.keys").write_bytes(keys)
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "it is not valid UTF-8. Nothing was changed." in out
+        assert (svc / name).read_text(encoding="utf-8") == "API_TOKEN=plain\n"
+        assert (svc / ".env.keys").read_bytes() == keys

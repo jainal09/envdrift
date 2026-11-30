@@ -117,7 +117,7 @@ class _PullPartialState:
 
 
 def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
-    from envdrift.integrations.hook_check import check_git_hook_setup, ensure_git_hook_setup
+    from envdrift.integrations.hook_check import ensure_git_hook_setup
     from envdrift.sync.config import SyncConfig as SyncConfigClass
 
     sync_config, vault_client, effective_provider, _, _, _ = runtime.load_sync(
@@ -130,7 +130,7 @@ def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
     if getattr(request, "check_only", False):
         # lock --check changes nothing, git hooks included: it wrote the pre-commit config
         # (#942). It reports a missing hook, and its exit code stays the files' verdict.
-        warn_hook_problems(check_git_hook_setup(config_file=request.config_file), "lock", "--check")
+        report_hook_problems(request.config_file, "lock", "--check")
     else:
         _raise_hook_errors(ensure_git_hook_setup(config_file=request.config_file))
 
@@ -158,16 +158,22 @@ def _raise_hook_errors(errors: list[str]) -> None:
         raise typer.Exit(code=1)
 
 
-def warn_hook_problems(problems: list[str], command: str, flag: str) -> None:
-    """Warn about each git hook problem that ``envdrift <command> <flag>``, a check, found.
+def report_hook_problems(config_file: Path | None, command: str, flag: str) -> None:
+    """Report the git hook problems of ``envdrift <command> <flag>``, a check (#942).
 
-    The check sets nothing up (#942), so it names the run that does. It does not fail on
-    them: its exit code is the verdict on what it checks, and a CI clone has no local hooks.
+    The check sets no hook up. A wrong ``[git_hook_check]`` setting fails it, exit 1, as it
+    fails ``envdrift <command>``: it is wrong in every checkout. A problem with a hook is a
+    warning that names the run that sets hooks up: the exit code is the verdict on what the
+    check checks, and a CI clone has no local hooks. That run can fail on the problem too (a
+    hook that is not a shell script, a folder that is not a git checkout), and says why.
     """
-    for problem in problems:
+    from envdrift.integrations.hook_check import check_git_hook_config, check_git_hook_setup
+
+    _raise_hook_errors(check_git_hook_config(config_file=config_file))
+    for problem in check_git_hook_setup(config_file=config_file):
         print_warning(
             f"{problem.rstrip('.')}. `envdrift {command} {flag}` does not set up git hooks: "
-            f"`envdrift {command}` does."
+            f"`envdrift {command}` does, or says why it cannot."
         )
 
 

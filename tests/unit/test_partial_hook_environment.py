@@ -32,6 +32,7 @@ from envdrift.cli import app
 from envdrift.config import PartialEncryptionEnvironmentConfig
 from envdrift.core.partial_encryption import (
     _git_skip_worktree,
+    _index_marks,
     push_partial_encryption,
     unprotected_reason,
 )
@@ -56,22 +57,30 @@ _HOOKS = [
 _ENCRYPTED = 'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nJWT_SECRET="encrypted:BAAA"\n'
 
 
+def _outside_the_hook() -> dict[str, str]:
+    """This process's environment without the variables the tests export as a hook gets them."""
+    return {key: value for key, value in os.environ.items() if key not in _HOOK_VARIABLES}
+
+
 def _git(cwd: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
     """Run git in ``cwd``, outside the hook unless ``env`` is given."""
     if env is None:
-        env = {key: value for key, value in os.environ.items() if key not in _HOOK_VARIABLES}
+        env = _outside_the_hook()
     config = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
     return subprocess.run(
         ["git", *config, *args], cwd=cwd, env=env, capture_output=True, text=True, check=True
     ).stdout
 
 
-def _flag(repo: Path, path: str, *, in_the_hook: bool = False) -> str:
+def _flag(repo: Path, path: str, *, in_the_hook: bool = False, index: Path | None = None) -> str:
     """``git ls-files -v``'s tag for ``path`` in ``repo``: ``S`` skip-worktree, ``H`` tracked.
 
-    Asked outside the hook, or ``in_the_hook``: of the index the hook's git uses.
+    Asked outside the hook, or ``in_the_hook``: of the index the hook's git uses; or of the
+    index file ``index``.
     """
     env = dict(os.environ) if in_the_hook else None
+    if index is not None:
+        env = {**_outside_the_hook(), "GIT_INDEX_FILE": str(index)}
     return _git(repo, "ls-files", "-v", "--", path, env=env).split(" ", 1)[0]
 
 
@@ -276,6 +285,8 @@ def test_pull_partial_in_a_superprojects_hook_protects_the_submodules_secret(
 _COMMITS = {
     # (A) git commit <path>: the hook's index is next-index-<pid>.lock, which git deletes.
     "partial": (["commit", "-qm", "partial", "a.txt"], False, "H"),
+    # git commit <path> that a later hook (commit-msg) aborts: git deletes that index too.
+    "aborted partial": (["commit", "-qm", "aborted", "a.txt"], False, "H"),
     # (B) git commit -a that a later hook (commit-msg) aborts: git deletes index.lock.
     "aborted -a": (["commit", "-qam", "aborted"], False, "H"),
     # git commit -a that completes keeps the mark, but the hook cannot know it will.
@@ -283,6 +294,59 @@ _COMMITS = {
     # A plain git commit marks .git/index itself, which keeps it.
     "plain": (["commit", "-qm", "plain"], True, "S"),
 }
+
+
+def _repo_tracking_a_secret(tmp_path: Path) -> Path:
+    """A repository that tracks ``config/.env.secret`` and ``a.txt``."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "config").mkdir()
+    (repo / "config" / ".env.secret").write_text("API_KEY=x\n", encoding="utf-8")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    return repo
+
+
+def _commit_with_a_marking_hook(
+    repo: Path, kind: str, index: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Make the commit ``kind`` (``_COMMITS``) of a change to ``a.txt`` in ``repo``, by real git.
+
+    Its ``pre-commit`` hook marks the secret file, and prints what ``_git_skip_worktree``
+    said and, when that is False, ``unprotected_reason``; a ``commit-msg`` hook aborts an
+    ``aborted`` kind. git runs outside the hook, with GIT_INDEX_FILE ``index`` when given.
+    """
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    mark = (
+        "from pathlib import Path; "
+        "from envdrift.core.partial_encryption import _git_skip_worktree, unprotected_reason; "
+        "path = Path('config/.env.secret').resolve(); marked = _git_skip_worktree(path); "
+        "print('MARKED=' + str(marked)); marked or print('REASON=' + unprotected_reason(path))"
+    )
+    python = Path(sys.executable).as_posix()
+    (hooks / "pre-commit").write_text(f'#!/bin/sh\nexec "{python}" -c "{mark}"\n', encoding="utf-8")
+    (hooks / "pre-commit").chmod(0o755)
+    if kind.startswith("aborted"):
+        (hooks / "commit-msg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (hooks / "commit-msg").chmod(0o755)
+    env = _outside_the_hook()
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    (repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+    if kind == "plain":
+        _git(repo, "add", "a.txt", env=env)
+    env["PYTHONPATH"] = str(Path(envdrift.__file__).resolve().parents[1])
+    return subprocess.run(
+        ["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "user.name=t"]
+        + ["-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *_COMMITS[kind][0]],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
 
 
 @pytest.mark.parametrize("kind", list(_COMMITS))
@@ -297,50 +361,141 @@ def test_a_mark_git_may_discard_with_the_hooks_index_is_not_called_applied(
     plaintext (#1031). envdrift calls a mark applied only when it is made in the index
     git keeps.
     """
-    command, called_applied, flag = _COMMITS[kind]
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    (repo / "config").mkdir()
-    (repo / "config" / ".env.secret").write_text("API_KEY=x\n", encoding="utf-8")
-    (repo / "a.txt").write_text("a\n", encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "init")
-    hooks = repo / ".git" / "hooks"
-    hooks.mkdir(exist_ok=True)
-    mark = (
-        "from pathlib import Path; "
-        "from envdrift.core.partial_encryption import _git_skip_worktree, unprotected_reason; "
-        "path = Path('config/.env.secret').resolve(); marked = _git_skip_worktree(path); "
-        "print('MARKED=' + str(marked)); marked or print('REASON=' + unprotected_reason(path))"
-    )
-    python = Path(sys.executable).as_posix()
-    (hooks / "pre-commit").write_text(f'#!/bin/sh\nexec "{python}" -c "{mark}"\n', encoding="utf-8")
-    (hooks / "pre-commit").chmod(0o755)
-    if kind == "aborted -a":
-        (hooks / "commit-msg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        (hooks / "commit-msg").chmod(0o755)
-    (repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
-    if kind == "plain":
-        _git(repo, "add", "a.txt")
-    env = {key: value for key, value in os.environ.items() if key not in _HOOK_VARIABLES}
-    env["PYTHONPATH"] = str(Path(envdrift.__file__).resolve().parents[1])
+    _, called_applied, flag = _COMMITS[kind]
+    repo = _repo_tracking_a_secret(tmp_path)
 
-    commit = subprocess.run(
-        ["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "user.name=t"]
-        + ["-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *command],
-        cwd=repo,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    commit = _commit_with_a_marking_hook(repo, kind)
 
     hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
-    assert commit.returncode == (1 if kind == "aborted -a" else 0), hook_output
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
     assert f"MARKED={called_applied}" in hook_output, hook_output
     assert _flag(repo, "config/.env.secret") == flag
     if not called_applied:
-        index = "next-index-" if kind == "partial" else "index.lock"
+        index = "next-index-" if kind.endswith("partial") else "index.lock"
         assert (
             f"REASON=marked only in the index of the commit in progress ({index}"
+        ) in hook_output, hook_output
+
+
+@pytest.mark.parametrize("kind", list(_COMMITS))
+def test_a_mark_dot_git_index_had_before_the_commit_is_called_applied(
+    tmp_path: Path, kind: str
+) -> None:
+    """The decrypted secret file is marked skip-worktree in ``.git/index`` before the commit.
+
+    The index git gives the hooks of ``git commit <path>`` or ``git commit -a`` inherits
+    that mark, and envdrift took it for one the hook had made there, which git may
+    discard: the file was named unprotected. git keeps the mark of ``.git/index``
+    whatever becomes of the commit, and ``git add .`` does not stage the plaintext.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
+
+    commit = _commit_with_a_marking_hook(repo, kind)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
+    assert "MARKED=True" in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret") == "S"
+    assert "config/.env.secret" not in _git(repo, "add", "--dry-run", "-A")
+
+
+# The index each kind of commit gives its hooks while git commits from it, a copy of
+# .git/index: git commit -a's lock on .git/index, or git commit <path>'s temporary index.
+_COMMIT_INDEXES = ["index.lock", "next-index-4242.lock"]
+
+
+@pytest.mark.parametrize("name", _COMMIT_INDEXES)
+def test_a_failed_mark_of_a_file_dot_git_index_marks_is_not_one_git_may_discard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """In a commit's hook whose index another git holds locked, the mark fails.
+
+    That index inherits the mark ``.git/index`` had before the commit, and the reason
+    said the mark was made only in the index of the commit in progress, which git may
+    discard: git keeps the mark of ``.git/index`` whatever becomes of the commit.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    git_dir = repo / ".git"
+    shutil.copyfile(git_dir / "index", git_dir / name)
+    (git_dir / f"{name}.lock").write_text("", encoding="utf-8")  # another git holds it
+    monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / name))
+    monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
+    secret = repo / "config" / ".env.secret"
+
+    assert _git_skip_worktree(secret) is False
+
+    assert unprotected_reason(secret) == "skip-worktree failed"
+
+
+def test_a_mark_git_cannot_be_asked_about_is_not_called_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When git cannot run to read the index git keeps, its mark is not counted: the check
+    neither crashes nor calls the file protected on a mark it did not see."""
+    repo = _repo_tracking_a_secret(tmp_path)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
+
+    secret = repo / "config" / ".env.secret"
+    assert _index_marks(repo / ".git" / "index", repo, secret, None) is False
+
+
+def test_an_index_of_the_users_own_named_dot_lock_keeps_the_mark_it_gets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GIT_INDEX_FILE names an index the user keeps, whose name ends in ``.lock``.
+
+    envdrift took every index named so for the index of a commit in progress, which git
+    may discard: it marked the file there, and called it unprotected. Only git's lock on
+    an index, ``<name>.lock`` next to ``<name>``, is one.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    index = tmp_path / "staging.lock"
+    _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(index)})
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    monkeypatch.chdir(repo)
+
+    assert _git_skip_worktree(repo / "config" / ".env.secret") is True
+
+    assert _flag(repo, "config/.env.secret", index=index) == "S"
+
+
+# A commit made with an index of the user's own named staging.lock (GIT_INDEX_FILE): whether
+# the hook's mark is called applied, and the flag that index has once the commit is done.
+_OWN_INDEX_COMMITS = {
+    # A plain git commit gives its hooks that index itself, which keeps the mark.
+    "plain": (True, "S"),
+    # git commit -a gives them git's lock on it, staging.lock.lock, which git deletes when a
+    # later hook aborts the commit.
+    "aborted -a": (False, "H"),
+}
+
+
+@pytest.mark.parametrize("kind", list(_OWN_INDEX_COMMITS))
+def test_a_hooks_mark_in_an_index_named_dot_lock_is_called_applied_when_git_keeps_it(
+    tmp_path: Path, kind: str
+) -> None:
+    """A real ``pre-commit`` hook of a commit made with an index named ``staging.lock``.
+
+    In a plain commit the hook's index is that one, and the mark it got was called one
+    git may discard. In ``git commit -a`` it is git's lock on that index, which git
+    deletes when the commit is aborted: that mark is not called applied.
+    """
+    called_applied, flag = _OWN_INDEX_COMMITS[kind]
+    repo = _repo_tracking_a_secret(tmp_path)
+    index = tmp_path / "staging.lock"
+    _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(index)})
+
+    commit = _commit_with_a_marking_hook(repo, kind, index)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
+    assert f"MARKED={called_applied}" in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret", index=index) == flag
+    if not called_applied:
+        assert (
+            "REASON=marked only in the index of the commit in progress (staging.lock.lock)"
         ) in hook_output, hook_output

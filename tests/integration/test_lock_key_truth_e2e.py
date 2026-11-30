@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.helpers import native_path
 from tests.integration.conftest import VAULT_ROOT_TOKEN
 
 from envdrift.integrations.dotenvx_keys import private_key_scalar
@@ -470,7 +471,7 @@ class TestEncryptedUnderAnotherKey:
 
         out = _norm(result)
         assert result.returncode == 0, out
-        assert "svc/.env.production - skipped (already encrypted)" in out
+        assert f"{native_path('svc/.env.production')} - skipped (already encrypted)" in out
         assert env_file.read_bytes() == before
 
     def test_accepted_update_does_not_bless_the_file_left_under_the_old_key(

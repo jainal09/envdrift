@@ -236,7 +236,7 @@ def _read_lock_content(
     try:
         context.runtime.normalize_metadata(
             file.env_file,
-            file.keys_file,
+            _renamed_keys_file(file),
             file.environment,
             context.encryption.provider,
             check_only=context.request.check_only,
@@ -250,6 +250,16 @@ def _read_lock_content(
         state.errors.append(f"{file.env_file}: read failed - {exc}")
         state.error_count += 1
         return None
+
+
+def _renamed_keys_file(file: _LockFile) -> Path | None:
+    """The keys file whose key names lock renames with the header; None for an ephemeral mapping.
+
+    An ephemeral mapping encrypts with the vault key, held in memory, so a keys file in its
+    folder is not its key's. lock renamed the keys in it all the same, and an old generated
+    key next to a different canonical one refused the file: the vault key never encrypted it.
+    """
+    return None if file.vault_key is not None else file.keys_file
 
 
 def _record_lock_key_error(env_file: Path, error: object, state: _LockState) -> None:
@@ -267,7 +277,7 @@ def _normalize_after_encrypt(
 
     try:
         context.runtime.normalize_metadata(
-            file.env_file, file.keys_file, file.environment, context.encryption.provider
+            file.env_file, _renamed_keys_file(file), file.environment, context.encryption.provider
         )
     except (DotenvxError, OSError, ValueError) as exc:
         _record_lock_key_error(file.env_file, exc, state)
@@ -681,7 +691,9 @@ def _protect_lock_keys_files(state: _LockState) -> None:
     nothing gitignored it: the next `git add -A` staged the key while lock said the files
     were ready to commit (#1091). This is encrypt's check (``protect_keys_file``): an entry
     goes in .gitignore, and a file git still does not ignore (it tracks it, or a ``!`` rule
-    re-includes it) is an error that names the file and the fix.
+    re-includes it) is an error that names the file and the fix. It runs once lock is done
+    with every file: ``--all`` encrypts each partial-encryption secret file after the
+    mappings, and dotenvx writes a key beside it too.
     """
     from envdrift.cli_commands.encryption import protect_keys_file, unwritable_gitignore_message
 
@@ -948,7 +960,6 @@ def _encrypt_lock_files(
         _process_lock_mapping(mapping, context, state)
     if request.force and state.tasks:
         _run_lock_encrypt_tasks(context, state)
-    _protect_lock_keys_files(state)
 
 
 def _print_lock_summary(
@@ -1041,8 +1052,12 @@ def execute_lock(request: LockRequest, runtime: LockRuntime) -> None:
     state = _LockState()
     partial = _LockPartialState()
     _verify_or_sync_lock_keys(request, context, state, runtime)
-    _encrypt_lock_files(request, context, state, runtime)
-    _process_lock_partial_encryption(request, state, partial, runtime)
+    try:
+        _encrypt_lock_files(request, context, state, runtime)
+        _process_lock_partial_encryption(request, state, partial, runtime)
+    finally:
+        # After both steps, as either writes keys files, and even when one crashed (#1091).
+        _protect_lock_keys_files(state)
     _print_lock_summary(request, state, partial)
     _print_lock_issues(state)
     _finish_lock(request, state, partial)

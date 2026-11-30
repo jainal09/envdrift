@@ -47,6 +47,33 @@ _VAULT_SYNC = (
 _PRIVATE_KEY = "DOTENV_PRIVATE_KEY_PRODUCTION=" + "4c1d" * 16 + "\n"
 _EXEC_HOOK = '#!/usr/bin/env bash\nexec true "$@"\n'
 _PYTHON_HOOK = "#!/usr/bin/env python3\nimport sys\n\nsys.exit(0)\n"
+# The pre-commit block of an envdrift before #296, between the same begin and end lines as
+# the one envdrift writes now but without its guard step: the hooks it wrote still hold it.
+_OLDER_BLOCK = (
+    "# >>> envdrift hook: pre-commit\n"
+    "if ! command -v envdrift >/dev/null 2>&1; then\n"
+    '  echo "envdrift not found; aborting commit" >&2\n'
+    "  exit 1\n"
+    "fi\n"
+    "staged_files=$(git diff --cached --name-only --diff-filter=ACM)\n"
+    'key_files=$(printf "%s\\n" "$staged_files" | grep -E "(^|/)\\.env\\.keys(\\.|$)" || true)\n'
+    'env_files=$(printf "%s\\n" "$staged_files" | grep -E "(^|/)\\.env(\\.|$)" || true)\n'
+    'if [ -n "$key_files" ]; then\n'
+    '  echo "envdrift: refusing to commit .env.keys files" >&2\n'
+    "  exit 1\n"
+    "fi\n"
+    'if [ -n "$env_files" ]; then\n'
+    "  failed=0\n"
+    "  for f in $env_files; do\n"
+    '    envdrift encrypt --check "$f" || failed=1\n'
+    "  done\n"
+    "  if [ $failed -ne 0 ]; then\n"
+    '    echo "envdrift: encryption check failed" >&2\n'
+    "    exit 1\n"
+    "  fi\n"
+    "fi\n"
+    "# <<< envdrift hook: pre-commit\n"
+)
 
 
 @pytest.fixture
@@ -177,3 +204,33 @@ def test_a_hook_that_is_not_a_shell_script_is_refused_not_broken(
     _git(git_repo, env, "add", ".env.development")
     commit = _git(git_repo, env, "commit", "-q", "-m", "harmless")
     assert commit.returncode == 0, _flat(commit)
+
+
+@pytest.mark.parametrize("kind", ["emptied", "older envdrift's"])
+def test_a_block_that_is_not_envdrifts_gets_the_checks_envdrift_writes(
+    git_repo: Path, env: dict[str, str], kind: str
+) -> None:
+    """Its begin and end lines counted as installed: envdrift kept it, and commits ran no guard.
+
+    The plaintext env file staged here is one that only the guard step of the block envdrift
+    writes refuses: an emptied block runs no check, and an older envdrift's has no guard.
+    """
+    begin, end = _PRE_COMMIT_HOOK_LINES[0], _PRE_COMMIT_HOOK_LINES[-1]
+    hook = git_repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\n\n" + {"emptied": f"{begin}\n{end}\n", "older envdrift's": _OLDER_BLOCK}[kind],
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    _set_up_hooks(git_repo, env)
+    _git(git_repo, env, "add", ".env.development", "envdrift.toml")
+
+    commit = _git(git_repo, env, "commit", "-q", "-m", "plaintext")
+
+    out = _flat(commit)
+    assert commit.returncode != 0, out
+    assert "envdrift: guard scan failed" in out, out
+    committed = _git(git_repo, env, "log", "--all", "--name-only", "--format=").stdout.split()
+    assert ".env.development" not in committed, committed
+    block = _format_hook_block(_PRE_COMMIT_HOOK_LINES)
+    assert hook.read_text(encoding="utf-8") == "#!/bin/sh\n\n" + block

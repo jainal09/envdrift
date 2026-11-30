@@ -178,6 +178,12 @@ def protect_keys_file(keys_file: Path) -> str | None:
     asked whether it ignores the file. ``encrypt`` and ``lock`` (#1091) run this for the
     keys file they write or use.
 
+    A keys file that is a symlink is two paths to git: the link, which `git add .` stages
+    as a link, and the file it points to, which holds the key. Only that file was asked
+    about, so `git add .` staged the link without a word, and in a clone without the
+    file the link is broken, and dotenvx writes a new keys file in its place. Each path
+    gets its entry, and the check, in the repository that would stage it.
+
     Returns:
         None when git ignores the file, or there is none; else what is wrong and what to do.
 
@@ -186,51 +192,112 @@ def protect_keys_file(keys_file: Path) -> str | None:
     """
     if not keys_file.exists():
         return None
+    link = keys_file.is_symlink()
     added = ensure_gitignore_entries([keys_file])
+    if link:
+        added += ensure_gitignore_entries([keys_file], follow_symlinks=False)
     if added:
         print_warning(
             f"Added {', '.join(added)} to .gitignore — never commit your private keys (.env.keys)."
         )
     exposed = unignored_paths([keys_file])
-    if not exposed:
-        return None
-    return _stageable_keys_message(keys_file, exposed[0][1])
+    if exposed:
+        return _stageable_keys_message(keys_file, exposed[0][1])
+    exposed = unignored_paths([keys_file], follow_symlinks=False) if link else []
+    if exposed:
+        return _stageable_link_message(keys_file, exposed[0][1])
+    return None
 
 
 def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
-    """Why `git add .` would stage ``keys_file``, and what to do about it.
+    """Why `git add .` would stage the file that holds ``keys_file``'s key, and what to do.
 
     ``reason`` is ``unignored_paths``'s: None when git says it does not ignore the file.
+    Through a symlink that file is the one the link leads to, which git was asked about:
+    named by the link, the error gave a `git rm --cached` that matched no file git tracks.
+    So it names that file, and untracks it where git finds it (``_git_for_written_file``).
     """
-    from envdrift.core.partial_encryption import _command_word
+    from envdrift.core.partial_encryption import (
+        _command_word,
+        _git_for_written_file,
+        _shown,
+        _through_symlink,
+    )
 
+    held, name, holds = keys_file, str(keys_file), "which holds the private key"
+    untrack = f"`git rm --cached -- {_command_word(str(keys_file))}`"
+    if _through_symlink(keys_file):
+        held = keys_file.resolve()
+        name = str(_shown(held))
+        holds += f" ({keys_file} leads to it through a symlink)"
+        git, word = _git_for_written_file(keys_file)
+        untrack = f"`{git} rm --cached -- {word}`"
     if reason is not None:
         return (
-            f"git could not say whether it ignores {keys_file} ({reason}), which holds the "
-            "private key, so envdrift cannot make sure `git add .` would not stage it. "
-            "Never commit it."
+            f"git could not say whether it ignores {name} ({reason}), {holds}, so envdrift "
+            "cannot make sure `git add .` would not stage it. Never commit it."
         )
-    untrack = f"`git rm --cached -- {_command_word(str(keys_file))}`"
     try:
-        tracked: bool | None = git_tracks(keys_file)
+        tracked: bool | None = git_tracks(held)
     except GitError:
         tracked = None
     if tracked:
         return (
-            f"git tracks {keys_file}, which holds the private key, so .gitignore does not "
-            f"keep `git add .` from staging it, and the keys it held are in the history. "
-            f"Run {untrack}, commit that, and rotate those keys."
+            f"git tracks {name}, {holds}, so .gitignore does not keep `git add .` from "
+            f"staging it, and the keys it held are in the history. Run {untrack}, commit "
+            "that, and rotate those keys."
         )
     if tracked is False:
         return (
-            f"git does not ignore {keys_file}, which holds the private key: a rule in your "
-            "git ignore files re-includes it (a `!` pattern, for example), so `git add .` "
-            "would stage it. Remove that rule or make it more specific."
+            f"git does not ignore {name}, {holds}: a rule in your git ignore files "
+            "re-includes it (a `!` pattern, for example), so `git add .` would stage it. "
+            "Remove that rule or make it more specific."
         )
     return (
-        f"git does not ignore {keys_file}, which holds the private key, so `git add .` "
-        "would stage it: git tracks it, or a rule in your git ignore files re-includes "
-        f"it. If `git ls-files` lists it, run {untrack} and rotate the keys it held."
+        f"git does not ignore {name}, {holds}, so `git add .` would stage it: git tracks "
+        "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
+        f"it, run {untrack} and rotate the keys it held."
+    )
+
+
+def _stageable_link_message(link: Path, reason: str | None) -> str:
+    """Why `git add .` would stage ``link``, a symlink to a private-key file, and what to do.
+
+    git stages the link as a link, a blob that holds the path it points to, not the key.
+    But in a clone where nothing is at that path, dotenvx writes a new keys file in the
+    link's place, and `git commit -a` then commits the key. ``reason`` is
+    ``unignored_paths``'s: None when git says it does not ignore the link.
+    """
+    from envdrift.core.partial_encryption import _command_word, _shown
+
+    link_to = f"a symlink to the private-key file {_shown(link.resolve())}"
+    if reason is not None:
+        return (
+            f"git could not say whether it ignores {link} ({reason}), {link_to}, so envdrift "
+            "cannot make sure `git add .` would not stage it. Never commit it."
+        )
+    untrack = f"`git rm --cached -- {_command_word(str(link))}`"
+    try:
+        tracked: bool | None = git_tracks(link, follow_symlinks=False)
+    except GitError:
+        tracked = None
+    if tracked:
+        return (
+            f"git tracks {link}, {link_to}, so .gitignore does not keep `git add .` from "
+            "staging it: in a clone without that file the link is broken, dotenvx writes "
+            f"a new private key in its place, and `git commit -a` commits it. Run {untrack} "
+            "and commit that."
+        )
+    if tracked is False:
+        return (
+            f"git does not ignore {link}, {link_to}: a rule in your git ignore files "
+            "re-includes it (a `!` pattern, for example), so `git add .` would stage it. "
+            "Remove that rule or make it more specific."
+        )
+    return (
+        f"git does not ignore {link}, {link_to}, so `git add .` would stage it: git tracks "
+        "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
+        f"it, run {untrack} and commit that."
     )
 
 

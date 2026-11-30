@@ -8,6 +8,7 @@ dogfooding the first-run flow.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -190,3 +191,187 @@ class TestKeysFileGitWouldStage:
 
             assert exc.value.exit_code == 1
             assert any(error.startswith("git tracks .env.keys") for error in errors), errors
+
+
+def _symlink(link: Path, target: Path) -> None:
+    """``link``, a symlink to ``target``; the test is skipped where none can be made."""
+    if sys.platform == "win32":
+        pytest.skip("making a symlink needs privileges on Windows")
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+def _stageable(repo: Path) -> list[str]:
+    """What `git add -A` in ``repo`` would stage, by path (the user's global excludes aside)."""
+    result = subprocess.run(  # nosec B603, B607
+        ["git", "-c", "core.excludesfile=/dev/null", "add", "-A", "--dry-run"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.split("'")[1] for line in result.stdout.splitlines() if "'" in line]
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(  # nosec B603, B607
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        + ["-c", "commit.gpgsign=false", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+class TestSymlinkedKeysFile:
+    """`git add .` stages a symlinked keys file as the link, and its target where that is.
+
+    Only the target was gitignored and checked: the link was staged without a word, and
+    in a clone without the target dotenvx writes a new keys file in the broken link's
+    place, which `git commit -a` commits.
+    """
+
+    @pytest.fixture
+    def errors(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        printed: list[str] = []
+        monkeypatch.setattr(enc, "print_error", printed.append)
+        return printed
+
+    @pytest.fixture
+    def repo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git_init(repo)
+        monkeypatch.chdir(repo)
+        return repo
+
+    def test_a_link_to_a_keys_file_outside_the_repository_is_gitignored(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / ".env.keys", shared / ".env.keys")
+
+        assert enc.protect_keys_file(Path(".env.keys")) is None
+
+        assert (repo / ".gitignore").read_text().splitlines() == [".env.keys"]
+        assert ".env.keys" not in _stageable(repo)
+        assert (repo / ".env.keys").is_symlink()
+
+    def test_a_link_and_its_target_in_the_repository_are_both_gitignored(self, repo: Path) -> None:
+        (repo / "keys").mkdir()
+        (repo / "keys" / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / ".env.keys", Path("keys") / ".env.keys")
+
+        assert enc.protect_keys_file(Path(".env.keys")) is None
+
+        assert sorted((repo / ".gitignore").read_text().splitlines()) == [
+            ".env.keys",
+            "keys/.env.keys",
+        ]
+        assert _stageable(repo) == [".gitignore"]
+
+    def test_a_tracked_target_is_named_and_untracked_where_git_finds_it(
+        self, repo: Path, errors: list[str]
+    ) -> None:
+        """The error named the link, and its `git rm --cached -- .env.keys` matched nothing."""
+        (repo / "keys").mkdir()
+        (repo / "keys" / ".env.keys").write_text("DOTENV_PRIVATE_KEY=old\n")
+        _git(repo, "add", "keys/.env.keys")
+        _git(repo, "commit", "-q", "-m", "keys")
+        _symlink(repo / ".env.keys", Path("keys") / ".env.keys")
+
+        assert enc._protect_private_keys(Path(".env")) is False
+
+        assert errors == [
+            f"git tracks {Path('keys') / '.env.keys'}, which holds the private key (.env.keys "
+            "leads to it through a symlink), so .gitignore does not keep `git add .` from "
+            "staging it, and the keys it held are in the history. Run "
+            "`git -C keys rm --cached -- .env.keys`, commit that, and rotate those keys."
+        ]
+
+    def test_a_tracked_link_is_not_called_protected(
+        self, repo: Path, tmp_path: Path, errors: list[str]
+    ) -> None:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / ".env.keys", shared / ".env.keys")
+        _git(repo, "add", ".env.keys")
+        _git(repo, "commit", "-q", "-m", "link")
+
+        assert enc._protect_private_keys(Path(".env")) is False
+
+        assert errors == [
+            "git tracks .env.keys, a symlink to the private-key file "
+            f"{(shared / '.env.keys').resolve()}, so .gitignore does not keep `git add .` from "
+            "staging it: in a clone without that file the link is broken, dotenvx writes a "
+            "new private key in its place, and `git commit -a` commits it. Run "
+            "`git rm --cached -- .env.keys` and commit that."
+        ]
+
+    def test_a_link_a_rule_re_includes_is_not_called_protected(
+        self, repo: Path, errors: list[str]
+    ) -> None:
+        (repo / "config").mkdir()
+        (repo / "config" / ".gitignore").write_text("!.env.keys\n")
+        (repo / "real.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / "config" / ".env.keys", Path("..") / "real.keys")
+
+        assert enc._protect_private_keys(Path("config") / ".env") is False
+
+        link = Path("config") / ".env.keys"
+        assert errors == [
+            f"git does not ignore {link}, a symlink to the private-key file real.keys: a rule "
+            "in your git ignore files re-includes it (a `!` pattern, for example), so "
+            "`git add .` would stage it. Remove that rule or make it more specific."
+        ]
+
+    def test_git_failing_to_answer_for_the_link_is_not_called_protected(
+        self, repo: Path, tmp_path: Path, errors: list[str]
+    ) -> None:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / ".env.keys", shared / ".env.keys")
+        (repo / ".git" / "index").write_bytes(b"not an index")
+
+        assert enc._protect_private_keys(Path(".env")) is False
+
+        assert len(errors) == 1
+        assert errors[0].startswith(
+            "git could not say whether it ignores .env.keys (git check-ignore exited 128"
+        ), errors
+        assert errors[0].endswith(
+            f"), a symlink to the private-key file {(shared / '.env.keys').resolve()}, so "
+            "envdrift cannot make sure `git add .` would not stage it. Never commit it."
+        ), errors
+
+    def test_git_unable_to_say_it_tracks_the_link_gets_both_causes(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, errors: list[str]
+    ) -> None:
+        from envdrift.utils.git import GitError
+
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(repo / ".env.keys", shared / ".env.keys")
+        _git(repo, "add", ".env.keys")
+        _git(repo, "commit", "-q", "-m", "link")
+
+        def cannot_tell(_path: Path, **_kwargs: object) -> bool:
+            raise GitError("git could not tell")
+
+        monkeypatch.setattr(enc, "git_tracks", cannot_tell)
+
+        assert enc._protect_private_keys(Path(".env")) is False
+
+        assert errors == [
+            "git does not ignore .env.keys, a symlink to the private-key file "
+            f"{(shared / '.env.keys').resolve()}, so `git add .` would stage it: git tracks "
+            "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
+            "it, run `git rm --cached -- .env.keys` and commit that."
+        ]

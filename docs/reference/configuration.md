@@ -391,6 +391,9 @@ commands install or verify either direct git hooks or a `.pre-commit-config.yaml
 entry. `encrypt` (with or without `--check`), `decrypt`, `lock`, `pull` and `sync` set
 the hooks up, and exit 1 when they cannot. `lock --check` and `sync --verify`, which
 change nothing, write no hook and no config: they report a missing hook as a warning.
+A setting that is wrong (an unknown `method`, or `"precommit.yaml"` without
+`precommit_config`) is wrong in every checkout, so every command exits 1 on it, those
+two included.
 
 | Option | Type | Default | Description |
 |:-------|:-----|:--------|:------------|
@@ -414,8 +417,13 @@ With `method = "direct git hook"`, envdrift puts its checks in the `pre-commit` 
 an existing hook they go right after the `#!` line, before the hook's own commands, so
 they run even when the hook ends in an `exec`, as the pre-commit framework's hook does.
 A block of envdrift checks further down the hook, where an older envdrift appended it,
-is moved up. A hook counts as installed only when envdrift's checks come before every
-command in it: one that only mentions envdrift does not. When the existing hook is not
+is moved up. The lines from `# >>> envdrift hook: pre-commit` to
+`# <<< envdrift hook: pre-commit` (and the `pre-push` pair) are envdrift's: when they
+are not the ones this envdrift writes (cut short, edited, or an older envdrift's, which
+has no guard step), envdrift replaces them, so keep your own commands outside them. A
+hook counts as installed only when the checks envdrift writes, all of them, come before
+every command in it: one that only mentions envdrift does not, nor one that has
+envdrift's begin and end lines around other lines. When the existing hook is not
 a shell script (a Python hook, say), envdrift adds nothing to it and the command exits 1:
 run that program from a shell hook, or use `method = "precommit.yaml"`.
 

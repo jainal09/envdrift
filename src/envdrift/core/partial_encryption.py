@@ -900,10 +900,12 @@ def _run_git_update_index(flag: str, path: Path) -> bool:
     superproject's git hook, it marked the superproject's file at the same path
     and exited 0, so a pull called the submodule's plaintext protected.
 
-    Returns True only when git exits 0. A non-zero exit (e.g. the file is not
-    tracked) is logged as a warning rather than failing silently; git being
-    unavailable is logged at debug level. Either way the caller gets False so it
-    can avoid claiming protection that was never applied.
+    Returns True only when git exits 0, and a mark made in the index of a commit
+    in progress only when the index git keeps has it too (``_commit_index``). A
+    non-zero exit (e.g. the file is not tracked) is logged as a warning rather
+    than failing silently; git being unavailable is logged at debug level. Either
+    way the caller gets False so it can avoid claiming protection that was never
+    applied.
     """
     # The file's path is not logged: git's own message names the file ("fatal: Unable
     # to mark file <path>"), and CodeQL reads a secret file's path as the secret
@@ -940,8 +942,10 @@ def _run_git_update_index(flag: str, path: Path) -> bool:
             return False
         logger.warning("git update-index %s failed (exit %s): %s", flag, result.returncode, message)
         return False
-    if flag == "--skip-worktree" and _commit_index(env) is not None:
-        # The mark holds only if git keeps that index (#1031): not reported as applied.
+    commit = _commit_index(env) if flag == "--skip-worktree" else None
+    if commit is not None and not _index_marks(commit.kept, folder, target, env):
+        # The mark holds only if git keeps that index (#1031): not reported as applied,
+        # unless the index git keeps has it too, as it has a mark made before the commit.
         logger.debug("git update-index %s marked only the index of a commit in progress", flag)
         return False
     return True
@@ -950,8 +954,18 @@ def _run_git_update_index(flag: str, path: Path) -> bool:
 # How ``unprotected_reason`` starts for a mark made in the index of a commit in progress.
 _MARKED_ONLY_IN_A_COMMIT = "marked only in the index of the commit in progress"
 
+# The index ``git commit <path>`` gives its hooks, made next to .git/index (builtin/commit.c).
+_PARTIAL_COMMIT_INDEX = re.compile(r"next-index-[0-9]+\.lock")
 
-def _commit_index(env: dict[str, str] | None) -> Path | None:
+
+class _CommitIndex(NamedTuple):
+    """The index of a commit in progress that git gave its hooks, and the index git keeps."""
+
+    index: Path
+    kept: Path
+
+
+def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
     """The index a git run in ``env`` writes, when it is one git keeps only for a commit.
 
     ``env`` is what ``git_location_for`` gives (None: this process's environment). In a
@@ -963,9 +977,47 @@ def _commit_index(env: dict[str, str] | None) -> Path | None:
     which a later ``git add .`` reads, had none; and git holds ``.git/index`` locked
     meanwhile, so it cannot be marked as well. A plain ``git commit`` exports
     ``.git/index`` itself, which keeps its marks.
+
+    Those are git's own names (builtin/commit.c): the lock on the index git keeps is that
+    index's name with ``.lock`` added, so for an index the user named with GIT_INDEX_FILE,
+    ``<name>.lock``. A file named so is that lock only when ``<name>`` exists: an index of
+    the user's own whose name ends in ``.lock`` is no commit's, and keeps its marks.
     """
-    index = (os.environ if env is None else env).get("GIT_INDEX_FILE")
-    return Path(index) if index and Path(index).name.endswith(".lock") else None
+    value = (os.environ if env is None else env).get("GIT_INDEX_FILE")
+    if not value:
+        return None
+    index = Path(value)
+    if _PARTIAL_COMMIT_INDEX.fullmatch(index.name):
+        return _CommitIndex(index, index.with_name("index"))
+    if index.suffix == ".lock" and index.with_suffix("").is_file():
+        return _CommitIndex(index, index.with_suffix(""))
+    return None
+
+
+def _index_marks(index: Path, folder: Path, target: Path, env: dict[str, str] | None) -> bool:
+    """Whether the index file ``index`` marks ``target`` skip-worktree.
+
+    git runs in ``folder`` with ``env`` (``git_location_for``), but reads ``index``: it can
+    while a commit in progress holds that index locked.
+    """
+    try:
+        listed = subprocess.run(  # nosec B603, B607
+            [
+                "git",
+                "-C",
+                str(folder),
+                "ls-files",
+                "-t",  # tags the entry: S when it is marked skip-worktree
+                "--",
+                f":(literal){target.relative_to(folder).as_posix()}",
+            ],
+            capture_output=True,
+            timeout=10,
+            env={**literal_pathspec_env(env), "GIT_INDEX_FILE": str(index)},
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
+    return listed.returncode == 0 and listed.stdout.startswith(b"S ")
 
 
 def _git_skip_worktree(path: Path) -> bool:
@@ -994,9 +1046,9 @@ def unprotected_reason(path: Path) -> str:
     repository and index the protection ran in (``git_location_for``):
     ``untracked`` (exit 1), ``outside a git repository`` (exit 128), else
     ``skip-worktree failed`` (a tracked file, for example while another git
-    process holds the index lock), or, when the mark is there but only in the
-    index of a commit in progress (``_commit_index``), that git may discard it
-    (#1031). The name is a literal pathspec: as a glob,
+    process holds the index lock), or, when the mark is in the index of a commit
+    in progress (``_commit_index``) but not in the index git keeps, that git may
+    discard it (#1031). The name is a literal pathspec: as a glob,
     ``[prod]`` could match another, tracked file and call an untracked one
     tracked. When a symlink sends ``path`` elsewhere, the reason names the file
     the plaintext is in.
@@ -1025,13 +1077,17 @@ def unprotected_reason(path: Path) -> str:
         return "skip-worktree failed: git is not installed"
     except (subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
         return f"skip-worktree failed: {exc}"
-    index = _commit_index(env)
+    commit = _commit_index(env)
     if listed.returncode == 1:
         reason = "untracked"
     elif listed.returncode != 0:
         reason = "outside a git repository"
-    elif index is not None and listed.stdout.startswith(b"S "):
-        reason = f"{_MARKED_ONLY_IN_A_COMMIT} ({index.name}), which git may discard"
+    elif (
+        commit is not None
+        and listed.stdout.startswith(b"S ")
+        and not _index_marks(commit.kept, folder, target, env)
+    ):
+        reason = f"{_MARKED_ONLY_IN_A_COMMIT} ({commit.index.name}), which git may discard"
     else:
         reason = "skip-worktree failed"
     if _through_symlink(path):

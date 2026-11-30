@@ -81,7 +81,10 @@ Only required when using legacy configs or overriding the TOML defaults.
 
 Check only mode. Reports differences without modifying files, git hooks included: with
 `[git_hook_check]` configured, a hook that is missing is reported as a warning, which does
-not change the exit code, and `envdrift sync` without `--verify` sets it up.
+not change the exit code, and `envdrift sync` without `--verify` sets it up, or says why it
+cannot. A `[git_hook_check]` setting that is wrong (an unknown `method`, or
+`"precommit.yaml"` without `precommit_config`) exits 1, as it does for `envdrift sync`: it
+is wrong in every checkout.
 
 Exits with code 1 when any mapping errors (a mismatch, a missing local key, or a configured secret that is missing from the vault), so CI fails on drift
 without needing `--ci`. A mapping whose folder has no env file yet is only skipped after confirming its configured secret exists in the vault — a

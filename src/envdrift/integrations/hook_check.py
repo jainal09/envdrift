@@ -157,13 +157,26 @@ def _runs_first(lines: list[str], start: int) -> bool:
     return all(not line.strip() or line.lstrip().startswith("#") for line in lines[:start])
 
 
+def _block_is_current(block: list[str], block_lines: list[str]) -> bool:
+    """Whether ``block``, the lines of envdrift's block in a hook, are the ones envdrift writes.
+
+    Its begin and end lines alone run none of its checks: a block cut short, emptied, edited,
+    or left by an older envdrift (one without the guard step) has them too. ``block`` keeps
+    its line breaks, and each line is compared up to its ``\\n``, as sh reads it: a break
+    that Python splits lines at but sh does not, such as a form feed, is part of the line.
+    """
+    return [line.removesuffix("\n") for line in block] == block_lines
+
+
 def _inject_hook_block(content: str, block_lines: list[str]) -> tuple[str, bool]:
     """``content``, the text of a hook, with envdrift's block where it runs, and whether it changed.
 
     The block goes right after the ``#!`` line, before every command of the hook. Appended
     after them, it never ran in a hook that ended first: in an ``exec``, as the pre-commit
     framework's hook does, in an ``exit``, or in a sourced script that exits (#940). A block
-    that an older envdrift appended there is moved up.
+    that an older envdrift appended there is moved up. The lines from its begin line to its
+    end line are envdrift's: when they are not the ones it writes (``_block_is_current``),
+    they are replaced with them, where they run.
 
     Raises:
         HookScriptError: the hook is not run with a shell, or its envdrift block has no end.
@@ -189,7 +202,10 @@ def _inject_hook_block(content: str, block_lines: list[str]) -> tuple[str, bool]
                 "envdrift again."
             )
         if _runs_first(lines, start):
-            return content, False
+            if _block_is_current(lines[start : stop + 1], block_lines):
+                return content, False
+            lines[start : stop + 1] = [block]
+            return "".join(lines), True
         del lines[start : stop + 1]
     head = 1 if lines and lines[0].startswith("#!") else 0
     if head and not lines[0].endswith(("\n", "\r")):
@@ -362,26 +378,31 @@ def _resolve_commondir(git_dir: Path, commondir_file: Path) -> Path | None:
 def _hook_problem(hook_path: Path, block_lines: list[str]) -> str | None:
     """Why envdrift's checks do not run in the git hook ``hook_path``; None when they do.
 
-    They run when the hook is an executable shell script whose envdrift block comes before
-    every command in it. A hook that only mentions envdrift does not count, nor one whose
-    block comes after a command that can end the hook first, such as an ``exec`` (#940).
+    They run when the hook is an executable shell script whose envdrift block, the lines
+    envdrift writes, comes before every command in it. A hook that only mentions envdrift
+    does not count, nor one whose block comes after a command that can end the hook first,
+    such as an ``exec`` (#940), nor one whose block has envdrift's begin and end lines around
+    other lines: cut short, edited, or an older envdrift's.
     """
     if not hook_path.is_file():
         return "not found"
     if not os.access(hook_path, os.X_OK):
         return "not executable"
     try:
-        lines = hook_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+        text = hook_path.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError as exc:
         return f"cannot be read: {exc.strerror or exc}"
+    lines = text.splitlines(keepends=True)
     interpreter = _non_shell_interpreter(lines)
     if interpreter is not None:
         return f"it runs with {interpreter}, not a shell"
-    span = _block_span(lines, block_lines)
-    if span is None or span[1] is None:
+    start, stop = _block_span(lines, block_lines) or (0, None)
+    if stop is None:
         return "envdrift's checks are not in it"
-    if not _runs_first(lines, span[0]):
+    if not _runs_first(lines, start):
         return "envdrift's checks come after commands that can end the hook before them"
+    if not _block_is_current(lines[start : stop + 1], block_lines):
+        return "its envdrift block differs from the one this envdrift writes"
     return None
 
 
@@ -421,6 +442,20 @@ def check_precommit_hooks(
     return required
 
 
+def _hook_config_errors(hook_check: GitHookCheckConfig) -> list[str]:
+    """The errors of the ``[git_hook_check]`` settings themselves.
+
+    They are wrong in every checkout, so every command fails on them, ``lock --check`` and
+    ``sync --verify`` too: unlike a hook that is missing, which a CI clone has (#942).
+    """
+    method = normalize_hook_method(hook_check.method)
+    if not method and hook_check.method:
+        return ["Unknown git_hook_check.method value. Use 'precommit.yaml' or 'direct git hook'."]
+    if method == "precommit" and not hook_check.precommit_config:
+        return ["git_hook_check.precommit_config is required for precommit checks."]
+    return []
+
+
 def ensure_git_hook_setup(
     *,
     config: EnvdriftConfig | None = None,
@@ -436,18 +471,12 @@ def ensure_git_hook_setup(
         return []
 
     hook_check: GitHookCheckConfig = config.git_hook_check
+    errors = _hook_config_errors(hook_check)
     method = normalize_hook_method(hook_check.method)
-    if not method:
-        if hook_check.method:
-            return [
-                "Unknown git_hook_check.method value. Use 'precommit.yaml' or 'direct git hook'."
-            ]
-        return []
+    if errors or not method:
+        return errors
 
     if method == "precommit":
-        if not hook_check.precommit_config:
-            return ["git_hook_check.precommit_config is required for precommit checks."]
-
         precommit_path = resolve_precommit_config_path(config_path, hook_check.precommit_config)
         if not precommit_path:
             return ["Pre-commit config path could not be resolved."]
@@ -495,6 +524,16 @@ def ensure_git_hook_setup(
         return [f"Missing envdrift git hook(s) in {hooks_dir}: {hooks_list}"]
 
     return []
+
+
+def check_git_hook_config(*, config_file: Path | None = None) -> list[str]:
+    """The errors of the ``[git_hook_check]`` settings in ``config_file`` (``_hook_config_errors``).
+
+    ``check_git_hook_setup`` returns them too, among the problems of the hooks themselves;
+    a check that sets up no hook fails on these and warns about the others.
+    """
+    config, _ = _load_config_for_hook_check(config_file)
+    return _hook_config_errors(config.git_hook_check) if config else []
 
 
 def check_git_hook_setup(

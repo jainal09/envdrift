@@ -7,6 +7,7 @@ binary, in tests/integration/test_dotenvx_key_reuse.py.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -153,3 +154,77 @@ def test_relabel_renames_the_header_and_its_filename_line(tmp_path: Path):
     assert keys_file.read_text(encoding="utf-8") == (
         f"# .env.staging\nDOTENV_PRIVATE_KEY_STAGING={K1}\n\n# .env.production\n{EXPECTED}={K1}\n"
     )
+
+
+def _linked_pair(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """``config/.env.production`` and ``config/.env.keys``, symlinks into ``shared/``.
+
+    Returns the env link, the keys link, and the file each points to.
+    """
+    if sys.platform == "win32":
+        pytest.skip("making a symlink needs privileges on Windows")
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "config").mkdir()
+    env_target = tmp_path / "shared" / "production.env"
+    env_target.write_bytes(
+        f'DOTENV_PUBLIC_KEY_STAGING="{PUB1}"\n\n# .env.staging\nA=encrypted:x\n'.encode()
+    )
+    keys_target = tmp_path / "shared" / "production.keys"
+    keys_target.write_bytes(f"# .env.staging\nDOTENV_PRIVATE_KEY_STAGING={K1}\n".encode())
+    env_link = tmp_path / "config" / ".env.production"
+    keys_link = tmp_path / "config" / ".env.keys"
+    try:
+        env_link.symlink_to(Path("..") / "shared" / env_target.name)
+        keys_link.symlink_to(Path("..") / "shared" / keys_target.name)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+    return env_link, keys_link, env_target, keys_target
+
+
+def test_relabel_writes_the_files_symlinks_point_to(tmp_path: Path):
+    """A temp file renamed over each link made it a regular file: the targets kept the old name.
+
+    So the shared keys file never got the expected name, and a copy of the key was left
+    in the link's place (#1028).
+    """
+    env_link, keys_link, env_target, keys_target = _linked_pair(tmp_path)
+
+    outcome = relabel_dotenvx_key(env_link, keys_link, EXPECTED, apply=True)
+
+    assert outcome.action == "relabeled"
+    assert env_link.is_symlink(), "the env file's link was replaced by a regular file"
+    assert keys_link.is_symlink(), "the keys file's link was replaced by a regular file"
+    assert keys_target.read_text(encoding="utf-8") == (
+        f"# .env.staging\nDOTENV_PRIVATE_KEY_STAGING={K1}\n\n# .env.production\n{EXPECTED}={K1}\n"
+    )
+    assert env_target.read_bytes() == (
+        f'DOTENV_PUBLIC_KEY_PRODUCTION="{PUB1}"\n\n# .env.production\nA=encrypted:x\n'.encode()
+    )
+    assert sorted(path.name for path in (tmp_path / "config").iterdir()) == [
+        ".env.keys",
+        ".env.production",
+    ]
+
+
+def test_a_failed_relabel_puts_back_the_files_symlinks_point_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env_link, keys_link, env_target, keys_target = _linked_pair(tmp_path)
+    before = {env_target: env_target.read_bytes(), keys_target: keys_target.read_bytes()}
+    real_replace = Path.replace
+
+    def failing_replace(self: Path, target):
+        # The keys file is written first; the env file's write then fails.
+        if Path(target) in (env_link, env_target):
+            raise OSError("disk full")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    outcome = relabel_dotenvx_key(env_link, keys_link, EXPECTED, apply=True)
+
+    assert outcome.action == "failed"
+    assert "could not put back" not in outcome.message
+    assert env_link.is_symlink()
+    assert keys_link.is_symlink(), "the put-back replaced the keys file's link"
+    assert {path: path.read_bytes() for path in before} == before

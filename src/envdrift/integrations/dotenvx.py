@@ -405,7 +405,7 @@ def _canonical_keys_text(
 
 def normalize_dotenvx_metadata(
     env_file: Path | str,
-    env_keys_file: Path | str,
+    env_keys_file: Path | str | None,
     environment: str,
 ) -> None:
     """Normalize dotenvx metadata to envdrift's configured environment name.
@@ -424,23 +424,26 @@ def normalize_dotenvx_metadata(
     newline translation cannot turn ``\\n`` into ``\\r\\n`` and an interrupted write
     leaves the old file; a failed second write puts the first file back.
 
+    ``env_keys_file`` None renames the env file's header only: the key is not a keys
+    file's, as for an ephemeral mapping, whose key is the vault's (#966).
+
     Raises:
         DotenvxKeyError: ``.env.keys`` holds a different key under the canonical name.
         OSError: A file cannot be read or written.
         ValueError: A file is not valid UTF-8.
     """
     env_file = Path(env_file)
-    env_keys_file = Path(env_keys_file)
+    keys_file = None if env_keys_file is None else Path(env_keys_file)
     custom_comment = f"# {env_file.name}"
     canonical_comment = f"# .env.{environment}"
     canonical_public = f"DOTENV_PUBLIC_KEY_{environment.upper()}"
 
     planned: list[tuple[Path, bytes, bytes]] = []
-    if env_keys_file.exists():
-        keys_before = env_keys_file.read_bytes()
-        keys_text = _decode_utf8(keys_before, env_keys_file)
-        keys_after = _canonical_keys_text(keys_text, env_file, env_keys_file, environment)
-        planned.append((env_keys_file, keys_before, keys_after.encode("utf-8")))
+    if keys_file is not None and keys_file.exists():
+        keys_before = keys_file.read_bytes()
+        keys_text = _decode_utf8(keys_before, keys_file)
+        keys_after = _canonical_keys_text(keys_text, env_file, keys_file, environment)
+        planned.append((keys_file, keys_before, keys_after.encode("utf-8")))
     if env_file.exists():
         env_before = env_file.read_bytes()
         env_text = _decode_utf8(env_before, env_file)

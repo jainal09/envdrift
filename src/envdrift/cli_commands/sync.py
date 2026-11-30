@@ -91,7 +91,7 @@ def _normalize_max_workers(max_workers: int | None) -> int | None:
 
 def _normalize_mapped_dotenvx_metadata(
     env_file: Path,
-    env_keys_file: Path,
+    env_keys_file: Path | None,
     effective_environment: str,
     backend_provider: Any,
     check_only: bool = False,
@@ -113,7 +113,8 @@ def _normalize_mapped_dotenvx_metadata(
     # `lock --check` is a documented read-only dry run (see #303): the file's
     # non-canonical key name is still surfaced downstream (re-key detection
     # reports "would re-key"), but we must NOT rewrite .env.keys / the header
-    # here. normalize_dotenvx_metadata() rewrites both files.
+    # here. normalize_dotenvx_metadata() rewrites both files (only the header when
+    # env_keys_file is None: an ephemeral mapping's key is in no keys file).
     if check_only:
         return
 

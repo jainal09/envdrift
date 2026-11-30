@@ -19,7 +19,6 @@ from __future__ import annotations
 import errno
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -32,7 +31,7 @@ import pytest
 from envdrift.encryption.base import EncryptionBackendError
 from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
 from envdrift.integrations.dotenvx import DotenvxError
-from tests.helpers import file_size_limit, unreadable_file
+from tests.helpers import file_size_limit, run_printed, unreadable_file
 
 # A dotenvx-encrypted file whose second value is under another key, with CRLF
 # line endings so a restore that is not byte for byte would show.
@@ -134,9 +133,12 @@ def _recovery_commands(note: str) -> tuple[str, str]:
 
 
 def _run_each(repo: Path, *commands: str) -> None:
-    """Run each printed command in ``repo``, as a user would paste it there."""
+    """Run each printed command in ``repo``, as a user would paste it there.
+
+    POSIX ``shlex.split`` gave git ``C:Users...`` for a Windows ``C:\\Users\\...``.
+    """
     for command in commands:
-        ran = subprocess.run(shlex.split(command), cwd=repo, capture_output=True, text=True)
+        ran = run_printed(command, repo)
         assert ran.returncode == 0, f"{command}: {ran.stderr}"
 
 

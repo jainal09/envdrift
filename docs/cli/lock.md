@@ -136,6 +136,10 @@ With `ephemeral_keys = true`, the key fetched from the vault is never written to
 vault key decrypts the file and no keys file is created. A vault value that is not a
 dotenvx key is an error for that file, and nothing is encrypted with it. Run
 `lock --sync-keys` for an ephemeral mapping: plain `lock` does not fetch the vault key.
+A keys file left in the folder from before does not hold the mapping's key, so `lock`
+leaves the key names in it as they are, and an old key there does not stop the encryption.
+dotenvx still reads and rewrites that file, so one that is not valid UTF-8 is an error and
+nothing is changed.
 
 ```bash
 envdrift lock --sync-keys
@@ -163,7 +167,9 @@ partial-encryption `.secret` files); exits 0 only when everything is encrypted.
 It sets up no git hooks either. With `[git_hook_check]` configured, a hook that is
 missing (from `.git/hooks`, or `.pre-commit-config.yaml`) is reported as a warning, and
 the exit code stays the verdict on the files: `envdrift lock` without `--check` sets the
-hook up.
+hook up, or says why it cannot. A `[git_hook_check]` setting that is wrong (an unknown
+`method`, or `"precommit.yaml"` without `precommit_config`) exits 1, as it does for
+`envdrift lock`: it is wrong in every checkout.
 
 ```bash
 envdrift lock --check
@@ -236,27 +242,35 @@ An already-encrypted file must be encrypted with the key held for it. When the k
 holds two different keys, or the file's public key is not the held key's, the file is an
 error (also with `--check`), not "already encrypted". After `--sync-keys` replaces a local
 key with the vault's, a file still encrypted under the replaced key is such an error: the
-replaced key is kept in `.env.keys.backup.<timestamp>`, so decrypt the file with it and
-lock again. For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
+replaced key is kept in `<env_keys_filename>.backup.<timestamp>` next to the keys file
+(`.env.keys.backup.<timestamp>` by default), so decrypt the file with it and lock again.
+For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
 a file whose public key is not the vault key's, or that holds encrypted values but no
 public key, is an error, and no local keys file is consulted or re-labeled.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
 `.env.localenv`), `lock` finds the key by the file's public key and saves the same key under
 the expected name, renaming the header to match. Nothing is re-encrypted and the old key line
-is kept. `--check` reports it as `would re-key`.
+is kept. `--check` reports it as `would re-key`. A keys file or env file that is a symlink
+stays a link, and the file it points to gets the new name, as dotenvx writes through a link:
+the link used to become a regular file holding a copy of the key, while the shared keys file
+it pointed to kept the old name.
 
 ### The keys file stays out of git
 
 dotenvx writes a new private key to the keys file when the folder holds none. After it is
 done with the files, `lock` makes git ignore each keys file it wrote or used, as
-[`encrypt`](encrypt.md) does: it adds the file to the repository's `.gitignore` (saying so)
+[`encrypt`](encrypt.md) does. With `--all` that includes the `.env.keys` next to each
+partial-encryption `.secret` file, where dotenvx writes the key it encrypts that file
+with. For each keys file, `lock` adds it to the repository's `.gitignore` (saying so)
 and then asks git whether it ignores it. An entry has no effect on a file git already tracks,
 nor on one that a later `!` rule re-includes, so in those cases `lock` exits 1 and names the
 file, never saying the files are ready to commit. For a committed keys file it says to run
 `git rm --cached -- <file>`, commit that, and rotate the keys its history holds; for a `!`
 rule, to remove or narrow it. A `.gitignore` that cannot be read or written is an error too.
-`--check` changes nothing, so it adds no entry.
+`--check` changes nothing, so it adds no entry. A keys file that is a symlink is two paths to
+git, the link and the file it points to, and each is gitignored and checked where git would
+stage it, as `encrypt` does: a committed link is an error as well.
 
 ## Smart Encryption
 

@@ -129,10 +129,27 @@ def _delete_lock_combined(
     context.partial.combined_deleted += 1
 
 
+def _note_partial_keys_files(env_config: Any, context: _LockPartialContext) -> None:
+    """Keep the keys file dotenvx writes beside the secret file, to make git ignore it after.
+
+    dotenvx writes a new private key there when the folder holds none. lock made git
+    ignore the keys files of its mappings only, before this step ran, so it said the
+    files were ready to commit while `git add .` would stage that key (#1091).
+    """
+    from envdrift.core.partial_encryption import dotenvx_key_files
+
+    if context.request.check_only:
+        return
+    for keys_file in dotenvx_key_files(env_config):
+        if keys_file not in context.state.keys_files:
+            context.state.keys_files.append(keys_file)
+
+
 def _lock_partial_environment(env_config: Any, context: _LockPartialContext) -> None:
     if env_config.secrets_only:
         _lock_secrets_only_environment(env_config, context)
         return
+    _note_partial_keys_files(env_config, context)
     secret_file = Path(env_config.secret_file)
     encryption_state = _lock_partial_secret(env_config, secret_file, context)
     _delete_lock_combined(Path(env_config.combined_file), encryption_state, context)

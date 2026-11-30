@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -514,6 +515,41 @@ def test_lock_relabels_a_renamed_files_key(cli: Cli, tmp_path: Path):
         "A": "one",
         "B": "two",
     }
+    code, out = cli.run("lock", "--force")
+    assert code == 0, out
+    assert "already encrypted" in out
+
+
+def test_lock_relabels_the_key_in_the_file_a_symlinked_keys_file_points_to(cli: Cli):
+    """The re-label renamed a temp file over the link, as #1028 did for encrypt.
+
+    The link became a regular file holding a copy of the key, and the shared keys file
+    it pointed to never got the expected name, while lock said the key was re-labeled.
+    """
+    if sys.platform == "win32":
+        pytest.skip("making a symlink needs privileges on Windows")
+    _write_config(cli, "http://127.0.0.1:1", _mapping("s", env="localenv"))
+    svc = cli.cwd / "svc"
+    svc.mkdir()
+    (cli.cwd / "shared").mkdir()
+    shared_keys = cli.cwd / "shared" / "svc.keys"
+    shared_keys.write_bytes(b"")
+    try:
+        (svc / ".env.keys").symlink_to(Path("..") / "shared" / "svc.keys")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+    (svc / ".env.local").write_text("A=one\n", encoding="utf-8")
+    assert cli.dotenvx("encrypt", "-f", ".env.local", "-fk", ".env.keys", cwd=svc).returncode == 0
+    (key,) = _held(shared_keys, "DOTENV_PRIVATE_KEY_LOCAL")
+    (svc / ".env.local").rename(svc / ".env.localenv")
+
+    code, out = cli.run("lock", "--force")
+
+    assert code == 0, out
+    assert "key re-labeled (DOTENV_PRIVATE_KEY_LOCAL -> DOTENV_PRIVATE_KEY_LOCALENV)" in out
+    assert (svc / ".env.keys").is_symlink(), "the link was replaced by a regular file"
+    assert _held(shared_keys, "DOTENV_PRIVATE_KEY_LOCALENV") == [key]
+    assert _held(shared_keys, "DOTENV_PRIVATE_KEY_LOCAL") == [key]
     code, out = cli.run("lock", "--force")
     assert code == 0, out
     assert "already encrypted" in out
