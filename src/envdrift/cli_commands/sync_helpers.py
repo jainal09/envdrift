@@ -127,7 +127,12 @@ def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
         region=request.region,
         project_id=request.project_id,
     )
-    _raise_hook_errors(ensure_git_hook_setup(config_file=request.config_file))
+    if getattr(request, "check_only", False):
+        # lock --check changes nothing, git hooks included: it wrote the pre-commit config
+        # (#942). It reports a missing hook, and its exit code stays the files' verdict.
+        report_hook_problems(request.config_file, "lock", "--check")
+    else:
+        _raise_hook_errors(ensure_git_hook_setup(config_file=request.config_file))
 
     mappings = require_profile_mappings(sync_config, request.profile)
     filtered_config = SyncConfigClass(
@@ -151,6 +156,25 @@ def _raise_hook_errors(errors: list[str]) -> None:
         print_error(error)
     if errors:
         raise typer.Exit(code=1)
+
+
+def report_hook_problems(config_file: Path | None, command: str, flag: str) -> None:
+    """Report the git hook problems of ``envdrift <command> <flag>``, a check (#942).
+
+    The check sets no hook up. A wrong ``[git_hook_check]`` setting fails it, exit 1, as it
+    fails ``envdrift <command>``: it is wrong in every checkout. A problem with a hook is a
+    warning that names the run that sets hooks up: the exit code is the verdict on what the
+    check checks, and a CI clone has no local hooks. That run can fail on the problem too (a
+    hook that is not a shell script, a folder that is not a git checkout), and says why.
+    """
+    from envdrift.integrations.hook_check import check_git_hook_config, check_git_hook_setup
+
+    _raise_hook_errors(check_git_hook_config(config_file=config_file))
+    for problem in check_git_hook_setup(config_file=config_file):
+        print_warning(
+            f"{problem.rstrip('.')}. `envdrift {command} {flag}` does not set up git hooks: "
+            f"`envdrift {command}` does, or says why it cannot."
+        )
 
 
 def _new_sync_engine(
@@ -759,26 +783,37 @@ def _warn_unprotected(state: _PullPartialState | None) -> None:
 def _process_pull_partial_encryption(
     request: PullRequest, runtime: PullRuntime
 ) -> _PullPartialState | None:
+    from envdrift.config import checked_partial_environments, partial_encryption_enabled
+
     partial_config = _load_partial_config(request.config_file, runtime)
-    if not partial_config or not partial_config.partial_encryption.enabled:
+    if not partial_config:
         return None
+    try:
+        # A quoted boolean (enabled = "false", secrets_only = "false") is refused
+        # where it is read, before any environment is processed (#945).
+        if not partial_encryption_enabled(partial_config.partial_encryption):
+            return None
+        environments = checked_partial_environments(partial_config.partial_encryption)
+    except ValueError as exc:
+        print_error(f"Invalid partial encryption config: {exc}")
+        raise typer.Exit(code=1) from None
     console.print()
     console.print("[bold cyan]Step 3:[/bold cyan] Processing partial encryption files...")
     console.print()
-    _prepare_pull_partial_merge(partial_config, request.merge)
+    _prepare_pull_partial_merge(environments, request.merge)
     state = _PullPartialState()
-    for env_config in partial_config.partial_encryption.environments:
+    for env_config in environments:
         _pull_partial_environment(env_config, request.merge, state, runtime)
     _print_partial_pull_summary(state, request.merge)
     return state
 
 
-def _prepare_pull_partial_merge(partial_config: Any, merge: bool) -> None:
+def _prepare_pull_partial_merge(environments: list[Any], merge: bool) -> None:
     if not merge:
         return
     from envdrift.cli_commands.partial import _ensure_combined_gitignore
 
-    _ensure_combined_gitignore(partial_config.partial_encryption.environments)
+    _ensure_combined_gitignore(environments)
 
 
 def _pull_partial_environment(

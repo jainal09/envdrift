@@ -640,7 +640,9 @@ class KeyTarget:
     key_name: str
 
 
-def plan_key_reuse(env_text: str, keys_text: str | None, target: KeyTarget) -> KeyReusePlan:
+def plan_key_reuse(
+    env_text: str, keys_text: str | None, target: KeyTarget, held_key: str | None = None
+) -> KeyReusePlan:
     """Decide how to make dotenvx encrypt ``env_text`` with the key the folder holds.
 
     dotenvx 2.x encrypts with the file's first ``DOTENV_PUBLIC_KEY*`` value and,
@@ -650,14 +652,18 @@ def plan_key_reuse(env_text: str, keys_text: str | None, target: KeyTarget) -> K
     header for another key is corrected while nothing is encrypted yet, and a
     file already encrypted under another key is refused.
 
+    ``held_key``, when given, is that key, and ``keys_text`` is not read for it:
+    ephemeral mode encrypts with the vault key, which is never written to disk
+    (#966). dotenvx needs only its public key, which goes into the header.
+
     Raises:
         KeyReuseError: the key name holds more than one key, holds a value
             dotenvx cannot use, or the file is encrypted under another key.
     """
-    held = _held_key(keys_text, target)
+    held = _held_key(keys_text, target) if held_key is None else held_key
     if held is None:
         return KeyReusePlan(target.key_name, None, None, env_text)
-    public_key = _usable_public_key(held, target)
+    public_key = _usable_public_key(held, target, given=held_key is not None)
     return KeyReusePlan(
         target.key_name, held, public_key, _with_public_key(env_text, public_key, target)
     )
@@ -677,11 +683,19 @@ def _held_key(keys_text: str | None, target: KeyTarget) -> str | None:
     return held[0] if held else None
 
 
-def _usable_public_key(held: str, target: KeyTarget) -> str:
-    """Return the public key of ``held``; refuse a value dotenvx cannot use as a key."""
+def _usable_public_key(held: str, target: KeyTarget, *, given: bool = False) -> str:
+    """Return the public key of ``held``; refuse a value dotenvx cannot use as a key.
+
+    ``given`` says the key was handed over, not read from ``target.keys_file``.
+    """
     try:
         return public_key_for(held)
     except ValueError:
+        if given:
+            raise KeyReuseError(
+                f"The key given for {target.key_name} is not a valid dotenvx key, so "
+                f"envdrift will not encrypt {target.env_file.name} with it."
+            ) from None
         raise KeyReuseError(
             f"{target.key_name} in {target.keys_file} is not a valid dotenvx key, so "
             f"envdrift will not encrypt {target.env_file.name} with it. Restore the key "

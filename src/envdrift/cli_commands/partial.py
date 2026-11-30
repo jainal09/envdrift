@@ -12,6 +12,7 @@ from rich.text import Text
 from envdrift.config import (
     EnvdriftConfig,
     load_config,
+    partial_encryption_enabled,
     validate_partial_encryption_environments,
 )
 from envdrift.core.partial_encryption import (
@@ -48,6 +49,19 @@ def _validate_partial_config_or_exit(config: EnvdriftConfig) -> None:
         raise typer.Exit(code=1) from None
 
 
+def _partial_enabled_or_exit(config: EnvdriftConfig) -> bool:
+    """Whether partial encryption is on, exiting cleanly when ``enabled`` is not a boolean.
+
+    A quoted ``enabled = "false"`` used to be truthy, so push and pull-partial ran
+    for a section the user had turned off (#945).
+    """
+    try:
+        return partial_encryption_enabled(config.partial_encryption)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(code=1) from None
+
+
 def _ensure_combined_gitignore(envs_to_process) -> None:
     paths = [
         Path(e.combined_file) for e in envs_to_process if not e.secrets_only and e.combined_file
@@ -64,39 +78,62 @@ def _ensure_combined_gitignore(envs_to_process) -> None:
         # Text, not markup: the entries are printed exactly as written to .gitignore,
         # never parsed as tags (a [/x] folder raised MarkupError) or emoji codes.
         console.print(Text(f"Updated .gitignore: {', '.join(added_entries)}", style="dim"))
-    _stop_unless_git_ignores(key_files)
+    _stop_unless_git_ignores(key_files, paths)
 
 
-def _stop_unless_git_ignores(key_files: list[Path]) -> None:
-    """Exit 1 unless git says it ignores every one of the private key files ``key_files``.
+_STOPPED = "envdrift stopped before it encrypted or decrypted any partial-encryption file."
+
+
+def _stop_unless_git_ignores(key_files: list[Path], combined_files: list[Path]) -> None:
+    """Exit 1 unless git says it ignores every private key file and every combined file.
 
     Fail closed: an entry can still be overridden (by a later `!` rule in a .gitignore),
-    and then `git add .` stages the private key. Ask git, in each key file's own
-    repository, and stop before dotenvx touches a partial-encryption file unless git says
-    it ignores every one. (pull --merge gets here after its earlier steps, which may have
-    decrypted mapped files.)
+    and then `git add .` stages the file: the private key, or the combined file, which
+    `pull --merge` writes the decrypted secrets into. The combined files went unchecked,
+    so `pull --merge` wrote plaintext into one that git would stage (#1029). Ask git, in
+    each file's own repository, and stop before dotenvx touches a partial-encryption file
+    unless git says it ignores every one. (pull --merge gets here after its earlier
+    steps, which may have decrypted mapped files.)
     """
-    exposed = unignored_paths(key_files)
+    exposed = _report_unignored(
+        key_files,
+        "where dotenvx keeps the private key",
+        "the key is in the repository: run `git rm --cached` on it and rotate the key",
+    )
+    if _report_unignored(
+        combined_files,
+        "the combined file that `pull --merge` writes the decrypted secrets into",
+        "run `git rm --cached` on it, and rotate each secret a commit holds in it decrypted",
+    ):
+        exposed = True
+    if exposed:
+        raise typer.Exit(code=1)
+
+
+def _report_unignored(paths: list[Path], what: str, if_tracked: str) -> bool:
+    """Print an error naming each of ``paths`` that git does not confirm it ignores.
+
+    ``what`` says what the files are, and ``if_tracked`` what to do when git tracks one.
+    Returns whether any was named.
+    """
+    exposed = unignored_paths(paths)
     re_included = [shown for shown, reason in exposed if reason is None]
     unconfirmed = [f"{shown} ({reason})" for shown, reason in exposed if reason is not None]
-    stopped = "envdrift stopped before it encrypted or decrypted any partial-encryption file."
     if re_included:
         # git check-ignore does not report a tracked path as ignored, whatever the rules.
         print_error(
-            f"git does not ignore {', '.join(re_included)}, where dotenvx keeps the private "
-            "key, so `git add .` would stage it. A rule in your git ignore files "
-            "re-includes it (a `!` pattern, for example), or git already tracks it. If "
-            "`git ls-files` lists it, the key is in the repository: run `git rm --cached` on "
-            f"it and rotate the key. Fix that and run again: {stopped}"
+            f"git does not ignore {', '.join(re_included)}, {what}, so `git add .` would "
+            "stage it. A rule in your git ignore files re-includes it (a `!` pattern, for "
+            f"example), or git already tracks it. If `git ls-files` lists it, {if_tracked}. "
+            f"Fix that and run again: {_STOPPED}"
         )
     if unconfirmed:
         print_error(
-            f"git could not say whether it ignores {', '.join(unconfirmed)}, where dotenvx "
-            "keeps the private key, so envdrift cannot make sure `git add .` would not "
-            f"stage it. Fix that and run again: {stopped}"
+            f"git could not say whether it ignores {', '.join(unconfirmed)}, {what}, so "
+            "envdrift cannot make sure `git add .` would not stage it. Fix that and run "
+            f"again: {_STOPPED}"
         )
-    if exposed:
-        raise typer.Exit(code=1)
+    return bool(exposed)
 
 
 def push(
@@ -145,7 +182,7 @@ def push(
         print_error(f"Failed to load configuration: {e}")
         raise typer.Exit(code=1) from None
 
-    if not config.partial_encryption.enabled:
+    if not _partial_enabled_or_exit(config):
         print_error("Partial encryption is not enabled in configuration")
         console.print("\nTo enable partial encryption, add to your envdrift.toml:")
         # markup=False so the literal `[[partial_encryption.environments]]` TOML
@@ -340,7 +377,7 @@ def pull_cmd(
         print_error(f"Failed to load configuration: {e}")
         raise typer.Exit(code=1) from None
 
-    if not config.partial_encryption.enabled:
+    if not _partial_enabled_or_exit(config):
         print_error("Partial encryption is not enabled in configuration")
         raise typer.Exit(code=1)
 

@@ -505,7 +505,15 @@ def print_sync_result(result: SyncResult) -> None:
     # Final status message
     if result.has_errors:
         console.print("[bold red]Sync completed with errors[/bold red]")
-    else:
+    if result.declined_count:
+        # A declined update kept a local key that differs from the vault: not
+        # every service is in sync, so the success line would be false (#959).
+        # The error line does not say so either: a run with both prints both.
+        console.print(
+            f"[bold yellow]{result.declined_count} update(s) declined: "
+            "the local key was kept[/bold yellow]"
+        )
+    elif not result.has_errors:
         console.print("[bold green]All services synced successfully[/bold green]")
 
 

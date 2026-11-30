@@ -120,10 +120,10 @@ When this flag is used with partial encryption enabled, the command will:
    with the dotenvx `.env.keys` next to each `.secret` file, as `push` does
 
 This creates a single usable `.env` file for local development. If git still does
-not ignore one of those key files (a `!` rule re-includes it, or git already tracks
-it), or cannot say whether
-it does, the partial-encryption step stops with exit 1 before it decrypts or merges
-anything, as `push` does.
+not ignore one of those key files or combined files (a `!` rule re-includes it, or git
+already tracks it), or cannot say whether it does, the partial-encryption step stops
+with exit 1 before it decrypts or merges anything, as `push` does. So no decrypted secret
+is merged into a combined file that `git add .` would stage.
 
 > **Note:** The merged `.env.{env}` file contains decrypted secrets, so it is
 > added to `.gitignore` (just like `envdrift push`) to keep a routine
@@ -236,7 +236,8 @@ plain `git add .` does not stage its plaintext. git can only mark a file it trac
 When a decrypted file could not be marked, `pull` gives the same red DANGER
 warning as `pull-partial`, after `Setup complete!` (or before it exits 1 on an
 error). The warning names each such file with the reason (`untracked`, `outside a
-git repository`, or `skip-worktree failed`); see
+git repository`, `skip-worktree failed`, or, run from a `pre-commit` hook, `marked only
+in the index of the commit in progress`); see
 [pull-partial](pull-partial.md#plaintext-protection). Decrypting succeeded, so the
 exit code does not change; re-encrypt with `envdrift push` before you commit.
 

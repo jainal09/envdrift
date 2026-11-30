@@ -351,6 +351,7 @@ class TestSyncOutput:
             ephemeral_count=0,
             error_count=1,
             has_errors=True,
+            declined_count=0,
             decryption_tested=2,
             decryption_passed=1,
             decryption_failed=1,

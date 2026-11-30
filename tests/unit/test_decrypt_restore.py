@@ -19,7 +19,6 @@ from __future__ import annotations
 import errno
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -32,7 +31,7 @@ import pytest
 from envdrift.encryption.base import EncryptionBackendError
 from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
 from envdrift.integrations.dotenvx import DotenvxError
-from tests.helpers import file_size_limit, unreadable_file
+from tests.helpers import file_size_limit, run_printed, unreadable_file
 
 # A dotenvx-encrypted file whose second value is under another key, with CRLF
 # line endings so a restore that is not byte for byte would show.
@@ -134,9 +133,12 @@ def _recovery_commands(note: str) -> tuple[str, str]:
 
 
 def _run_each(repo: Path, *commands: str) -> None:
-    """Run each printed command in ``repo``, as a user would paste it there."""
+    """Run each printed command in ``repo``, as a user would paste it there.
+
+    POSIX ``shlex.split`` gave git ``C:Users...`` for a Windows ``C:\\Users\\...``.
+    """
     for command in commands:
-        ran = subprocess.run(shlex.split(command), cwd=repo, capture_output=True, text=True)
+        ran = run_printed(command, repo)
         assert ran.returncode == 0, f"{command}: {ran.stderr}"
 
 
@@ -266,6 +268,29 @@ class TestDecryptSnapshotRestore:
         # The advice works once the other git process is done.
         lock.unlink()
         _git(tracked_file.parent, "checkout", "--", str(tracked_file))
+        assert tracked_file.read_bytes() == _ENCRYPTED
+
+    def test_failed_restore_in_a_commit_hook_says_the_mark_may_not_last(
+        self, tracked_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """In a ``git commit -a`` hook the mark goes into index.lock, which git discards if
+        the commit is aborted: it was called protection (#1031)."""
+        repo = tracked_file.parent
+        shutil.copyfile(repo / ".git" / "index", repo / ".git" / "index.lock")
+        monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git" / "index.lock"))
+        snapshot = _snapshot(tracked_file)
+        tracked_file.write_bytes(_PARTLY_DECRYPTED)
+        _fail_writes(monkeypatch, tracked_file)
+
+        note = snapshot.restore()
+
+        flat = " ".join(note.split())
+        assert "It is marked skip-worktree only in the index of the commit in progress" in flat
+        assert "a plain `git add .` may stage it once the commit ends" in flat, flat
+        # The commit completes, and the advice works on whatever index git kept.
+        (repo / ".git" / "index.lock").replace(repo / ".git" / "index")
+        monkeypatch.delenv("GIT_INDEX_FILE")
+        _run_each(repo, *_recovery_commands(note))
         assert tracked_file.read_bytes() == _ENCRYPTED
 
     def test_restore_that_does_not_stick_is_reported(

@@ -192,6 +192,14 @@ class SyncConfig:
         """
         mappings: list[ServiceMapping] = []
         max_workers = normalize_max_workers(data.get("max_workers"))
+        ephemeral_keys = data.get("ephemeral_keys", False)
+        if not isinstance(ephemeral_keys, bool):
+            # A quoted "false" is a non-empty string, so it turned ephemeral mode
+            # on: a boolean is a TOML boolean or a clean error, as in a mapping (#945).
+            raise SyncConfigError(
+                f"'ephemeral_keys' must be a boolean in [vault.sync], "
+                f"got {type(ephemeral_keys).__name__}: {ephemeral_keys!r}"
+            )
 
         for mapping_data in data.get("mappings", []):
             _validate_mapping_entry(mapping_data)
@@ -217,7 +225,7 @@ class SyncConfig:
             default_vault_name=data.get("default_vault_name"),
             env_keys_filename=data.get("env_keys_filename", ".env.keys"),
             max_workers=max_workers,
-            ephemeral_keys=data.get("ephemeral_keys", False),
+            ephemeral_keys=ephemeral_keys,
         )
 
     def get_effective_vault_name(self, mapping: ServiceMapping) -> str | None:

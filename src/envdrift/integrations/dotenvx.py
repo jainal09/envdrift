@@ -405,7 +405,7 @@ def _canonical_keys_text(
 
 def normalize_dotenvx_metadata(
     env_file: Path | str,
-    env_keys_file: Path | str,
+    env_keys_file: Path | str | None,
     environment: str,
 ) -> None:
     """Normalize dotenvx metadata to envdrift's configured environment name.
@@ -424,23 +424,26 @@ def normalize_dotenvx_metadata(
     newline translation cannot turn ``\\n`` into ``\\r\\n`` and an interrupted write
     leaves the old file; a failed second write puts the first file back.
 
+    ``env_keys_file`` None renames the env file's header only: the key is not a keys
+    file's, as for an ephemeral mapping, whose key is the vault's (#966).
+
     Raises:
         DotenvxKeyError: ``.env.keys`` holds a different key under the canonical name.
         OSError: A file cannot be read or written.
         ValueError: A file is not valid UTF-8.
     """
     env_file = Path(env_file)
-    env_keys_file = Path(env_keys_file)
+    keys_file = None if env_keys_file is None else Path(env_keys_file)
     custom_comment = f"# {env_file.name}"
     canonical_comment = f"# .env.{environment}"
     canonical_public = f"DOTENV_PUBLIC_KEY_{environment.upper()}"
 
     planned: list[tuple[Path, bytes, bytes]] = []
-    if env_keys_file.exists():
-        keys_before = env_keys_file.read_bytes()
-        keys_text = _decode_utf8(keys_before, env_keys_file)
-        keys_after = _canonical_keys_text(keys_text, env_file, env_keys_file, environment)
-        planned.append((env_keys_file, keys_before, keys_after.encode("utf-8")))
+    if keys_file is not None and keys_file.exists():
+        keys_before = keys_file.read_bytes()
+        keys_text = _decode_utf8(keys_before, keys_file)
+        keys_after = _canonical_keys_text(keys_text, env_file, keys_file, environment)
+        planned.append((keys_file, keys_before, keys_after.encode("utf-8")))
     if env_file.exists():
         env_before = env_file.read_bytes()
         env_text = _decode_utf8(env_before, env_file)
@@ -462,13 +465,21 @@ def normalize_dotenvx_metadata(
 
 
 def _replace_file(path: Path, data: bytes) -> None:
-    """Replace ``path`` with ``data`` whole: a temp file renamed over it, its mode kept.
+    """Replace the file ``path`` names with ``data`` whole: a temp file renamed over it.
 
-    A write that fails or is interrupted leaves the old file, never half of it.
+    Its mode is kept. A write that fails or is interrupted leaves the old file, never
+    half of it. A symlink is followed, as dotenvx follows it: the link stays a link and
+    its target gets ``data``. Renamed over the link itself, the temp file turned it into
+    a regular file, which dotenvx then encrypted, and the target kept its plaintext while
+    encrypt said ``[OK] Encrypted`` (#1028).
     """
     from envdrift.sync.operations import atomic_write
 
-    atomic_write(path, data)
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError):  # a symlink loop: write the path itself
+        target = path
+    atomic_write(target, data)
 
 
 def _public_key_assignments(text: str) -> list[tuple[str, str]]:
@@ -1490,6 +1501,7 @@ class DotenvxWrapper:
         env: dict[str, str] | None = None,
         cwd: Path | str | None = None,
         environment: str | None = None,
+        held_key: str | None = None,
     ) -> None:
         """
         Encrypt the specified .env file in place, with the key the folder holds.
@@ -1516,6 +1528,9 @@ class DotenvxWrapper:
             cwd (Path | str | None): Optional working directory for the subprocess.
             environment (str | None): The mapping environment of a mapped file, whose
                 key the folder holds as ``DOTENV_PRIVATE_KEY_<ENVIRONMENT>``.
+            held_key (str | None): The key to encrypt with when the folder keeps it
+                off disk: ephemeral mode's vault key (#966). Only its public key is
+                written, into the file's header; the keys file is not read for it.
 
         Raises:
             DotenvxFilenameError: If the filename is not compatible with dotenvx.
@@ -1550,7 +1565,7 @@ class DotenvxWrapper:
         # Snapshot both files before anything changes, so every refusal or
         # failure below restores the exact original bytes (CRLF included).
         snapshot = _EncryptSnapshot.take(env_file, keys_file)
-        plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd)
+        plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd, held_key)
 
         # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
         # misparses them as flags and fabricates a different file (#474).
@@ -1590,13 +1605,14 @@ class DotenvxWrapper:
         snapshot: _EncryptSnapshot,
         environment: str | None,
         cwd: Path | str | None = None,
+        held_key: str | None = None,
     ) -> KeyReusePlan:
         """Prepare the text dotenvx will encrypt, refusing before anything is written.
 
         Line endings are normalized (CRLF/CR -> LF, so a file encrypted on
         Windows decrypts on Linux/macOS), another file's stale header is dropped
         when the file's own one is present, and the header is seeded or
-        corrected for the held key.
+        corrected for the held key: ``held_key`` when given, else the keys file's.
         """
         try:
             env_text = snapshot.env_bytes.decode("utf-8")
@@ -1614,7 +1630,7 @@ class DotenvxWrapper:
             key_name = dotenvx_key_names(env_file)[1]
         try:
             return plan_key_reuse(
-                env_text, snapshot.keys_text, KeyTarget(env_file, keys_file, key_name)
+                env_text, snapshot.keys_text, KeyTarget(env_file, keys_file, key_name), held_key
             )
         except KeyReuseError as exc:
             raise DotenvxKeyError(f"{exc} Nothing was changed.") from None

@@ -544,6 +544,45 @@ class TestEnsureGitignoreEntries:
         assert gitignore.read_text().splitlines() == [".env.*"]
 
     @pytest.mark.parametrize(
+        "content",
+        [b"# caf\xe9\n*.log\n", b"# caf\xe9\r\n*.log", b"\xff\xfe junk"],
+        ids=["latin-1", "latin-1-crlf-no-final-newline", "invalid-utf8"],
+    )
+    def test_a_gitignore_that_is_not_utf8_is_extended_byte_for_byte(
+        self, tmp_path: Path, content: bytes
+    ) -> None:
+        """git reads it without complaint; decoding it as UTF-8 raised after dotenvx had
+        written the private key, which stayed stageable (#1030)."""
+        repo = tmp_path.resolve()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+        gitignore = repo / ".gitignore"
+        gitignore.write_bytes(content)
+
+        added = ensure_gitignore_entries([repo / ".env.keys"])
+
+        assert added == [".env.keys"]
+        separator = b"" if content.endswith(b"\n") else b"\n"
+        assert gitignore.read_bytes() == content + separator + b".env.keys\n"
+        assert _check_ignore(repo, ".env.keys") == 0
+        # A second run finds the entry and writes nothing.
+        assert ensure_gitignore_entries([repo / ".env.keys"]) == []
+        assert gitignore.read_bytes() == content + separator + b".env.keys\n"
+
+    def test_an_entry_already_there_among_bytes_that_are_not_utf8_is_not_added_again(
+        self, tmp_path: Path
+    ) -> None:
+        """The entry is compared as bytes: a negated rule keeps git from ignoring the
+        file, so only the line comparison stops a second copy."""
+        repo = tmp_path.resolve()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+        gitignore = repo / ".gitignore"
+        content = b"# caf\xe9\n.env.keys\n!.env.keys\n"
+        gitignore.write_bytes(content)
+
+        assert ensure_gitignore_entries([repo / ".env.keys"]) == []
+        assert gitignore.read_bytes() == content
+
+    @pytest.mark.parametrize(
         ("path", "decoy"),
         [
             ("config/[prod]/.env.keys", "config/p/.env.keys"),

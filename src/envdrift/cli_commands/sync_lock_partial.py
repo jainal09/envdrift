@@ -129,10 +129,27 @@ def _delete_lock_combined(
     context.partial.combined_deleted += 1
 
 
+def _note_partial_keys_files(env_config: Any, context: _LockPartialContext) -> None:
+    """Keep the keys file dotenvx writes beside the secret file, to make git ignore it after.
+
+    dotenvx writes a new private key there when the folder holds none. lock made git
+    ignore the keys files of its mappings only, before this step ran, so it said the
+    files were ready to commit while `git add .` would stage that key (#1091).
+    """
+    from envdrift.core.partial_encryption import dotenvx_key_files
+
+    if context.request.check_only:
+        return
+    for keys_file in dotenvx_key_files(env_config):
+        if keys_file not in context.state.keys_files:
+            context.state.keys_files.append(keys_file)
+
+
 def _lock_partial_environment(env_config: Any, context: _LockPartialContext) -> None:
     if env_config.secrets_only:
         _lock_secrets_only_environment(env_config, context)
         return
+    _note_partial_keys_files(env_config, context)
     secret_file = Path(env_config.secret_file)
     encryption_state = _lock_partial_secret(env_config, secret_file, context)
     _delete_lock_combined(Path(env_config.combined_file), encryption_state, context)
@@ -144,7 +161,14 @@ def _process_lock_partial_encryption(
     partial: _LockPartialState,
     runtime: LockRuntime,
 ) -> None:
-    from envdrift.config import ConfigLoadError, ConfigNotFoundError, load_config
+    from envdrift.config import (
+        ConfigLoadError,
+        ConfigNotFoundError,
+        ConfigValidationError,
+        checked_partial_environments,
+        load_config,
+        partial_encryption_enabled,
+    )
 
     if not request.all_files:
         return
@@ -157,20 +181,23 @@ def _process_lock_partial_encryption(
         return
     try:
         config = load_config(config_path)
-        if not config.partial_encryption.enabled:
+        # A quoted boolean (enabled = "false", secrets_only = "false") is refused
+        # where it is read, before any environment is processed (#945).
+        if not partial_encryption_enabled(config.partial_encryption):
             console.print("  [dim]Partial encryption not enabled in config[/dim]")
             return
+        environments = checked_partial_environments(config.partial_encryption)
         context = _LockPartialContext(
             request=request,
             state=state,
             partial=partial,
             runtime=runtime,
         )
-        for env_config in config.partial_encryption.environments:
+        for env_config in environments:
             _lock_partial_environment(env_config, context)
     except ConfigNotFoundError:
         print_warning("Could not find partial encryption config")
-    except (ConfigLoadError, OSError, AttributeError, KeyError) as exc:
+    except (ConfigLoadError, ConfigValidationError, OSError, AttributeError, KeyError) as exc:
         print_warning(f"Partial encryption step failed: {exc}")
         state.errors.append(f"partial encryption step failed: {exc}")
         state.error_count += 1

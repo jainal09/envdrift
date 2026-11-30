@@ -67,9 +67,16 @@ def _require_schema(request: SyncRequest) -> None:
         raise typer.Exit(code=1)
 
 
-def _raise_hook_errors(config_file: Path | None) -> None:
+def _raise_hook_errors(config_file: Path | None, *, verify: bool = False) -> None:
     from envdrift.integrations.hook_check import ensure_git_hook_setup
 
+    if verify:
+        # --verify modifies nothing, git hooks included: it wrote the pre-commit config
+        # (#942). It reports a missing hook, and its exit code stays the drift verdict.
+        from .sync_helpers import report_hook_problems
+
+        report_hook_problems(config_file, "sync", "--verify")
+        return
     errors = ensure_git_hook_setup(config_file=config_file)
     for error in errors:
         print_error(error)
@@ -85,7 +92,7 @@ def _load_sync_context(request: SyncRequest, runtime: SyncRuntime) -> _SyncConte
         region=request.region,
         project_id=request.project_id,
     )
-    _raise_hook_errors(request.config_file)
+    _raise_hook_errors(request.config_file, verify=request.verify)
     mappings = require_profile_mappings(sync_config, request.profile)
     return _SyncContext(
         config=replace(sync_config, mappings=mappings),
