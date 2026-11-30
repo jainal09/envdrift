@@ -278,8 +278,9 @@ def _skipped_value_spans(line: str, *, sops: bool = False) -> list[tuple[int, in
 
 
 # The line that opens a YAML file's ``sops:`` mapping: a top-level key, at column 0, as
-# ``SOPSEncryptionBackend.SOPS_METADATA_PATTERNS`` matches it.
-_SOPS_YAML_BLOCK_RE = re.compile(r"sops:\s*$")
+# ``SOPSEncryptionBackend.SOPS_METADATA_PATTERNS`` matches it, or with a comment after it,
+# which sops still reads. Only a file already known to be a SOPS file is searched for it.
+_SOPS_YAML_BLOCK_RE = re.compile(r"sops:(?:[ \t]+#.*)?\s*$")
 
 
 def _sops_yaml_block_lines(lines: list[str]) -> frozenset[int]:

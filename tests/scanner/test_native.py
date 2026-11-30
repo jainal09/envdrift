@@ -1884,6 +1884,60 @@ class TestSopsMetadataEntropy:
         lines = ["app:", "  sops:", f"    recipient: {_AGE_RECIPIENT}", "sops:", "  version: 3"]
         assert _sops_yaml_block_lines(lines) == frozenset({4, 5})
 
+    @pytest.mark.parametrize(
+        ("header", "opens"),
+        [
+            ("sops:", True),
+            ("sops:  ", True),
+            ("sops: # encryption metadata", True),
+            ("sops:\t# encryption metadata", True),
+            ("sops: value", False),  # a scalar, not a mapping
+            ("sops:#x", False),  # YAML reads one plain scalar: no comment without a space
+        ],
+    )
+    def test_a_comment_after_the_sops_header_still_opens_the_block(self, header: str, opens: bool):
+        """sops still reads a file whose ``sops:`` line has a comment after it."""
+        from envdrift.scanner._native_filters import _sops_yaml_block_lines
+
+        lines = ["api_key: x", header, f"    recipient: {_AGE_RECIPIENT}", "port: 1"]
+        assert _sops_yaml_block_lines(lines) == (frozenset({2, 3}) if opens else frozenset())
+
+    def test_a_yaml_file_with_a_commented_sops_header_is_left_out(self):
+        content = (
+            f"api_key: {_SOPS_ENVELOPE}\n"
+            "sops: # encryption metadata\n"
+            "    age:\n"
+            f"        - recipient: {_AGE_RECIPIENT}\n"
+            f"    mac: {_SOPS_ENVELOPE}\n"
+            f"extra: {_ENTROPY_SECRET}\n"
+        )
+        assert self._flagged(content, "app.yaml") == [6]
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            f"sops_key_groups__list_0__map_age__list_0__map_recipient={_AGE_RECIPIENT}",
+            f"sops_key_groups__list_1__map_pgp__list_0__map_enc={_ENTROPY_SECRET}",
+            f"sops_hckms__list_0__map_enc={_ENTROPY_SECRET}",
+            f"sops_key_groups__list_0__map_hckms__list_0__map_enc={_ENTROPY_SECRET}",
+        ],
+    )
+    def test_key_group_and_hckms_metadata_is_left_out(self, metadata: str):
+        """With Shamir key groups, sops 3.13.3 nests each group's keys under ``key_groups``.
+
+        ``hckms`` is HuaweiCloud KMS. ``test_guard_sops_metadata_e2e.py`` runs the real sops on
+        a file with two key groups.
+        """
+        content = f"API_KEY={_SOPS_ENVELOPE}\n{metadata}\nsops_mac={_SOPS_ENVELOPE}\n"
+        assert self._flagged(content) == []
+
+    @pytest.mark.parametrize(
+        "name", ["sops_key_groups", "sops_key_groups_backup", "sops_hckms", "sops_hckms_key"]
+    )
+    def test_a_name_that_only_looks_like_key_group_metadata_is_still_scanned(self, name: str):
+        content = f"API_KEY={_SOPS_ENVELOPE}\n{name}={_ENTROPY_SECRET}\nsops_mac={_SOPS_ENVELOPE}\n"
+        assert self._flagged(content) == [2]
+
 
 class TestIgnorePatterns:
     """Tests for file ignore patterns."""
