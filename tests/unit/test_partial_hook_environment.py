@@ -402,6 +402,32 @@ def test_a_mark_dot_git_index_had_before_the_commit_is_called_applied(
     assert "config/.env.secret" not in _git(repo, "add", "--dry-run", "-A")
 
 
+@pytest.mark.parametrize("kind", ["-a", "aborted -a"])
+def test_a_mark_an_index_of_the_users_own_had_before_git_commit_a_is_called_applied(
+    tmp_path: Path, kind: str
+) -> None:
+    """``git commit -a`` made with GIT_INDEX_FILE ``staging``, which marks the secret file.
+
+    git gives the hooks its lock on that index, ``staging.lock``, and keeps ``staging``,
+    whose mark lasts whatever becomes of the commit, as ``.git/index``'s does above. The
+    docs named only ``.git/index`` for it (CodeRabbit, PR #1107).
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    index = tmp_path / "staging"
+    own = {**_outside_the_hook(), "GIT_INDEX_FILE": str(index)}
+    _git(repo, "read-tree", "HEAD", env=own)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret", env=own)
+    (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
+
+    commit = _commit_with_a_marking_hook(repo, kind, index)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
+    assert "MARKED=True" in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret", index=index) == "S"
+    assert "config/.env.secret" not in _git(repo, "add", "--dry-run", "-A", env=own)
+
+
 @pytest.mark.parametrize("kind", [kind for kind in _COMMITS if kind.endswith("partial")])
 def test_a_partial_commits_hook_calls_no_mark_applied_even_one_dot_git_index_has(
     tmp_path: Path, kind: str
