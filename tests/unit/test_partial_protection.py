@@ -515,13 +515,22 @@ def test_the_sops_advice_takes_a_path_with_a_space_as_one_argument():
         ("a(b).env", '"a(b).env"'),
         ("a,b.env", '"a,b.env"'),
         ("@a.env", '"@a.env"'),
+        ("~", '"~"'),
+        (r"~\.env", r'"~\.env"'),
+        ("~/.env", '"~/.env"'),
+        # A share root: the program reads a backslash before the closing quote as escaping it.
+        ("\\\\server\\my share\\", '"\\\\server\\my share\\\\"'),
+        ("\\\\server\\share\\", None),
     ],
 )
 def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, word: str | None):
     """cmd.exe and PowerShell read ``&``, ``|``, ``(``, ``,`` and ``@``, not only a space.
 
     ``subprocess.list2cmdline`` quoted only a space or a tab, so ``prod&secrets.env``
-    split the printed recovery command in two under cmd.exe. None: left as it is.
+    split the printed recovery command in two under cmd.exe. PowerShell 7.6 reads a word
+    that starts with ``~`` as the home folder when it runs a native command, so ``~\\.env``
+    named ``<home>\\.env``; a ``~`` later in a word (``RUNNER~1``) it leaves as it is.
+    None: left as it is.
     """
     from envdrift.utils.shell import windows_word
 

@@ -276,7 +276,10 @@ Common rule IDs:
 > finding gives that command with the key file's path, such as
 > `git rm --cached 'my svc/.env.keys'`, so it runs as printed from where guard ran;
 > the `unencrypted-env-file` finding names its file the same way in
-> `envdrift encrypt <path>`. On Windows, a path that cmd.exe or PowerShell would still
+> `envdrift encrypt <path>`. A key file that is a symlink is different: git tracks
+> the file the link leads to, not the link, so the command names that file and runs
+> git in its folder, such as `git -C 'my svc' rm --cached .env.keys` for a link to
+> `my svc/.env.keys`. On Windows, a path that cmd.exe or PowerShell would still
 > change inside double quotes comes with a note (see
 > [Output Streams](../cli/index.md#output-streams)).
 

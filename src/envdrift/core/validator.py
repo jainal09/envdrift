@@ -164,12 +164,37 @@ def _first_dotenv_key(names: tuple[str, ...]) -> str | None:
     return next((key for name in names if (key := _dotenv_key(name)) is not None), None)
 
 
-def _no_key_note(var_name: str, names: tuple[str, ...]) -> list[str]:
-    """Why the template sets ``var_name`` nowhere: no .env key reads back as a name it binds."""
-    spelled = " or ".join(repr(name) for name in names)
-    return _comment_lines(
-        f"{var_name} is not in this template: python-dotenv cannot read {spelled} as a .env key"
-    )
+def _template_key(var_name: str, fm: FieldMetadata | None) -> tuple[str | None, list[str]]:
+    """The key the --fix template writes ``var_name`` under, or None and the comment it writes.
+
+    The key is the first of the field's binding names that a plain value binds and a .env
+    file can hold. A name that holds the field only inside its JSON value is passed over:
+    for ``AliasPath("PAYLOAD", "token")`` the template wrote ``PAYLOAD=``, and filled in,
+    the file failed to load.
+    """
+    names = _field_binding_names(fm) if fm else (var_name,)
+    nested = fm.nested_binding_names if fm else ()
+    plain = tuple(name for name in names if name not in nested)
+    env_key = _first_dotenv_key(plain)
+    if env_key is not None:
+        return env_key, []
+    return None, _no_key_note(var_name, plain, nested)
+
+
+def _no_key_note(var_name: str, names: tuple[str, ...], nested: tuple[str, ...]) -> list[str]:
+    """Why the template sets ``var_name`` nowhere: no .env line binds a name it binds to.
+
+    ``names`` are those python-dotenv cannot read as a key, ``nested`` those that hold the
+    field only inside their JSON value.
+    """
+    reasons = []
+    if names:
+        spelled = " or ".join(repr(name) for name in dict.fromkeys(names))
+        reasons.append(f"python-dotenv cannot read {spelled} as a .env key")
+    if nested:
+        spelled = " or ".join(repr(name) for name in dict.fromkeys(nested))
+        reasons.append(f"pydantic-settings reads it only from inside a JSON value of {spelled}")
+    return _comment_lines(f"{var_name} is not in this template: " + ", and ".join(reasons))
 
 
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
@@ -685,7 +710,10 @@ class Validator:
         model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
         for field_name in stand_ins:
             input_key, ciphertext = ciphertext_fields[field_name]
-            values[input_key] = ciphertext
+            # Never in place of a plaintext value another field reads by the same input key
+            # (one field's name, another's alias): the check then judged the ciphertext, and
+            # passed a file the app rejects.
+            values.setdefault(input_key, ciphertext)
         left_out = ciphertext_fields.keys() - stand_ins
         try:
             model.model_validate(values)
@@ -798,13 +826,14 @@ class Validator:
         Returns:
             template (str): A newline-separated .env template. Required sensitive fields use the placeholder
             `encrypted:YOUR_VALUE_HERE`; optional fields include commented defaults when available.
-            Each variable is written under the first name its field binds to that a .env file
-            can hold: its alias, or its name after the `env_prefix`. The field's own name bound
-            nothing under either (#951). A name with whitespace, `=` or `#` in it is written in
-            single quotes, the only way python-dotenv reads it; a field no name of which a .env
-            file can hold gets a comment saying so instead of a line that binds nothing
-            (#951 review). Each line of a description or a default is a comment: a default
-            spanning lines left its later lines live (#1010).
+            Each variable is written under the first name its field binds to that a plain
+            value binds and a .env file can hold (``_template_key``): its alias, or its name
+            after the `env_prefix`. The field's own name bound nothing under either (#951). A
+            name with whitespace, `=` or `#` in it is written in single quotes, the only way
+            python-dotenv reads it; a field no name of which a .env line can bind gets a
+            comment saying so instead of a line that binds nothing (#951 review). Each line of
+            a description or a default is a comment: a default spanning lines left its later
+            lines live (#1010).
         """
         lines = []
 
@@ -812,12 +841,11 @@ class Validator:
             lines.append("# Missing required variables:")
             for var_name in sorted(result.missing_required):
                 field_meta = schema.fields.get(var_name)
-                names = _field_binding_names(field_meta) if field_meta else (var_name,)
-                env_key = _first_dotenv_key(names)
+                env_key, no_key_note = _template_key(var_name, field_meta)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
                 if env_key is None:
-                    lines.extend(_no_key_note(var_name, names))
+                    lines.extend(no_key_note)
                 elif field_meta and field_meta.sensitive:
                     lines.append(f'{env_key}="encrypted:YOUR_VALUE_HERE"')
                 else:
@@ -828,13 +856,12 @@ class Validator:
             lines.append("# Missing optional variables (have defaults):")
             for var_name in sorted(result.missing_optional):
                 field_meta = schema.fields.get(var_name)
-                names = _field_binding_names(field_meta) if field_meta else (var_name,)
-                env_key = _first_dotenv_key(names)
+                env_key, no_key_note = _template_key(var_name, field_meta)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
                 default = field_meta.default if field_meta else None
                 if env_key is None:
-                    lines.extend(_no_key_note(var_name, names))
+                    lines.extend(no_key_note)
                 elif default is not None:
                     lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:

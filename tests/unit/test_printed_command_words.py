@@ -41,6 +41,9 @@ runner = CliRunner()
 SPACED = Path("my dir") / ".env.production"
 # PowerShell expands ``$HOME`` even in double quotes, so this path needs the note there.
 DOLLAR = Path("my $HOME dir") / ".env.production"
+# Wider than a terminal of 80 columns, with a space a line could be broken at.
+LONG = Path("my " + "x" * 70) / ".env.production"
+NARROW = 80
 
 _SECRET = "API_KEY=" + "sk_" + "live_" + "abcdef1234567890\n"
 
@@ -107,8 +110,8 @@ def _needs_note(windows: bool, *names: object) -> bool:
     return windows and any("$" in str(name) for name in names)
 
 
-def _invoke(*args: str):
-    return runner.invoke(app, list(args), env={"COLUMNS": "250"})
+def _invoke(*args: str, columns: int = 250):
+    return runner.invoke(app, list(args), env={"COLUMNS": str(columns)})
 
 
 def _quoted_commands(text: str) -> list[str]:
@@ -149,6 +152,32 @@ def test_a_path_that_starts_with_a_dash_is_named_from_the_current_folder(windows
     assert _argv(shell.path_word(Path("-prod env"))) == [f"{os.curdir}{os.sep}-prod env"]
 
 
+def test_a_path_that_starts_with_a_colon_is_named_from_the_current_folder(windows: bool) -> None:
+    """git reads a path that starts with ``:`` as pathspec magic: ``:(bogus)`` is refused."""
+    assert _argv(shell.path_word(Path(":(x) env"))) == [f"{os.curdir}{os.sep}:(x) env"]
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("git") is None,
+    reason="runs the printed git command; Windows names cannot hold a ':'",
+)
+def test_guard_untrack_advice_runs_for_a_path_git_reads_as_magic(project: Path) -> None:
+    """``git rm --cached ':(bogus)/.env.keys'`` was refused: git read ``:(`` as pathspec magic."""
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = Path(":(bogus)") / ".env.keys"
+    keys.parent.mkdir()
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", "--", f":(literal){keys}"], cwd=project, check=True)
+
+    findings = _guard_findings(".", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    ran = subprocess.run(_argv(untrack), cwd=project, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == ""
+
+
 def test_encrypt_check_advice_names_the_file_as_one_argument(
     windows: bool, project: Path, env_path: Path
 ) -> None:
@@ -160,6 +189,24 @@ def test_encrypt_check_advice_names_the_file_as_one_argument(
     assert result.exit_code == 1, result.output
     assert _argv(_line_after(result.output, "Run:")) == ["envdrift", "encrypt", str(env_path)]
     assert _noted(result.output) is _needs_note(windows, env_path), result.output
+
+
+@pytest.mark.parametrize(
+    ("content", "flags"),
+    [(_SECRET, []), (_SOPS_FILE + "LATE_SECRET=plaintext\n", ["--backend", "sops"])],
+    ids=["dotenvx", "sops"],
+)
+def test_encrypt_check_advice_stays_on_one_line_in_a_narrow_terminal(
+    windows: bool, project: Path, content: str, flags: list[str]
+) -> None:
+    """Rich broke the ``Run:`` line at the terminal's width, inside the quoted path."""
+    LONG.parent.mkdir()
+    LONG.write_text(content, encoding="utf-8")
+
+    result = _invoke("encrypt", str(LONG), "--check", columns=NARROW)
+
+    assert result.exit_code == 1, result.output
+    assert _argv(_line_after(result.output, "Run:")) == ["envdrift", "encrypt", *flags, str(LONG)]
 
 
 @pytest.mark.parametrize(("backend", "flags"), [("dotenvx", []), ("sops", ["--backend", "sops"])])
@@ -249,7 +296,7 @@ class _Vault:
         return SecretValue(name=name, value=self.secrets[name])
 
 
-def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch, env_path: Path):
+def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch, env_path: Path, columns: int = 250):
     """Run ``decrypt --verify-vault`` for ``env_path`` with a vault key that cannot decrypt it.
 
     dotenvx's verdict is replaced by the failure it gives a key that does not match; the
@@ -267,6 +314,7 @@ def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch, env_path: Path):
     return _invoke(
         *["decrypt", str(env_path), "--verify-vault", "-p", "aws", "--region", "us-east-1"],
         *["--secret", "app-key"],
+        columns=columns,
     )
 
 
@@ -292,6 +340,28 @@ def test_verify_vault_repair_commands_name_each_value_as_one_argument(
     assert sync[5:] == ["-p", "aws", "--region", "us-east-1"]
     assert encrypt == ["envdrift", "encrypt", str(env_path)]
     assert _noted(result.output) is _needs_note(windows, env_path), result.output
+
+
+def test_verify_vault_repair_commands_stay_on_one_line_in_a_narrow_terminal(
+    windows: bool, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rich broke each repair command at the terminal's width, inside the quoted path."""
+    (project / "envdrift.toml").write_text('[encryption]\nbackend = "dotenvx"\n', encoding="utf-8")
+    LONG.parent.mkdir()
+    LONG.write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+
+    result = _verify_vault_fails(monkeypatch, LONG, columns=NARROW)
+
+    assert result.exit_code == 1, result.output
+    restore = _argv(_line_after(result.output, "1. Restore the encrypted file:"))
+    sync = _argv(_line_after(result.output, "2. Restore vault key locally:"))
+    encrypt = _argv(_line_after(result.output, "3. Re-encrypt with the vault key:"))
+    assert restore == ["git", "restore", str(LONG)]
+    assert Path(sync[4]).resolve() == (project / "envdrift.toml").resolve()
+    assert sync[5:] == ["-p", "aws", "--region", "us-east-1"]
+    assert encrypt == ["envdrift", "encrypt", str(LONG)]
 
 
 @pytest.mark.skipif(
@@ -385,6 +455,25 @@ def test_init_next_command_names_each_argument_as_one_word(
     assert _noted(result.output) is _needs_note(windows, env_name), result.output
 
 
+def test_init_next_command_stays_on_one_line_in_a_narrow_terminal(
+    windows: bool, project: Path
+) -> None:
+    """Rich broke the suggested ``validate`` command at the terminal's width."""
+    Path("my app.env").write_text("APP_NAME=shop\n", encoding="utf-8")
+    LONG.parent.mkdir()
+
+    result = _invoke(
+        "init", "my app.env", "--output", str(LONG.parent / "settings.py"), columns=NARROW
+    )
+
+    assert result.exit_code == 0, result.output
+    next_step = _line_after(result.output, "validate your .env against it —")
+    assert _argv(next_step) == [
+        *["envdrift", "validate", "my app.env", "--schema", "settings:Settings"],
+        *["--service-dir", str(LONG.parent)],
+    ]
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 @pytest.mark.parametrize("base_ref", ["feature/a&b", "feature/$HOME"])
 def test_guard_fetch_hint_names_the_base_ref_as_one_word(
@@ -437,6 +526,60 @@ def test_guard_findings_name_the_file_as_one_argument(
     assert _argv(untrack) == ["git", "rm", "--cached", str(keys)]
     for rule in ("unencrypted-env-file", "committed-private-key"):
         assert _noted(findings[rule]) is _needs_note(windows, env_path), findings[rule]
+
+
+# Guard shows a file below a symlinked scan path through the link, and renames the path the
+# command names to that one, which git does not track either.
+_THROUGH_A_LINKED_FOLDER = pytest.param(
+    "linked folder",
+    marks=pytest.mark.xfail(strict=False, reason="names the path through the link (see #1122)"),
+)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("through", ["link", _THROUGH_A_LINKED_FOLDER])
+def test_guard_untrack_advice_names_the_file_git_tracks(
+    windows: bool, project: Path, env_path: Path, through: str
+) -> None:
+    """Through a symlink, the key file's ``git rm --cached`` named a path git does not track.
+
+    git tracks the file the link leads to, so ``git rm --cached alias/.env.keys`` matched no
+    file, and the key stayed in the index. The command names that file, in its folder.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = env_path.parent / ".env.keys"
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", str(keys)], cwd=project, check=True)
+    if through == "link":
+        (project / "alias").mkdir()
+        symlink(project / "alias" / ".env.keys", project / keys)
+    else:
+        symlink(project / "alias", project / keys.parent)
+
+    findings = _guard_findings("alias", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(untrack) == ["git", "-C", str(keys.parent), "rm", "--cached", keys.name]
+    note = _noted(findings["committed-private-key"])
+    assert note is _needs_note(windows, keys), findings["committed-private-key"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_guard_staged_untrack_advice_names_the_staged_file(
+    windows: bool, project: Path, env_path: Path
+) -> None:
+    """``guard --staged`` scans a copy of the key file: the command names the staged file."""
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = env_path.parent / ".env.keys"
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", str(keys)], cwd=project, check=True)
+
+    findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(untrack) == ["git", "rm", "--cached", str(keys)]
+    note = _noted(findings["committed-private-key"])
+    assert note is _needs_note(windows, keys), findings["committed-private-key"]
 
 
 def test_guard_warns_about_a_name_only_the_shown_path_holds(windows: bool, project: Path) -> None:

@@ -714,6 +714,38 @@ NEW_FEATURE_FLAG=enabled
             assert set(result.type_errors) == {MODEL_ERROR_KEY}, result.type_errors
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
+    def test_a_stand_in_never_replaces_a_value_another_field_reads(self, tmp_path):
+        """Two fields can read one model input: ``payload`` by name, ``label`` by alias.
+
+        The stand-in for the encrypted ``APP_payload`` replaced the plaintext ``x`` that
+        ``label`` reads, so ``min_length=5`` judged the ciphertext, and a file the app rejects
+        passed. pydantic-settings gives that input the value of the field declared last.
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            payload: str
+            label: str = Field(alias="payload", min_length=5)
+
+            @model_validator(mode="after")
+            def checks(self):
+                return self
+
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("APP_payload=a-long-secret\npayload=x\n")
+        with pytest.raises(ValidationError, match="at least 5 characters"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text("APP_payload=encrypted:BAAAexample\npayload=x\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "at least 5 characters" in " ".join(result.type_errors.values()), result.type_errors
+
     def test_an_encrypted_secret_stands_in_as_the_type_its_field_reads(self, tmp_path):
         """The stand-in is what the field makes of the ciphertext: a ``SecretStr`` here."""
         from pydantic import SecretStr

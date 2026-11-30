@@ -293,17 +293,16 @@ def print_encryption_report(report: EncryptionReport) -> None:
         console.print()
 
     # Recommendation: the path is one shell word, so the command runs as printed (#1000).
+    # The line is never broken at the terminal's width: copied in two, it ran without its
+    # path, or with half of it.
     if report.plaintext_secrets:
         console.print("[bold]Recommendation:[/bold]")
         word = path_word(report.path)
-        if report.detected_backend == "sops":
-            console.print(
-                styled_text(
-                    "  Run: [cyan]envdrift encrypt --backend sops[/cyan] [dim]{}[/dim]", word
-                )
-            )
-        else:
-            console.print(styled_text("  Run: [cyan]envdrift encrypt[/cyan] [dim]{}[/dim]", word))
+        flags = " --backend sops" if report.detected_backend == "sops" else ""
+        console.print(
+            styled_text("  Run: [cyan]envdrift encrypt{}[/cyan] [dim]{}[/dim]", flags, word),
+            soft_wrap=True,
+        )
         # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
         note = expansion_note(word)
         if note:

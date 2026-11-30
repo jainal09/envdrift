@@ -1081,9 +1081,13 @@ def _verify_decryption_with_vault(
                 console.print()
                 console.print("[bold]To fix:[/bold]")
                 # Each value is one word for the user's shell, so the commands run as
-                # printed: an unquoted path with a space split in two (#1000).
+                # printed: an unquoted path with a space split in two (#1000). No command's
+                # line is broken at the terminal's width, which cut it short when copied.
                 file_word = path_word(env_file)
-                console.print(Text(f"  1. Restore the encrypted file: git restore {file_word}"))
+                console.print(
+                    Text(f"  1. Restore the encrypted file: git restore {file_word}"),
+                    soft_wrap=True,
+                )
 
                 # Construct sync command with the same provider options
                 sync_cmd = "envdrift sync --force"
@@ -1096,10 +1100,11 @@ def _verify_decryption_with_vault(
                     sync_cmd += f" --region {shell_word(region)}"
                 if project_id:
                     sync_cmd += f" --project-id {shell_word(project_id)}"
-                console.print(Text(f"  2. Restore vault key locally: {sync_cmd}"))
+                console.print(Text(f"  2. Restore vault key locally: {sync_cmd}"), soft_wrap=True)
 
                 console.print(
-                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {file_word}")
+                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {file_word}"),
+                    soft_wrap=True,
                 )
                 # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
                 note = expansion_note(file_word, sync_cmd)

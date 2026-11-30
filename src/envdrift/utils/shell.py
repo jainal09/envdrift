@@ -38,10 +38,12 @@ def path_word(path: str | os.PathLike[str]) -> str:
 
     As :func:`shell_word`, and a path that starts with ``-`` is given a leading ``./``
     (``.\\`` on Windows), the same file: git read ``-prod.env`` as an option and refused
-    the command, and envdrift's own commands would too.
+    the command, and envdrift's own commands would too. So is one that starts with ``:``,
+    which git reads as pathspec magic: it refused ``git rm --cached ':(bogus)/.env.keys'``,
+    and read ``:/x`` from the repository's root.
     """
     text = os.fspath(path)
-    if text.startswith("-"):
+    if text.startswith(("-", ":")):
         text = f"{os.curdir}{os.sep}{text}"  # not Path: it drops a leading "."
     return shell_word(text)
 
@@ -49,17 +51,23 @@ def path_word(path: str | os.PathLike[str]) -> str:
 def windows_word(text: str) -> str:
     """``text`` as one word for cmd.exe and PowerShell alike.
 
-    A word of only letters, digits and ``_.:\\/~-`` means nothing else to either shell,
-    so it stays as it is (``C:\\Users\\RUNNER~1\\...``). Any other word is put in double
-    quotes, which both read: a space or ``&`` there split the command in two, and
-    ``|``, ``<``, ``>``, ``^``, ``(``, ``)``, ``;``, ``,`` and ``@`` are each special to one
-    of them. A Windows file name cannot hold a double quote, so a path needs no escaping.
-    The shells still read ``%``, ``!``, ``$``, a backtick and a curly double quote inside
-    double quotes, and no quoting stops both: :func:`expansion_note` warns about those.
+    A word of only letters, digits and ``_.:\\/~-`` that does not start with ``~`` means
+    nothing else to either shell, so it stays as it is (``C:\\Users\\RUNNER~1\\...``).
+    Any other word is put in double quotes, which both read: a space or ``&`` there split
+    the command in two, and ``|``, ``<``, ``>``, ``^``, ``(``, ``)``, ``;``, ``,`` and ``@``
+    are each special to one of them. PowerShell 7.6 reads a word that starts with ``~`` as
+    the home folder when it runs a native command, so ``~\\.env`` named ``<home>\\.env``;
+    in double quotes it keeps the ``~``. A Windows file name cannot hold a double quote, so
+    a path needs no escaping, but a program reads a backslash before the closing quote as
+    escaping it: ``"\\\\server\\my share\\"`` ran on into the next word, so a word's trailing
+    backslashes are doubled. The shells still read ``%``, ``!``, ``$``, a backtick and a
+    curly double quote inside double quotes, and no quoting stops both:
+    :func:`expansion_note` warns about those.
     """
-    if re.fullmatch(r"[\w.:\\/~-]+", text):
+    if re.fullmatch(r"[\w.:\\/-][\w.:\\/~-]*", text):
         return text
-    return f'"{text}"'
+    trailing = len(text) - len(text.rstrip("\\"))
+    return '"' + text + "\\" * trailing + '"'
 
 
 def expansion_note(*words: str) -> str:

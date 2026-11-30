@@ -127,6 +127,25 @@ def test_encrypt_check_advice_encrypts_the_file_it_names(
 
 
 @needs_dotenvx
+def test_encrypt_check_advice_runs_as_printed_in_a_narrow_terminal(
+    project: Path, shell_env: dict[str, str]
+) -> None:
+    """At 80 columns Rich broke the ``Run:`` command inside its path, so it ran without it."""
+    folder = "my " + "x" * 70
+    env_file = project / folder / ".env.production"
+    env_file.parent.mkdir()
+    _write_secret(env_file)
+    narrow = {**shell_env, "COLUMNS": "80"}
+
+    check = _envdrift(narrow, project, "encrypt", f"{folder}/.env.production", "--check")
+    assert check.returncode == 1, check.stdout + check.stderr
+    pasted = _paste(_line_after(check.stdout, "Run:"), shell_env, project)
+
+    assert pasted.returncode == 0, pasted.stdout + pasted.stderr
+    assert "encrypted:" in env_file.read_text(encoding="utf-8")
+
+
+@needs_dotenvx
 @needs_git
 def test_guard_advice_runs_on_the_files_it_names(project: Path, shell_env: dict[str, str]) -> None:
     """``git rm --cached .env.keys`` named no file for a key file in another folder."""
@@ -153,6 +172,45 @@ def test_guard_advice_runs_on_the_files_it_names(project: Path, shell_env: dict[
     assert untracked.returncode == 0, untracked.stdout + untracked.stderr
     assert _git(project, "ls-files").stdout == ""
     assert (project / "my svc" / ".env.keys").exists()
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "through",
+    [
+        "link",
+        pytest.param(
+            "linked folder",
+            marks=pytest.mark.xfail(
+                strict=False, reason="names the path through the link (see #1122)"
+            ),
+        ),
+    ],
+)
+def test_guard_untrack_advice_runs_through_a_symlink(
+    project: Path, shell_env: dict[str, str], through: str
+) -> None:
+    """Through a symlink, the command named a path git does not track, and matched no file."""
+    _git(project, "init", "-q")
+    keys = project / "my svc" / ".env.keys"
+    keys.parent.mkdir()
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    _git(project, "add", "--force", "my svc/.env.keys")
+    if through == "link":
+        (project / "alias").mkdir()
+        (project / "alias" / ".env.keys").symlink_to(keys)
+    else:
+        (project / "alias").symlink_to(keys.parent, target_is_directory=True)
+
+    scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "alias")
+    assert scan.returncode == 1, scan.stdout + scan.stderr
+    findings = {f["rule_id"]: f["description"] for f in json.loads(scan.stdout)["findings"]}
+    untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
+    untracked = _paste(untrack, shell_env, project)
+
+    assert untracked.returncode == 0, untracked.stdout + untracked.stderr
+    assert _git(project, "ls-files").stdout == ""
+    assert keys.exists()
 
 
 def test_init_next_command_validates_the_new_schema(

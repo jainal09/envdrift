@@ -57,6 +57,27 @@ def _alias_binding_name(alias: Any) -> str | None:
     return None
 
 
+def _nested_binding_names(field_info: FieldInfo) -> tuple[str, ...]:
+    """The binding names that hold the field only inside their JSON value.
+
+    Each is the first name of an ``AliasPath`` with more components after it:
+    ``AliasPath("PAYLOAD", "token")`` reads the field from ``{"token": ...}`` in ``PAYLOAD``,
+    and pydantic-settings fails to load a plain ``PAYLOAD=value`` (``SettingsError``).
+    """
+    alias_candidate = field_info.validation_alias or field_info.alias
+    if isinstance(alias_candidate, AliasChoices):
+        choices = list(alias_candidate.choices)
+    else:
+        choices = [alias_candidate]
+    return tuple(
+        name
+        for choice in choices
+        if isinstance(choice, AliasPath)
+        and len(choice.path) > 1
+        and (name := _alias_binding_name(choice)) is not None
+    )
+
+
 @dataclass
 class FieldMetadata:
     """Metadata about a settings field."""
@@ -85,6 +106,10 @@ class FieldMetadata:
     # first-match-wins order. Plain fields have one prefixed name; explicit
     # aliases, including every AliasChoices candidate, bypass ``env_prefix``.
     binding_names: tuple[str, ...] = ()
+    # The binding names that hold the field only inside their JSON value: the first
+    # name of an ``AliasPath`` with more components, ``PAYLOAD`` for
+    # ``AliasPath("PAYLOAD", "token")``. A plain ``PAYLOAD=value`` line fails to load.
+    nested_binding_names: tuple[str, ...] = ()
     # The field's ``FieldInfo.metadata`` — pydantic strips ``Annotated[...]``
     # extras (constraint markers, ``pydantic.Json``, ...) into it, and the
     # env-source complexity/coercion decision needs it: a ``Json`` marker makes
@@ -139,6 +164,7 @@ def _extract_field_metadata(
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
+            nested_binding_names=_nested_binding_names(field_info),
             type_metadata=tuple(field_info.metadata),
         ),
         has_constraints,

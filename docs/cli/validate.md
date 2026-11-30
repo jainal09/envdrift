@@ -51,7 +51,9 @@ Type validation mirrors what the real app does at startup:
   stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
   once every field is valid, and an optional value was judged by its default. With the
   stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
-  and a check that `API_KEY` is set passes. A check that reads an encrypted value sees the
+  and a check that `API_KEY` is set passes. A stand-in never replaces a plaintext value that
+  another field reads under the same name, such as a field named `payload` and another field
+  whose alias is `payload`: that value is checked. A check that reads an encrypted value sees the
   stand-in, so a `Model validation` error names the encrypted values the ciphertext stood
   in for. When the validators raise anything other than a validation error with a stand-in
   in place, validation fails and says the checks did not finish. When envdrift cannot build
@@ -217,7 +219,17 @@ DATABASE_URL=
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
 `env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
-`AliasChoices` that a `.env` file can hold).
+`AliasChoices` that a plain value binds and a `.env` file can hold).
+
+An `AliasPath` with more than one component, such as `AliasPath("PAYLOAD", "token")`,
+reads its field from inside the JSON value of `PAYLOAD` (`PAYLOAD={"token": "..."}`), and
+pydantic-settings fails to load a plain `PAYLOAD=value`. So the template never writes
+`PAYLOAD=` for it: for `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` it writes
+`TOKEN=`, and for a field that has no other choice it prints a comment instead:
+
+```text
+# token is not in this template: pydantic-settings reads it only from inside a JSON value of 'PAYLOAD'
+```
 
 python-dotenv reads a key that holds whitespace, `=` or `#` only in single quotes, so
 such a name is written in them: `'MY KEY'=` for `alias="MY KEY"`. Written bare,

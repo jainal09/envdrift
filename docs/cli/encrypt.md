@@ -282,9 +282,10 @@ Recommendation:
   Run: envdrift encrypt .env.production
 ```
 
-The `Run:` line names the file as one shell word, so it runs as printed: a path that
-needs quotes is quoted for your shell, such as `Run: envdrift encrypt 'my dir/.env.production'`
-on Linux and macOS (see [Output Streams](index.md#output-streams)).
+The `Run:` line names the file as one shell word, and is never broken at the terminal's
+width, so it runs as printed: a path that needs quotes is quoted for your shell, such as
+`Run: envdrift encrypt 'my dir/.env.production'` on Linux and macOS (see
+[Output Streams](index.md#output-streams)).
 
 ### Check with Schema
 

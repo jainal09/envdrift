@@ -433,7 +433,8 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     that a Windows shell still changes in double quotes is warned about on the next line
     (``expansion_note``). The command is printed as literal text: a path holding ``[/x]``
     raised ``MarkupError`` after the module was written, and ``cfg[bold]`` was named
-    ``cfg`` (#1084).
+    ``cfg`` (#1084). Its line is never broken at the terminal's width, which cut the
+    command short when it was copied.
     """
     cmd = "envdrift validate"
     if env_file != Path(".env"):
@@ -443,7 +444,8 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     if parent != Path():
         cmd += f" --service-dir {path_word(parent)}"
     console.print(
-        styled_text("\n[bold]Next:[/bold] validate your .env against it — [cyan]{}[/cyan]", cmd)
+        styled_text("\n[bold]Next:[/bold] validate your .env against it — [cyan]{}[/cyan]", cmd),
+        soft_wrap=True,
     )
     note = expansion_note(cmd)
     if note:

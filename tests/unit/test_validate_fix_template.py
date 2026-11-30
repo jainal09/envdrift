@@ -9,7 +9,8 @@ its later lines uncommented, so they were live too (#1010).
 The template writes each variable under the name its field binds to (#951), but wrote that
 name bare. python-dotenv reads a key with whitespace, ``=`` or ``#`` in it only in single
 quotes: ``MY KEY=`` bound nothing, and ``A=B=`` bound ``A``. A name no spelling holds got a
-line that bound nothing too (#951 review).
+line that bound nothing too (#951 review). ``AliasPath("PAYLOAD", "token")`` reads its field
+from inside the JSON value of ``PAYLOAD``: a filled ``PAYLOAD=`` line failed to load.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 from dotenv import dotenv_values
-from pydantic import Field, create_model
+from pydantic import AliasChoices, AliasPath, Field, create_model
 from pydantic_settings import BaseSettings
 from typer.testing import CliRunner
 
@@ -235,3 +236,49 @@ def test_an_optional_field_no_env_line_holds_gets_the_comment_too() -> None:
         "# Missing optional variables (have defaults):",
         '# value is not in this template: python-dotenv cannot read "O\'B RIEN" as a .env key',
     ]
+
+
+@pytest.mark.parametrize(
+    ("alias", "key"),
+    [
+        (AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN"), "TOKEN"),
+        (AliasChoices(AliasPath("PAYLOAD", 0), "TOKEN"), "TOKEN"),
+        (AliasPath("PAYLOAD"), "PAYLOAD"),
+        (AliasChoices(AliasPath("PAYLOAD"), "TOKEN"), "PAYLOAD"),
+    ],
+    ids=["nested-key", "nested-index", "path-of-one", "choice-path-of-one"],
+)
+def test_a_filled_template_line_binds_a_field_an_alias_path_names(
+    tmp_path: Path, alias: AliasChoices | AliasPath, key: str
+) -> None:
+    """The template wrote ``PAYLOAD=`` for ``AliasPath("PAYLOAD", "token")``, the first choice.
+
+    pydantic-settings reads such a field from inside the JSON value of ``PAYLOAD``, so the
+    filled file did not load: it raised ``SettingsError`` reading ``filled`` as JSON. The
+    template writes the first choice a plain value binds, as a path of one name does.
+    """
+    settings = create_model(
+        "Settings", __base__=BaseSettings, token=(str, Field(validation_alias=alias))
+    )
+    env_file = tmp_path / ".env"
+
+    template = template_for(settings)
+    env_file.write_text(fill_in(template), encoding="utf-8")
+
+    assert f"{key}=" in template.splitlines(), template
+    assert settings(_env_file=env_file).model_dump() == {"token": "filled"}
+
+
+@pytest.mark.parametrize("default", [..., "dflt"], ids=["required", "optional"])
+def test_a_field_only_a_json_value_sets_gets_a_comment_and_no_line(default: object) -> None:
+    settings = create_model(
+        "Settings",
+        __base__=BaseSettings,
+        token=(str, Field(default, validation_alias=AliasPath("PAYLOAD", "token"))),
+    )
+
+    template = template_for(settings)
+
+    note = "# token is not in this template: pydantic-settings reads it only from inside"
+    assert f"{note} a JSON value of 'PAYLOAD'" in template.splitlines(), template
+    assert dotenv_values(stream=io.StringIO(template)) == {}
