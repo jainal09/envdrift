@@ -187,21 +187,32 @@ def _take_env_option(option: str, words: list[str]) -> bool:
     option envdrift cannot read (``_ENV_FLAG_LETTERS``, ``_ENV_VALUE_LETTERS``).
     """
     if option.startswith("--"):
-        name, attached, value = option.partition("=")
-        if name == "--split-string":
-            words[:0] = (value if attached else _next_word(words)).split()
-            return True
-        if name in _ENV_LONG_VALUE_OPTIONS and not attached:
-            _next_word(words)
-        return name in _ENV_LONG_VALUE_OPTIONS or name in _ENV_LONG_FLAGS
-    for index, letter in enumerate(option[1:], start=2):
-        rest = option[index:]
-        if letter == "S":
-            words[:0] = (rest or _next_word(words)).split()
-            return True
-        if letter in _ENV_VALUE_LETTERS:
-            if not rest:
-                _next_word(words)
+        return _take_long_env_option(option, words)
+    return _take_env_letters(option[1:], words)
+
+
+def _take_long_env_option(option: str, words: list[str]) -> bool:
+    """``_take_env_option`` for a long option, such as ``--unset NAME`` or ``--chdir=DIR``."""
+    name, attached, value = option.partition("=")
+    if name == "--split-string":
+        words[:0] = (value if attached else _next_word(words)).split()
+        return True
+    if name in _ENV_LONG_VALUE_OPTIONS and not attached:
+        _next_word(words)
+    return name in _ENV_LONG_VALUE_OPTIONS or name in _ENV_LONG_FLAGS
+
+
+def _take_env_letters(letters: str, words: list[str]) -> bool:
+    """``_take_env_option`` for a group of short options, such as ``-iu NAME`` or ``-vSbash``.
+
+    A letter that takes a value takes the rest of the group, or the next word when the group
+    ends with it.
+    """
+    for index, letter in enumerate(letters, start=1):
+        if letter == "S" or letter in _ENV_VALUE_LETTERS:
+            value = letters[index:] or _next_word(words)
+            if letter == "S":
+                words[:0] = value.split()
             return True
         if letter not in _ENV_FLAG_LETTERS:
             return False
