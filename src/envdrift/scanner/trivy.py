@@ -47,7 +47,7 @@ from envdrift.scanner.platform_utils import (
 )
 from envdrift.utils.deadline import run_tool
 from envdrift.utils.git import without_git_location
-from envdrift.utils.text import split_lines
+from envdrift.utils.text import git_lines
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -614,14 +614,14 @@ class TrivyScanner(ScannerBackend):
             ScanFinding or None if parsing fails.
         """
         try:
-            # Get file path
+            # Get file path. Each finding trivy reports for a file it was handed is in that file,
+            # whatever trivy names it: a file of the current folder, given by a relative path,
+            # trivy names "/<name>", a file at the root that the filters could not read (#1108).
             file_path = Path(target)
-            if not file_path.is_absolute():
-                # If base_path is a file, paths are relative to its parent directory
-                if base_path.is_file():
-                    file_path = base_path.parent / file_path
-                else:
-                    file_path = base_path / file_path
+            if base_path.is_file():
+                file_path = base_path
+            elif not file_path.is_absolute():
+                file_path = base_path / file_path
 
             # Map rule ID
             rule_id: str = secret.get("RuleID", "unknown")
@@ -701,8 +701,10 @@ class TrivyScanner(ScannerBackend):
         if line_cache is not None and file_path in line_cache:
             return line_cache[file_path]
         try:
-            lines: list[str] | None = split_lines(
-                file_path.read_text(encoding="utf-8", errors="replace")
+            # trivy counts lines at \n only, as git does: a lone \r stays in its line (#1049).
+            # Decoded as it is: text mode would turn that \r into \n.
+            lines: list[str] | None = git_lines(
+                file_path.read_bytes().decode("utf-8", errors="replace")
             )
         except OSError:
             lines = None
@@ -732,7 +734,7 @@ class TrivyScanner(ScannerBackend):
         Args:
             file_path: The scanned file the finding points at.
             secret: Secret data from trivy output.
-            line_cache: Optional shared cache of :func:`split_lines` results
+            line_cache: Optional shared cache of :func:`git_lines` results
                 (``None`` for unreadable files) so several findings in one
                 file cost a single read.
         """

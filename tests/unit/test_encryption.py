@@ -155,6 +155,39 @@ DEBUG=true
         assert report.is_fully_encrypted is True
         assert detector.should_block_commit(report) is False
 
+    def test_sops_key_group_metadata_not_counted_in_tallies(self, tmp_path):
+        """A file SOPS encrypted for Shamir key groups reports as fully encrypted.
+
+        With ``key_groups`` in ``.sops.yaml``, sops 3.13.3 records each group's
+        recipient one level deeper (the fixture is what it writes for two age groups).
+        Those four lines were counted as plaintext variables, so `encrypt --check`
+        reported the file as "partially encrypted" (Plaintext: 4).
+        """
+        armor = "-----BEGIN AGE ENCRYPTED FILE-----\\nYWdl\\n-----END AGE ENCRYPTED FILE-----\\n"
+        content = (
+            "DB_PASSWORD=" + _sops_value("U5dotp3cMQ==") + "\n"
+            "API_KEY=" + _sops_value("oNgtRJRCHtOh669puic=") + "\n"
+            f"sops_key_groups__list_0__map_age__list_0__map_enc={armor}\n"
+            "sops_key_groups__list_0__map_age__list_0__map_recipient="
+            "age1c89jtrvyl72y0muvdp5lm3jpemvc2gr303up4g37tuq4uftcku3q4svqau\n"
+            f"sops_key_groups__list_1__map_age__list_0__map_enc={armor}\n"
+            "sops_key_groups__list_1__map_age__list_0__map_recipient="
+            "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n"
+            "sops_lastmodified=2026-11-29T22:16:30Z\n"
+            "sops_mac=" + _sops_value("iBjKMupTM") + "\n"
+            "sops_shamir_threshold=2\n"
+            "sops_unencrypted_suffix=_unencrypted\n"
+            "sops_version=3.13.3\n"
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text(content)
+
+        report = EncryptionDetector().analyze(EnvParser().parse(env_file))
+
+        assert report.encrypted_vars == {"DB_PASSWORD", "API_KEY"}
+        assert report.plaintext_vars == set()
+        assert report.is_fully_encrypted is True
+
     def test_sops_prefixed_user_var_still_counted_as_plaintext(self, tmp_path):
         """A user var merely named ``sops_<x>`` stays in the plaintext scan (#441).
 

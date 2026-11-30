@@ -162,28 +162,19 @@ jobs:
 
       - name: Install dotenvx
         run: |
-          mkdir -p "$HOME/.local/bin"
-          # Version is the single source of truth in constants.json (kept current by Renovate).
-          # Fail fast with a clear message if the file/key is missing or malformed.
-          DOTENVX_VERSION=$(python -c "import json,sys; sys.stdout.write(json.load(open('src/envdrift/constants.json'))['dotenvx_version'])") \
-            || { echo 'ERROR: could not read dotenvx_version from src/envdrift/constants.json' >&2; exit 1; }
-          test -n "$DOTENVX_VERSION" || { echo 'ERROR: dotenvx_version resolved empty' >&2; exit 1; }
-          curl -sfS "https://dotenvx.sh?directory=$HOME/.local/bin" | sh -s -- --version="$DOTENVX_VERSION"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          # envdrift's own installer puts the dotenvx of constants.json (kept current by
+          # Renovate) into the project venv, which `uv run` puts on PATH, once its SHA-256
+          # matches the checksums file of its release. The dotenvx.sh script this replaced ran
+          # unchecked, and so did the binary it fetched (#932).
+          uv run --no-sync python -c "from envdrift.integrations.dotenvx import DotenvxInstaller as I; print(I(progress_callback=print).install())"
+          uv run --no-sync dotenvx --version
 
       - name: Install sops
         run: |
-          mkdir -p "$HOME/.local/bin"
-          # Version + download URL come from constants.json (kept current by Renovate's sops_version manager).
-          # Use $(...) (POSIX-portable, not bash-only process substitution) and fail
-          # fast with a clear message if the file/keys are missing or malformed.
-          SOPS_URL=$(python -c "import json,sys; c=json.load(open('src/envdrift/constants.json')); sys.stdout.write(c['sops_download_urls']['linux_amd64'].format(version=c['sops_version']))") \
-            || { echo 'ERROR: could not read sops config from src/envdrift/constants.json' >&2; exit 1; }
-          test -n "$SOPS_URL" || { echo 'ERROR: SOPS_URL resolved empty' >&2; exit 1; }
-          curl -sfL "$SOPS_URL" -o "$HOME/.local/bin/sops"
-          chmod +x "$HOME/.local/bin/sops"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          "$HOME/.local/bin/sops" --version
+          # As dotenvx: the sops of constants.json, checked against its release's checksums
+          # file before it is installed into the project venv (#932).
+          uv run --no-sync python -c "from envdrift.integrations.sops import SopsInstaller as I; print(I().install())"
+          uv run --no-sync sops --version
 
       - name: Install secret scanners (gitleaks, talisman, trivy, infisical)
         run: |

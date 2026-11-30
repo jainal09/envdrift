@@ -261,6 +261,44 @@ class TestFindingParsing:
         assert finding is not None
         assert finding.severity == FindingSeverity.MEDIUM
 
+    @pytest.mark.parametrize(
+        ("scanned", "target"),
+        [
+            # trivy 0.76.2 names a file of the current folder, given so, "/<name>" (#1108).
+            ("app.env", "/app.env"),
+            ("./app.env", "/app.env"),
+            # One in a subfolder it names relative to that folder.
+            ("sub/x.env", "x.env"),
+        ],
+    )
+    def test_the_finding_of_a_scanned_file_is_in_that_file(
+        self, scanner: TrivyScanner, tmp_path: Path, monkeypatch, scanned: str, target: str
+    ):
+        """Whatever ``Target`` trivy prints for a file guard handed it, the finding is in it."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "sub").mkdir()
+        Path(scanned).write_text("AWS_ACCESS_KEY_ID=x\n")
+        secret: dict[str, Any] = {"RuleID": "aws-access-key-id", "StartLine": 1}
+
+        finding = scanner._parse_secret(secret, target, Path(scanned))
+
+        assert finding is not None
+        assert finding.file_path == Path(scanned)
+
+    @pytest.mark.parametrize("target", ["x.env", "ABSOLUTE"])
+    def test_the_finding_of_a_folder_scan_is_in_the_file_trivy_names(
+        self, scanner: TrivyScanner, tmp_path: Path, target: str
+    ):
+        """A folder's finding is in the file named relative to it, or by an absolute path."""
+        (tmp_path / "x.env").write_text("AWS_ACCESS_KEY_ID=x\n")
+        named = str(tmp_path / "x.env") if target == "ABSOLUTE" else target
+        secret: dict[str, Any] = {"RuleID": "aws-access-key-id", "StartLine": 1}
+
+        finding = scanner._parse_secret(secret, named, tmp_path)
+
+        assert finding is not None
+        assert finding.file_path == tmp_path / "x.env"
+
     def test_parse_output(self, scanner: TrivyScanner, tmp_path: Path):
         """Test parsing complete trivy output."""
         scan_data: dict[str, Any] = {

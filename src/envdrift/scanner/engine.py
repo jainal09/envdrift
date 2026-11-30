@@ -29,12 +29,14 @@ from envdrift.config import (
 from envdrift.env_files import resolve_custom_env_file
 from envdrift.scanner._native_filters import _line_values, _LineValues, _outside_encrypted_values
 from envdrift.scanner.base import (
+    LONE_CR_LINE_SCANNERS,
     AggregatedScanResult,
     FindingSeverity,
     ScanFinding,
     ScannerBackend,
     ScanResult,
     exception_message,
+    finding_lines,
 )
 from envdrift.scanner.finding_paths import FindingPathDisplay
 from envdrift.scanner.history_files import CommittedFiles
@@ -43,7 +45,7 @@ from envdrift.scanner.native import NativeScanner, _content_is_encrypted
 from envdrift.scanner.patterns import hash_secret
 from envdrift.utils.deadline import ScannerDeadline, scanner_deadline
 from envdrift.utils.git import without_git_location
-from envdrift.utils.text import LINE_CACHE_SIZE, split_lines
+from envdrift.utils.text import LINE_CACHE_SIZE
 
 if TYPE_CHECKING:
     pass
@@ -132,10 +134,12 @@ class _EncryptedFiles:
     def __init__(self, committed: CommittedFiles) -> None:
         self._committed = committed
         self._encrypted: dict[tuple[str, str | None], bool] = {}
-        self._lines: dict[str, list[str]] = {}
+        # Each file's lines as the scanners that break a line at a lone \r count them, and as
+        # the others do (#1049).
+        self._lines: dict[tuple[str, bool], list[str]] = {}
         # Found once for a line's findings, not once for each: a long line can hold thousands.
         # Only the last LINE_CACHE_SIZE lines are kept; no cycle holds them past the filter.
-        self._values: dict[tuple[str, int, str | None], _LineValues] = {}
+        self._values: dict[tuple[str, int, str | None, bool], _LineValues] = {}
 
     def keeps(self, finding: ScanFinding) -> bool:
         """Whether ``finding`` points at plaintext.
@@ -151,17 +155,19 @@ class _EncryptedFiles:
         if finding.line_number is None:
             return False
         return _outside_encrypted_values(
-            self._values_at(file_path, finding.line_number, commit),
+            self._values_at(file_path, finding.line_number, commit, finding.scanner),
             finding.column_number,
             in_bytes=finding.scanner in _BYTE_COLUMN_SCANNERS,
         )
 
-    def _values_at(self, file_path: str, line_number: int, commit: str | None) -> _LineValues:
-        key = (file_path, line_number, commit)
+    def _values_at(
+        self, file_path: str, line_number: int, commit: str | None, scanner: str
+    ) -> _LineValues:
+        key = (file_path, line_number, commit, scanner in LONE_CR_LINE_SCANNERS)
         if key not in self._values:
             if len(self._values) >= LINE_CACHE_SIZE:
                 del self._values[next(iter(self._values))]  # the oldest line
-            self._values[key] = self._line_values(file_path, line_number, commit)
+            self._values[key] = self._line_values(file_path, line_number, commit, scanner)
         return self._values[key]
 
     def _is_encrypted(self, file_path: str, commit: str | None) -> bool:
@@ -177,12 +183,15 @@ class _EncryptedFiles:
             self._encrypted[key] = text is not None and _content_is_encrypted(text)
         return self._encrypted[key]
 
-    def _line_values(self, file_path: str, line_number: int, commit: str | None) -> _LineValues:
+    def _line_values(
+        self, file_path: str, line_number: int, commit: str | None, scanner: str
+    ) -> _LineValues:
         if commit is not None:
             return _line_values(self._committed.line(file_path, commit, line_number))
-        if file_path not in self._lines:
-            self._lines[file_path] = _lines_of(file_path)
-        lines = self._lines[file_path]
+        key = (file_path, scanner in LONE_CR_LINE_SCANNERS)
+        if key not in self._lines:
+            self._lines[key] = _lines_of(file_path, scanner)
+        lines = self._lines[key]
         return _line_values(lines[line_number - 1] if 1 <= line_number <= len(lines) else "")
 
 
@@ -201,15 +210,16 @@ def _text_for_markers(file_path: str) -> str | None:
         return None
 
 
-def _lines_of(file_path: str) -> list[str]:
-    """The lines of ``file_path``; none if it cannot be read.
+def _lines_of(file_path: str, scanner: str) -> list[str]:
+    """The lines of ``file_path`` as ``scanner`` counts them; none if it cannot be read.
 
     surrogateescape keeps each byte that is not UTF-8 in its place, so a column that a scanner
     counts in bytes can be placed exactly (#936).
     """
     try:
-        with open(file_path, encoding="utf-8", errors="surrogateescape") as f:
-            return split_lines(f.read())
+        # newline="": text mode would turn a lone \r into \n before the lines are counted.
+        with open(file_path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            return finding_lines(scanner, f.read())
     except OSError:
         return []
 

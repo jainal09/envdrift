@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
-from envdrift.utils.text import LINE_CACHE_SIZE, split_lines
+from envdrift.scanner.base import LONE_CR_LINE_SCANNERS, finding_lines
+from envdrift.utils.text import LINE_CACHE_SIZE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -233,7 +234,9 @@ class IgnoreFilter:
         """
         self.config = config or IgnoreConfig()
         self._file_cache: dict[Path, list[str]] = {}
-        self._ignore_comments: dict[tuple[Path, int], re.Match[str] | None] = {}
+        # The lines as git, and the scanners that count as it does, number them (#1049).
+        self._git_file_cache: dict[Path, list[str]] = {}
+        self._ignore_comments: dict[tuple[Path, int, bool], re.Match[str] | None] = {}
 
     def filter(
         self,
@@ -327,22 +330,29 @@ class IgnoreFilter:
         if committed is not None and (commit := committed.commit_of(finding)) is not None:
             line = committed.line(finding.file_path, commit, finding.line_number)
             return _ignores_rule(IGNORE_PATTERN.search(line), finding.rule_id)
-        return self._has_inline_ignore(finding.file_path, finding.line_number, finding.rule_id)
+        return self._has_inline_ignore(
+            finding.file_path, finding.line_number, finding.rule_id, finding.scanner
+        )
 
-    def _has_inline_ignore(self, file_path: Path, line_number: int, rule_id: str) -> bool:
+    def _has_inline_ignore(
+        self, file_path: Path, line_number: int, rule_id: str, scanner: str = "native"
+    ) -> bool:
         """Check if a specific line has an ignore comment.
 
         Args:
             file_path: Path to the file.
-            line_number: 1-based line number.
+            line_number: 1-based line number, as ``scanner`` counts lines.
             rule_id: The rule ID to check.
+            scanner: The scanner that reported the line.
 
         Returns:
             True if the line has a matching ignore comment.
         """
-        return _ignores_rule(self._ignore_comment(file_path, line_number), rule_id)
+        return _ignores_rule(self._ignore_comment(file_path, line_number, scanner), rule_id)
 
-    def _ignore_comment(self, file_path: Path, line_number: int) -> re.Match[str] | None:
+    def _ignore_comment(
+        self, file_path: Path, line_number: int, scanner: str = "native"
+    ) -> re.Match[str] | None:
         """The ignore comment on a line, looked for once: a line can hold thousands of findings.
 
         Only the comments of the last ``LINE_CACHE_SIZE`` lines looked up are kept, not one for
@@ -350,40 +360,45 @@ class IgnoreFilter:
 
         Args:
             file_path: Path to the file.
-            line_number: 1-based line number.
+            line_number: 1-based line number, as ``scanner`` counts lines.
+            scanner: The scanner that reported the line.
 
         Returns:
             The comment's match, or None if the line has none or is not in the file.
         """
-        key = (file_path, line_number)
+        key = (file_path, line_number, scanner in LONE_CR_LINE_SCANNERS)
         if key in self._ignore_comments:
             return self._ignore_comments[key]
         if len(self._ignore_comments) >= LINE_CACHE_SIZE:
             del self._ignore_comments[next(iter(self._ignore_comments))]  # the oldest line
-        lines = self._get_file_lines(file_path)
+        lines = self._get_file_lines(file_path, scanner)
         line = lines[line_number - 1] if 1 <= line_number <= len(lines) else ""
         self._ignore_comments[key] = match = IGNORE_PATTERN.search(line)
         return match
 
-    def _get_file_lines(self, file_path: Path) -> list[str]:
-        """Get cached file lines.
+    def _get_file_lines(self, file_path: Path, scanner: str = "native") -> list[str]:
+        """Get cached file lines, as ``scanner`` counts them (``finding_lines``).
 
         Args:
             file_path: Path to the file.
+            scanner: The scanner whose line numbers index the lines.
 
         Returns:
             List of lines (empty if file can't be read).
         """
-        if file_path in self._file_cache:
-            return self._file_cache[file_path]
+        cache = self._file_cache if scanner in LONE_CR_LINE_SCANNERS else self._git_file_cache
+        if file_path in cache:
+            return cache[file_path]
 
         try:
-            content = file_path.read_text(encoding="utf-8", errors="ignore")
-            lines = split_lines(content)
-            self._file_cache[file_path] = lines
+            # newline="": text mode would turn a lone \r into \n before the lines are counted.
+            with open(file_path, encoding="utf-8", errors="ignore", newline="") as file:
+                content = file.read()
+            lines = finding_lines(scanner, content)
+            cache[file_path] = lines
             return lines
         except (OSError, UnicodeDecodeError):
-            self._file_cache[file_path] = []
+            cache[file_path] = []
             return []
 
     def _matches_rule_path_ignore(self, rule_id: str, forms: PathForms) -> bool:
