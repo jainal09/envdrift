@@ -11,6 +11,7 @@ import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from envdrift.integrations.dotenvx_keys import (
     assignment_line_pattern,
@@ -62,6 +63,15 @@ def _rewrite_key_lines(lines: list[str], key_name: str, value: str) -> tuple[lis
         else:
             rewritten.append(line)
     return rewritten, found
+
+
+class _KeyWrite(NamedTuple):
+    """Parameters for a single :meth:`EnvKeysFile.write_key` update."""
+
+    key_name: str
+    value: str
+    environment: str
+    expected: list[str] | None
 
 
 class EnvKeysFile:
@@ -131,69 +141,55 @@ class EnvKeysFile:
         read again right before that copy replaces it.
         """
         self.require_readable_value(key_name, value)
+        edit = _KeyWrite(key_name, value, environment, expected)
         target = self._target_path()
         if target.exists():
-            self._rewrite_key(target, key_name, value, environment, expected)
+            self._rewrite_key(target, edit)
         else:
-            self._create_with_key(target, key_name, value, environment, expected)
+            self._create_with_key(target, edit)
 
     def _target_path(self) -> Path:
         """The file :meth:`write_key` writes: the link's target when ``self.path`` is a symlink."""
         if not self.path.is_symlink():
             return self.path
-        target = self.path.resolve()
-        if target.is_symlink():
-            target.stat()  # surface ELOOP on a symlink cycle
-        return target
+        with contextlib.suppress(FileNotFoundError):
+            self.path.stat()  # surface ELOOP before Path.resolve() (Python < 3.13 RuntimeError)
+        return self.path.resolve()
 
-    def _rewrite_key(
-        self,
-        target: Path,
-        key_name: str,
-        value: str,
-        environment: str,
-        expected: list[str] | None,
-    ) -> None:
-        """:meth:`write_key` for a keys file that is there: rewrite its ``key_name``."""
+    def _rewrite_key(self, target: Path, edit: _KeyWrite) -> None:
+        """:meth:`write_key` for a keys file that is there: rewrite its ``edit.key_name``."""
         # UTF-8 like dotenvx itself, regardless of the platform locale (#474).
         raw = target.read_bytes()
         content = raw.decode("utf-8")
-        self._require_unchanged(key_name, content, expected)
-        new_lines, key_found = _rewrite_key_lines(content.splitlines(), key_name, value)
+        self._require_unchanged(edit.key_name, content, edit.expected)
+        new_lines, key_found = _rewrite_key_lines(content.splitlines(), edit.key_name, edit.value)
 
         if not key_found:
             # Add environment comment if not present
-            env_comment = f"# .env.{environment}"
+            env_comment = f"# .env.{edit.environment}"
             if env_comment not in content:
                 new_lines.append(env_comment)
-            new_lines.append(f"{key_name}={value}")
+            new_lines.append(f"{edit.key_name}={edit.value}")
 
         new_content = "\n".join(new_lines)
         if not new_content.endswith("\n"):
             new_content += "\n"
 
-        self._require_only_value(key_name, value, content, new_content)
+        self._require_only_value(edit.key_name, edit.value, content, new_content)
         if not replace_if_unchanged(target, raw, new_content):
-            raise self._changed_error(key_name)
+            raise self._changed_error(edit.key_name)
 
-    def _create_with_key(
-        self,
-        target: Path,
-        key_name: str,
-        value: str,
-        environment: str,
-        expected: list[str] | None,
-    ) -> None:
+    def _create_with_key(self, target: Path, edit: _KeyWrite) -> None:
         """:meth:`write_key` for a keys file that is not there yet: create it."""
-        self._require_unchanged(key_name, "", expected)
+        self._require_unchanged(edit.key_name, "", edit.expected)
         # Create new file with header. dotenvx leaves a blank line between
         # the header block and the first "# .env.<environment>" comment —
         # reproduce its layout byte-for-byte (#474).
-        content = f"{DOTENVX_HEADER}\n\n# .env.{environment}\n{key_name}={value}\n"
+        content = f"{DOTENVX_HEADER}\n\n# .env.{edit.environment}\n{edit.key_name}={edit.value}\n"
         try:
             create_new_file(target, content)
         except FileExistsError:
-            raise self._changed_error(key_name) from None
+            raise self._changed_error(edit.key_name) from None
 
     def _require_unchanged(self, key_name: str, content: str, expected: list[str] | None) -> None:
         """Refuse when ``content`` no longer holds the ``expected`` values of ``key_name``.
