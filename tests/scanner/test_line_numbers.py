@@ -27,7 +27,7 @@ from envdrift.scanner._native_filters import (
     _sops_value_spans,
     _Spans,
 )
-from envdrift.scanner.base import FindingSeverity, ScanFinding
+from envdrift.scanner.base import FindingSeverity, ScanFinding, finding_lines
 from envdrift.scanner.engine import GuardConfig, ScanEngine
 from envdrift.scanner.gitleaks import GitleaksScanner
 from envdrift.scanner.ignores import IgnoreFilter
@@ -675,6 +675,90 @@ class TestTrivyValueRecovery:
         secret = {
             "StartLine": 3,
             "EndLine": 3,
+            "Match": 'AWS_ACCESS_KEY_ID = "' + "*" * len(AWS_KEY) + '"',
+        }
+
+        assert TrivyScanner._recover_secret_value(path, secret) == AWS_KEY
+
+
+# The scanners whose real output counts lines at \n only, as git does (#1049); "kingfisher" is
+# unpinned and counted as git does.
+GIT_COUNTING = ["gitleaks", "trufflehog", "trivy", "infisical", "git-secrets", "kingfisher"]
+# The scanners that break a line at a lone \r, as split_lines does.
+LONE_CR_COUNTING = ["native", "detect-secrets"]
+
+
+class TestLoneCarriageReturn:
+    """Each finding is judged by the line its scanner means, in a file with a lone ``\\r``.
+
+    In ``PAD=x\\rPAD=y  # envdrift:ignore\\nAWS_ACCESS_KEY_ID=...``, gitleaks puts the key at
+    line 2, the native scanner at line 3. Read with ``split_lines``, line 2 was the ignore
+    comment, and gitleaks' finding was dropped (#1049).
+    """
+
+    @pytest.mark.parametrize("scanner", GIT_COUNTING)
+    def test_a_scanner_counting_as_git_does_reads_a_lone_cr_into_its_line(self, scanner: str):
+        assert finding_lines(scanner, "a\rb\nc\r\nd") == ["a\rb", "c", "d"]
+
+    @pytest.mark.parametrize("scanner", LONE_CR_COUNTING)
+    def test_native_and_detect_secrets_break_a_line_at_a_lone_cr(self, scanner: str):
+        assert finding_lines(scanner, "a\rb\nc\r\nd") == ["a", "b", "c", "d"]
+
+    @pytest.mark.parametrize(
+        ("scanner", "line"), [*((name, 2) for name in GIT_COUNTING), ("native", 3)]
+    )
+    def test_an_ignore_comment_on_another_line_does_not_drop_the_finding(
+        self, tmp_path: Path, scanner: str, line: int
+    ):
+        path = _write(
+            tmp_path / ".env", f"PAD=x\rPAD=y  # envdrift:ignore\nAWS_ACCESS_KEY_ID={AWS_KEY}\n"
+        )
+        finding = _external_finding(path, line, scanner=scanner)
+
+        assert IgnoreFilter().filter([finding]) == [finding]
+
+    @pytest.mark.parametrize(
+        ("scanner", "line"), [*((name, 1) for name in GIT_COUNTING), ("native", 2)]
+    )
+    def test_an_ignore_comment_on_the_finding_s_own_line_drops_it(
+        self, tmp_path: Path, scanner: str, line: int
+    ):
+        path = _write(
+            tmp_path / ".env", f"PAD=x\rAWS_ACCESS_KEY_ID={AWS_KEY}  # envdrift:ignore\nPAD=y\n"
+        )
+
+        assert IgnoreFilter().filter([_external_finding(path, line, scanner=scanner)]) == []
+
+    @pytest.mark.parametrize(
+        ("scanner", "line", "column"),
+        [*((name, 2, 19) for name in GIT_COUNTING), ("trufflehog", 2, None), ("native", 3, 19)],
+    )
+    def test_an_encrypted_value_on_another_line_does_not_drop_the_finding(
+        self, tmp_path: Path, scanner: str, line: int, column: int | None
+    ):
+        path = _write(
+            tmp_path / ".env",
+            f"PAD=x\rDB_PASSWORD={DOTENVX_CIPHERTEXT}\nAWS_ACCESS_KEY_ID={AWS_KEY}\n",
+        )
+        engine = ScanEngine(GuardConfig(use_native=True, use_gitleaks=False))
+        finding = _external_finding(path, line, scanner=scanner, column=column)
+
+        assert engine._filter_encrypted_files([finding]) == [finding]
+
+    def test_a_finding_in_the_encrypted_value_is_still_dropped(self, tmp_path: Path):
+        """The encrypted value is found on the line gitleaks means, its lone ``\\r`` and all."""
+        line = f"PAD=x\rDB_PASSWORD={DOTENVX_CIPHERTEXT}"
+        path = _write(tmp_path / ".env", f"{line}\nAWS_ACCESS_KEY_ID={AWS_KEY}\n")
+        engine = ScanEngine(GuardConfig(use_native=True, use_gitleaks=False))
+        in_the_value = _external_finding(path, 1, column=_byte_column(line, "encrypted:"))
+
+        assert engine._filter_encrypted_files([in_the_value]) == []
+
+    def test_trivy_s_value_is_recovered_from_the_line_trivy_means(self, tmp_path: Path):
+        path = _write(tmp_path / "app.py", f'PAD = 1\rPAD = 2\nAWS_ACCESS_KEY_ID = "{AWS_KEY}"\n')
+        secret = {
+            "StartLine": 2,
+            "EndLine": 2,
             "Match": 'AWS_ACCESS_KEY_ID = "' + "*" * len(AWS_KEY) + '"',
         }
 

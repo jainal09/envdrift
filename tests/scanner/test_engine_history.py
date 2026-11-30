@@ -22,6 +22,7 @@ from envdrift.scanner import history_files
 from envdrift.scanner.base import FindingSeverity, ScanFinding, ScannerBackend, ScanResult
 from envdrift.scanner.engine import GuardConfig, ScanEngine, _EncryptedFiles
 from envdrift.scanner.history_files import CommittedFiles
+from envdrift.utils.text import git_lines
 
 _KEY = "AKIA" + "IOSFODNN7" + "EXAMPLX"
 _CIPHERTEXT = "encrypted:BEj2" + "Zq9yKxw0Lr3VtP8sN1mD5cH7aG4fU6eB2oI9kJ3lQ0wR5tY8uA1sD4fG7hJ0kL3z"
@@ -329,11 +330,11 @@ def test_a_lone_carriage_return_does_not_move_a_history_findings_line(repo: Path
 def test_the_lines_of_a_commit_are_counted_at_lf_only():
     """A lone ``\\r`` stays in its line; a ``\\r\\n`` ends one, its ``\\r`` dropped, as
     ``split_lines`` reads a line today; a final line break starts no empty line."""
-    assert history_files._lines("A=1\r\nB=2\rC=3\nD=4\n") == ["A=1", "B=2\rC=3", "D=4"]
-    assert history_files._lines("A=1") == ["A=1"]
-    assert history_files._lines("") == []
+    assert git_lines("A=1\r\nB=2\rC=3\nD=4\n") == ["A=1", "B=2\rC=3", "D=4"]
+    assert git_lines("A=1") == ["A=1"]
+    assert git_lines("") == []
     # A final \r with no \n after it ends no line: it stays, as git keeps it.
-    assert history_files._lines("A=1\r\nB=2\r") == ["A=1", "B=2\r"]
+    assert git_lines("A=1\r\nB=2\r") == ["A=1", "B=2\r"]
 
 
 def test_a_value_encrypted_in_a_crlf_commit_is_still_dropped(repo: Path):

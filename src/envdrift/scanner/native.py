@@ -28,6 +28,7 @@ from envdrift.scanner._native_filters import (
     _looks_like_code_member_access,
     _secret_group,
     _skipped_value_spans,
+    _sops_yaml_block_lines,
     _Spans,
 )
 from envdrift.scanner._native_io import (
@@ -1293,6 +1294,13 @@ class NativeScanner(ScannerBackend):
         """
         findings: list[ScanFinding] = []
         lines = split_lines(content)
+        # SOPS's own metadata, such as each recipient's public key, is high-entropy but no
+        # secret (#1055): its dotenv keys and a YAML file's ``sops:`` block are left out. Only
+        # a YAML file has that block: in a dotenv file, the lines after a ``sops:`` line are
+        # values like any other, and are scanned.
+        sops = self._has_sops_markers(content)
+        yaml = file_path.suffix.lower() in (".yaml", ".yml")
+        sops_block = _sops_yaml_block_lines(lines) if sops and yaml else frozenset()
 
         # Assignment-like statements (``_assignments``). The name may be lower, upper or
         # mixed case (#369) so lowercase or camelCase var names — api_key=, apiKey:,
@@ -1300,16 +1308,17 @@ class NativeScanner(ScannerBackend):
         # alpha-only skip, template-string skip, entropy threshold) contain the
         # added surface to genuine high-entropy assignments.
         for line_num, line in enumerate(lines, start=1):
+            if line_num in sops_block:
+                continue
             # Skip comments
-            stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//"):
+            if line.strip().startswith(("#", "//")):
                 continue
 
             # Leave out already-encrypted values and the public-key artifact, but not
             # the rest of their line (#937). Encrypted blobs are high-entropy by nature
             # but not leaked secrets, so flagging them would flood combined
             # partial-encryption files with noise.
-            skipped = _Spans(_skipped_value_spans(line))
+            skipped = _Spans(_skipped_value_spans(line, sops=sops))
 
             for start, end, value_start, value in _assignments(line):
                 if skipped.overlaps(start, end):

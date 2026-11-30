@@ -77,9 +77,10 @@ _DOTENVX_PUBLIC_KEY_PREFIX = "DOTENV_PUBLIC_KEY"
 # scan, silently dropping a genuine secret. The flat scalar keys are a fixed set
 # (``sops_version``/``sops_mac``/``sops_lastmodified``/the *_suffix/*_regex
 # toggles/``sops_mac_only_encrypted``/``sops_shamir_threshold``); the key-group
-# providers (age/pgp/kms/gcp_kms/azure_kv/hc_vault) appear ONLY as
-# double-underscore-flattened ``sops_<provider>__list_N__map_M_<field>`` entries
-# (verified against the pinned sops binary — it never emits a bare
+# providers (age/pgp/kms/gcp_kms/azure_kv/hc_vault/hckms) appear ONLY as
+# double-underscore-flattened ``sops_<provider>__list_N__map_M_<field>`` entries,
+# nested under ``sops_key_groups__list_N__map_`` when the file has Shamir key
+# groups (verified against the pinned sops binary — it never emits a bare
 # ``sops_<provider>`` nor a single-underscore ``sops_<provider>_<field>`` key).
 # Only a key in that family is treated as bookkeeping.
 _SOPS_METADATA_SCALAR_KEYS = frozenset(
@@ -102,8 +103,13 @@ _SOPS_METADATA_SCALAR_KEYS = frozenset(
 # (``sops_<provider>__list_N__map_M_<field>``), so require ``__`` right after
 # the provider token: a user var literally named ``sops_age`` or a lookalike
 # such as ``sops_age_backup`` / ``sops_agent`` / ``sops_token`` is NOT metadata
-# and stays in the plaintext scan.
-_SOPS_METADATA_GROUP_KEY = re.compile(r"^sops_(?:age|pgp|kms|gcp_kms|azure_kv|hc_vault)__")
+# and stays in the plaintext scan. A ``.sops.yaml`` with Shamir ``key_groups``
+# records each group's providers one level deeper
+# (``sops_key_groups__list_N__map_<provider>__list_M__map_<field>``), and
+# ``hckms`` is HuaweiCloud KMS: sops 3.13.3 writes both.
+_SOPS_METADATA_GROUP_KEY = re.compile(
+    r"^sops_(?:key_groups__list_\d+__map_)?(?:age|pgp|kms|gcp_kms|azure_kv|hc_vault|hckms)__"
+)
 
 
 def _is_sops_metadata_key(key: str) -> bool:

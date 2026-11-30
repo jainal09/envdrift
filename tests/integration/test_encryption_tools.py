@@ -169,6 +169,61 @@ def test_sops_encrypt_decrypt_roundtrip(integration_env):
     assert "ENC[" not in decrypted
 
 
+@pytest.mark.integration
+def test_sops_check_calls_a_file_encrypted_for_key_groups_fully_encrypted(integration_env):
+    """``encrypt --check`` leaves out the metadata of SOPS's Shamir key groups.
+
+    With ``key_groups`` in ``.sops.yaml``, sops records each group's recipient one level
+    deeper, as ``sops_key_groups__list_N__map_age__...``. Those lines were counted as
+    plaintext variables, so ``--check`` said "partially encrypted" (Plaintext: 4).
+    """
+    work_dir = integration_env["base_dir"] / "sops-key-groups"
+    work_dir.mkdir()
+    env = integration_env["env"].copy()
+    # The session fixture copied os.environ before the autouse fixture strips CI's
+    # FORCE_COLOR, which colors the counts this test reads (as _deterministic_child_env says).
+    env.pop("FORCE_COLOR", None)
+    env["NO_COLOR"] = "1"
+    second_recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+    (work_dir / ".sops.yaml").write_text(
+        textwrap.dedent(
+            f"""\
+            creation_rules:
+              - path_regex: \\.env\\.production$
+                shamir_threshold: 2
+                key_groups:
+                  - age: [{AGE_PUBLIC_KEY}]
+                  - age: [{second_recipient}]
+            """
+        )
+    )
+    (work_dir / "envdrift.toml").write_text(
+        textwrap.dedent(
+            """\
+            [encryption]
+            backend = "sops"
+
+            [encryption.sops]
+            auto_install = true
+            config_file = ".sops.yaml"
+            """
+        )
+    )
+    env_file = work_dir / ".env.production"
+    env_file.write_text("DB_USER=admin\nDB_PASSWORD=hunter2\n")
+
+    _run_envdrift(["encrypt", env_file.name, "--backend", "sops"], cwd=work_dir, env=env)
+    assert "sops_key_groups__list_1__map_age__list_0__map_recipient=" in env_file.read_text()
+
+    check = _run_envdrift(
+        ["encrypt", env_file.name, "--backend", "sops", "--check"], cwd=work_dir, env=env
+    )
+
+    output = " ".join(check.stdout.split())
+    assert "File is fully encrypted" in output, output
+    assert "Plaintext: 0" in output, output
+
+
 def _write_sops_age_setup(work_dir: Path, *, path_regex: str) -> None:
     """Write age.key and .sops.yaml for a SOPS+age workspace."""
     (work_dir / "age.key").write_text(

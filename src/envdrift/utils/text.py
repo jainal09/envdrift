@@ -35,14 +35,28 @@ def split_lines(text: str) -> list[str]:
     ``str.splitlines()`` also breaks a line at a form feed, a vertical tab, or a Unicode
     line separator, where git and the external scanners see none. After one, a line
     number counted one way names another line counted the other (#937). A lone ``\\r``
-    stays a line break, as it was: git and the scanners count only ``\\n``, so in a file
-    with bare ``\\r`` line endings their line numbers stay apart from these. As with
-    ``splitlines()``, a line break at the end starts no empty line.
+    stays a line break, as it was: git and most scanners count only ``\\n``, so in a file
+    with bare ``\\r`` line endings their line numbers name :func:`git_lines` instead. As
+    with ``splitlines()``, a line break at the end starts no empty line.
     """
     lines = _LINE_BREAK_RE.split(text)
     if lines[-1] == "":
         lines.pop()
     return lines
+
+
+def git_lines(text: str) -> list[str]:
+    """The lines of ``text`` as git counts them, at ``\\n`` only.
+
+    A line number that git or a scanner counting as git does reports names one of these,
+    so a lone ``\\r`` stays in its line here, where :func:`split_lines` would break it
+    (#1049). The ``\\r`` of a ``\\r\\n`` is no part of the line it ends; a final ``\\r``
+    with no ``\\n`` after it ends no line, and stays. As with :func:`split_lines`, a line
+    break at the end starts no empty line.
+    """
+    *ended, last = text.split("\n")
+    lines = [line.removesuffix("\r") for line in ended]
+    return [*lines, last] if last else lines
 
 
 def line_and_column(text: str, index: int) -> tuple[int, int]:

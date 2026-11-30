@@ -231,6 +231,34 @@ def test_has_plaintext_secret_value_genuine_sops_metadata_keys_excluded(tmp_path
     assert has_plaintext_secret_value(f) is False
 
 
+def test_is_sops_metadata_key_key_groups_and_hckms():
+    """Shamir key groups and HuaweiCloud KMS keys are SOPS metadata too.
+
+    With ``key_groups`` in ``.sops.yaml``, sops 3.13.3 records each group's keys one level
+    deeper (``sops_key_groups__list_N__map_<provider>__...``), and it writes HuaweiCloud
+    KMS keys as ``sops_hckms__...``. Both were read as a user's own variables.
+    """
+    from envdrift.core.partial_encryption import _is_sops_metadata_key
+
+    for key in (
+        "sops_key_groups__list_0__map_age__list_0__map_recipient",
+        "sops_key_groups__list_1__map_age__list_0__map_enc",
+        "sops_key_groups__list_0__map_pgp__list_0__map_fp",
+        "sops_hckms__list_0__map_key_id",
+        "sops_key_groups__list_0__map_hckms__list_0__map_enc",
+    ):
+        assert _is_sops_metadata_key(key) is True, key
+    # Lookalikes stay user variables, as for the other providers.
+    for key in (
+        "sops_key_groups",
+        "sops_key_groups_backup",
+        "sops_key_groups__list_0__map_agent__list_0__map_enc",
+        "sops_hckms",
+        "sops_hckms_key",
+    ):
+        assert _is_sops_metadata_key(key) is False, key
+
+
 def test_is_sops_metadata_key_exact_family(tmp_path: Path):
     """``_is_sops_metadata_key`` matches the family but not lookalike user keys (#416)."""
     from envdrift.core.partial_encryption import _is_sops_metadata_key
