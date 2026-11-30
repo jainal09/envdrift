@@ -72,20 +72,28 @@ def _nested_binding_names(field_info: FieldInfo, case_sensitive: bool) -> tuple[
         choices = list(alias_candidate.choices)
     else:
         choices = [alias_candidate]
+    names = [_alias_binding_name(choice) for choice in choices]
+    named = [
+        (name, choice) for name, choice in zip(names, choices, strict=True) if name is not None
+    ]
     first_choices: dict[str, Any] = {}
-    spellings: dict[str, list[str]] = {}
-    for choice in choices:
-        name = _alias_binding_name(choice)
-        if name is not None:
-            read_as = name if case_sensitive else name.lower()
-            first_choices.setdefault(read_as, choice)
-            spellings.setdefault(read_as, []).append(name)
+    for name, choice in named:
+        first_choices.setdefault(_read_as(name, case_sensitive), choice)
     return tuple(
-        name
-        for read_as, choice in first_choices.items()
-        if isinstance(choice, AliasPath) and len(choice.path) > 1
-        for name in dict.fromkeys(spellings[read_as])
+        dict.fromkeys(
+            name for name, _ in named if _nested(first_choices[_read_as(name, case_sensitive)])
+        )
     )
+
+
+def _read_as(name: str, case_sensitive: bool) -> str:
+    """The name pydantic-settings reads a binding by: as written, or lowercased."""
+    return name if case_sensitive else name.lower()
+
+
+def _nested(choice: Any) -> bool:
+    """Whether ``choice`` reads the field from inside its first name's JSON value."""
+    return isinstance(choice, AliasPath) and len(choice.path) > 1
 
 
 @dataclass

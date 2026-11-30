@@ -440,15 +440,11 @@ def _add_stand_ins(
     a file the app rejects. Returns the fields whose key now holds their stand-in.
     """
     readers: dict[str, list[str]] = {}
-    for field_name, (input_key, _) in ciphertext_fields.items():
-        if field_name in stand_ins:
-            readers.setdefault(input_key, []).append(field_name)
-    placed: set[str] = set()
-    for input_key, names in readers.items():
-        if input_key not in values:
-            values[input_key] = _StandIn(", ".join(names))
-            placed.update(names)
-    return placed
+    for field_name in [name for name in ciphertext_fields if name in stand_ins]:
+        readers.setdefault(ciphertext_fields[field_name][0], []).append(field_name)
+    free = {key: names for key, names in readers.items() if key not in values}
+    values.update({key: _StandIn(", ".join(names)) for key, names in free.items()})
+    return {name for names in free.values() for name in names}
 
 
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:
