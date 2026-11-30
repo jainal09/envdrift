@@ -51,26 +51,27 @@ Type validation mirrors what the real app does at startup:
   stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
   once every field is valid, and an optional value was judged by its default. With the
   stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
-  and a check that `API_KEY` is set passes: `is not None`, or true when its field reads text
-  and its ciphertext holds some. dotenvx encrypts an empty `API_KEY=` too, and the app then
-  reads `""`, so a dotenvx ciphertext of no more than 97 bytes, its key, nonce and tag, may
-  hold none. A check that reads an encrypted value, by comparing it, calling one of its
-  methods or using it any other way, fails validation, saying it read that value: run on the
-  ciphertext, a check that tests `PORT` only when `POLICY == "strict"` skipped the test, and
-  passed a file the app rejects. Whether a `bool` or a number is true is such a read, since
-  `FLAG=false` decrypts as false, and so is whether text that may be empty is.
+  and a check that `API_KEY` is not `None` passes. A check that reads an encrypted value, by
+  comparing it, testing whether it is true, calling one of its methods or using it any other
+  way, fails validation, saying it read that value: run on the ciphertext, a check that tests
+  `PORT` only when `POLICY == "strict"` skipped the test, and passed a file the app rejects.
+  Whether a value is true is a read too: `FLAG=false` decrypts as false, dotenvx encrypts an
+  empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
+  model that requires `API_KEY` to be true fails `validate` while the key is encrypted:
+  validate the decrypted file to check it.
   A stand-in never replaces a plaintext value that another field reads under the same name,
   such as a field named `payload` and another field whose alias is `payload`: that value is
   checked, against both fields. Encrypted values that fields read under one name share one
   stand-in. When the validators raise anything other than a validation error with a
-  stand-in in place, or remove a stand-in, validation fails and says the checks did not
-  finish or could not run. An encrypted value that its field reads from inside a JSON value
-  (an `AliasPath` with more than one component, as the first alias choice that names the
-  variable) gets no stand-in, since none reaches the field there, and neither does any
-  encrypted value when envdrift cannot build the model the stand-ins need. Such a value
-  fails validation, saying the model's validators could not run: its default, even a valid
-  one, is not the value the app reads. `validate` never reports `PASSED` for checks that did
-  not run.
+  stand-in in place, or remove or replace a stand-in (an optional field then takes its
+  default), validation fails and says the checks did not finish or could not run. An
+  encrypted value that its field reads from inside a JSON value (an `AliasPath` with more
+  than one component, as the first alias choice that names the variable, in any case unless
+  the schema is case-sensitive) gets no stand-in, since none reaches the field there, and
+  neither does any encrypted value when envdrift cannot build the model the stand-ins need.
+  Such a value fails validation, saying the model's validators could not run: its default,
+  even a valid one, is not the value the app reads. `validate` never reports `PASSED` for
+  checks that did not run.
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead

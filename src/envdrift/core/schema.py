@@ -57,14 +57,15 @@ def _alias_binding_name(alias: Any) -> str | None:
     return None
 
 
-def _nested_binding_names(field_info: FieldInfo) -> tuple[str, ...]:
+def _nested_binding_names(field_info: FieldInfo, case_sensitive: bool) -> tuple[str, ...]:
     """The binding names that hold the field only inside their JSON value.
 
     Each is the first name of an ``AliasPath`` with more components after it:
     ``AliasPath("PAYLOAD", "token")`` reads the field from ``{"token": ...}`` in ``PAYLOAD``,
     and pydantic-settings fails to load a plain ``PAYLOAD=value`` (``SettingsError``). It
-    reads a name by the first choice that names it, so after a plain ``"PAYLOAD"`` the
-    field holds the whole value, and the name is not one of these.
+    reads a name by the first choice that names it, in any case unless the schema is
+    case-sensitive: after a plain ``"PAYLOAD"`` the field holds the whole value, and the
+    name is not one of these; after a nested ``PAYLOAD``, ``payload`` is.
     """
     alias_candidate = field_info.validation_alias or field_info.alias
     if isinstance(alias_candidate, AliasChoices):
@@ -72,14 +73,18 @@ def _nested_binding_names(field_info: FieldInfo) -> tuple[str, ...]:
     else:
         choices = [alias_candidate]
     first_choices: dict[str, Any] = {}
+    spellings: dict[str, list[str]] = {}
     for choice in choices:
         name = _alias_binding_name(choice)
         if name is not None:
-            first_choices.setdefault(name, choice)
+            read_as = name if case_sensitive else name.lower()
+            first_choices.setdefault(read_as, choice)
+            spellings.setdefault(read_as, []).append(name)
     return tuple(
         name
-        for name, choice in first_choices.items()
+        for read_as, choice in first_choices.items()
         if isinstance(choice, AliasPath) and len(choice.path) > 1
+        for name in dict.fromkeys(spellings[read_as])
     )
 
 
@@ -133,7 +138,7 @@ class FieldMetadata:
 
 
 def _extract_field_metadata(
-    field_name: str, field_info: FieldInfo, raw_env_prefix: Any
+    field_name: str, field_info: FieldInfo, raw_env_prefix: Any, case_sensitive: bool
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -169,7 +174,7 @@ def _extract_field_metadata(
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
-            nested_binding_names=_nested_binding_names(field_info),
+            nested_binding_names=_nested_binding_names(field_info, case_sensitive),
             type_metadata=tuple(field_info.metadata),
         ),
         has_constraints,
@@ -444,7 +449,7 @@ class SchemaLoader:
         # Extract field metadata
         for field_name, field_info in settings_cls.model_fields.items():
             field_metadata, field_has_constraints = _extract_field_metadata(
-                field_name, field_info, raw_env_prefix
+                field_name, field_info, raw_env_prefix, schema.case_sensitive
             )
             schema.fields[field_name] = field_metadata
             has_constraints = has_constraints or field_has_constraints

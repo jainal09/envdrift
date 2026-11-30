@@ -4,8 +4,10 @@ The constraint pass leaves an encrypted value out, since its plaintext is unknow
 required field pydantic then reported the value missing, and that stopped the model's
 ``mode="after"`` validators: ``PORT=0`` passed ``validate --ci`` although the app refuses it
 at startup (#1034). An optional field was judged by its default instead, so a validator
-that requires the value failed a file whose value is only encrypted (#1032). Every test
-encrypts with the real, pinned dotenvx and runs the real CLI.
+that requires the value failed a file whose value is only encrypted, saying the key it sets
+is required (#1032). A check of the encrypted value itself cannot be judged without its
+plaintext: it fails the file, saying so. Every test encrypts with the real, pinned dotenvx
+and runs the real CLI.
 """
 
 from __future__ import annotations
@@ -63,10 +65,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def checks(self):
-        if not self.API_KEY:
-            raise ValueError("API_KEY is required")
         if self.MIN > self.MAX:
             raise ValueError("MIN must not exceed MAX")
+        if not self.API_KEY:
+            raise ValueError("API_KEY is required")
         return self
 """
 
@@ -104,13 +106,18 @@ def test_validate_ci_runs_the_model_validator_beside_an_encrypted_required_key(
         assert "Validation PASSED" in output, output
 
 
-@pytest.mark.parametrize(("bounds", "exit_code"), [(("1", "5"), 0), (("5", "1"), 1)])
+@pytest.mark.parametrize(
+    ("bounds", "error"),
+    [(("1", "5"), "read the encrypted API_KEY"), (("5", "1"), "MIN must not exceed MAX")],
+)
 def test_validate_ci_does_not_judge_an_encrypted_key_by_its_default(
-    cli: Cli, bounds: tuple[str, str], exit_code: int
+    cli: Cli, bounds: tuple[str, str], error: str
 ) -> None:
-    """The validator required API_KEY and saw its default ``""``: a valid file failed (#1032).
+    """The validator required API_KEY and saw its default ``""`` (#1032).
 
-    A real error about the plaintext MIN and MAX still fails the file.
+    validate failed the file, saying the key it sets is required. Whether the encrypted key
+    is set is a read of a value envdrift cannot decrypt, so the error says that instead. A
+    real error about the plaintext MIN and MAX, checked first, is still the one reported.
     """
     _encrypt_only_the_key(cli, _OPTIONAL_KEY_SCHEMA, {"MIN": bounds[0], "MAX": bounds[1]})
 
@@ -118,20 +125,16 @@ def test_validate_ci_does_not_judge_an_encrypted_key_by_its_default(
         "validate", ".env", "--schema", "settings_e2e:Settings", "--no-check-encryption", "--ci"
     )
 
-    assert code == exit_code, output
+    assert code == 1, output
     assert "API_KEY is required" not in output, output
-    if exit_code:
-        assert "MIN must not exceed MAX" in output, output
-    else:
-        assert "Validation PASSED" in output, output
+    assert error in " ".join(output.split()), output
 
 
 def test_validate_ci_does_not_count_an_encrypted_empty_key_as_set(cli: Cli) -> None:
     """dotenvx encrypts an empty ``API_KEY=`` too, and the app then reads ``""``.
 
-    The check that the key is set passed it. Its ciphertext holds no text beyond dotenvx's
-    key, nonce and tag, so validate cannot tell the key is set: the check reads it, and the
-    file fails, saying so.
+    A check that the key is set must not pass it: whether an encrypted value is set is a
+    read of it, and the file fails, saying so.
     """
     _encrypt_only_the_key(cli, _OPTIONAL_KEY_SCHEMA, {"MIN": "1", "MAX": "5"}, key="")
 

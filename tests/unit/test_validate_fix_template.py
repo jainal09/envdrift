@@ -245,8 +245,10 @@ def test_an_optional_field_no_env_line_holds_gets_the_comment_too() -> None:
         (AliasChoices(AliasPath("PAYLOAD", 0), "TOKEN"), "TOKEN"),
         (AliasPath("PAYLOAD"), "PAYLOAD"),
         (AliasChoices(AliasPath("PAYLOAD"), "TOKEN"), "PAYLOAD"),
+        # pydantic-settings reads names in any case here, so `payload` is the nested PAYLOAD.
+        (AliasChoices(AliasPath("PAYLOAD", "token"), "payload", "TOKEN"), "TOKEN"),
     ],
-    ids=["nested-key", "nested-index", "path-of-one", "choice-path-of-one"],
+    ids=["nested-key", "nested-index", "path-of-one", "choice-path-of-one", "other-case"],
 )
 def test_a_filled_template_line_binds_a_field_an_alias_path_names(
     tmp_path: Path, alias: AliasChoices | AliasPath, key: str
