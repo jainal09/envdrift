@@ -228,6 +228,8 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
     held, name, holds = keys_file, str(keys_file), "which holds the private key"
     git, word = _git_for_written_file(keys_file)
     untrack = f"`{git} rm --cached -- {word}`"
+    # On Windows, a word the shell still changes in double quotes needs a warning (#1000).
+    note = expansion_note(git, word)
     if _through_symlink(keys_file):
         held = keys_file.resolve()
         name = str(_shown(held))
@@ -246,7 +248,7 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
             f"git tracks {name}, {holds}, so .gitignore does not keep `git add .` from "
             f"staging it, and the keys it held are in the history. Run {untrack}, commit "
             "that, and rotate those keys."
-        )
+        ) + note
     if tracked is False:
         return (
             f"git does not ignore {name}, {holds}: a rule in your git ignore files "
@@ -257,7 +259,7 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
         f"git does not ignore {name}, {holds}, so `git add .` would stage it: git tracks "
         "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
         f"it, run {untrack} and rotate the keys it held."
-    )
+    ) + note
 
 
 def _stageable_link_message(link: Path, reason: str | None) -> str:
@@ -278,6 +280,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
         )
     git, word = _git_for_link(link)
     untrack = f"`{git} rm --cached -- {word}`"
+    note = expansion_note(git, word)
     try:
         tracked: bool | None = git_tracks(link, follow_symlinks=False)
     except GitError:
@@ -288,7 +291,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
             "staging it: in a clone without that file the link is broken, dotenvx writes "
             f"a new private key in its place, and `git commit -a` commits it. Run {untrack} "
             "and commit that."
-        )
+        ) + note
     if tracked is False:
         return (
             f"git does not ignore {link}, {link_to}: a rule in your git ignore files "
@@ -299,7 +302,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
         f"git does not ignore {link}, {link_to}, so `git add .` would stage it: git tracks "
         "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
         f"it, run {untrack} and commit that."
-    )
+    ) + note
 
 
 def _git_for_link(link: Path) -> tuple[str, str]:

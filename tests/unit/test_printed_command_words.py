@@ -316,6 +316,56 @@ def test_verify_vault_git_restore_runs_as_printed(
     assert env_path.read_text(encoding="utf-8") == committed
 
 
+_UNTRACK = re.compile(r"`(git (?:-C .+? )?rm --cached -- [^`]+)`")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="asks git whether it tracks the file")
+def test_the_untrack_advice_for_a_tracked_keys_file_warns_about_its_name(
+    windows: bool, project: Path, env_path: Path
+) -> None:
+    """encrypt and lock print a ``git rm --cached`` for a keys file git tracks (#1057).
+
+    git runs in the keys file's folder, so the folder is a printed word too.
+    """
+    from envdrift.cli_commands.encryption import protect_keys_file
+
+    keys = env_path.parent / ".env.keys"
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+    for args in (["init", "-q"], ["add", "-A"], [*_IDENTITY, "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    problem = protect_keys_file(keys) or ""
+
+    untrack = _UNTRACK.search(_flat(problem))
+    assert untrack, problem
+    argv = _argv(untrack.group(1))
+    assert argv == ["git", "-C", str(keys.parent), "rm", "--cached", "--", keys.name], problem
+    assert _noted(problem) is _needs_note(windows, keys), problem
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="asks git whether it tracks the link")
+def test_the_untrack_advice_for_a_tracked_keys_link_warns_about_its_name(
+    windows: bool, project: Path, env_path: Path, tmp_path: Path
+) -> None:
+    """The ``git rm --cached`` for a tracked link to a keys file carries the note too."""
+    from envdrift.cli_commands.encryption import protect_keys_file
+
+    target = tmp_path / "shared.keys"
+    target.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+    link = env_path.parent / ".env.keys"
+    symlink(link, target)
+    for args in (["init", "-q"], ["add", "-A"], [*_IDENTITY, "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    problem = protect_keys_file(link) or ""
+
+    untrack = _UNTRACK.search(_flat(problem))
+    assert untrack, problem
+    argv = _argv(untrack.group(1))
+    assert argv == ["git", "-C", str(link.parent), "rm", "--cached", "--", link.name], problem
+    assert _noted(problem) is _needs_note(windows, link), problem
+
+
 @pytest.mark.parametrize("env_name", ["my app.env", "my $HOME app.env"])
 def test_init_next_command_names_each_argument_as_one_word(
     windows: bool, project: Path, env_name: str
