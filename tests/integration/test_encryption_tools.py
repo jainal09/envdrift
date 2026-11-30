@@ -180,6 +180,10 @@ def test_sops_check_calls_a_file_encrypted_for_key_groups_fully_encrypted(integr
     work_dir = integration_env["base_dir"] / "sops-key-groups"
     work_dir.mkdir()
     env = integration_env["env"].copy()
+    # The session fixture copied os.environ before the autouse fixture strips CI's
+    # FORCE_COLOR, which colors the counts this test reads (as _deterministic_child_env says).
+    env.pop("FORCE_COLOR", None)
+    env["NO_COLOR"] = "1"
     second_recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
     (work_dir / ".sops.yaml").write_text(
         textwrap.dedent(
