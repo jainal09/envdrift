@@ -89,9 +89,13 @@ however long its paths are: copied in two pieces, it ran without its path.
 Inside double quotes cmd.exe still expands `%NAME%` (and `!NAME!` with delayed expansion),
 and PowerShell expands `$NAME`, reads a backtick as its escape character and ends the
 string at a curly double quote. No quoting stops both shells, so on Windows, when a word in
-a suggested command holds `%`, `!`, `$`, a backtick or a curly quote, the message adds a
-note: check that your shell passes the name as it is (in PowerShell, put it in single
-quotes) before you run the command. A `guard` finding gives the note for the path it shows.
+a suggested command holds `%`, `!`, `$`, a backtick, a double quote or a curly quote, the
+message adds a note: check that your shell passes the name as it is (in PowerShell, put it
+in single quotes) before you run the command. Windows PowerShell 5.1 passes a double quote
+inside a word on to the program it runs without escaping it, so a doubled quote gets the
+note too. A `guard` finding gives the note for the path it shows. A git command that names a
+file reads it literally (`git --literal-pathspecs`), so a `*` or `?` in a path never names
+other files.
 
 No command fails on a character its output cannot encode. Linux lets a file name hold a
 byte that is not UTF-8, such as `caf\xe9` (`café` in Latin-1). In a UTF-8 locale such a

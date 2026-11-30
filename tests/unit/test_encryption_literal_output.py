@@ -212,5 +212,6 @@ def test_verify_vault_failure_names_the_real_file_and_keeps_dotenvx_s_message(
     assert "Vault key CANNOT decrypt this file!" in out
     assert f"Error: {_flat(failure)}" in out
     # The path as one shell word (#1000): a POSIX shell globs the brackets otherwise.
-    assert f"1. Restore the encrypted file: git restore {path_word(shown)}" in out
+    restore = f"git --literal-pathspecs restore {path_word(shown)}"
+    assert f"1. Restore the encrypted file: {restore}" in out
     assert f"3. Re-encrypt with the vault key: envdrift encrypt {path_word(shown)}" in out

@@ -2222,7 +2222,7 @@ class TestVaultVerification:
             # quotes, or the double quotes cmd.exe and PowerShell read on Windows.
             expected_sync_cmd += f" -c {path_word(config_path)}"
         expected_sync_cmd += f" -p {provider}{expected_extra_options}"
-        assert "git restore" in joined
+        assert "git --literal-pathspecs restore" in joined
         assert str(env_file) in joined
         assert expected_sync_cmd in joined
         assert "-c pair.txt" not in joined

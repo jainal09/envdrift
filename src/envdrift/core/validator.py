@@ -413,6 +413,29 @@ def _stand_in_model(
     )
 
 
+def _report_nested_stand_ins(
+    schema: SchemaMetadata,
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    result: ValidationResult,
+) -> set[str]:
+    """The encrypted fields read from inside a JSON value, each reported as left unchecked.
+
+    Such a field's variable is the first name of an ``AliasPath`` with more components, and
+    no ciphertext stands in for the value inside it (``_model_with_stand_ins``).
+    """
+    nested = set()
+    for field_name, (input_key, _) in ciphertext_fields.items():
+        if input_key not in schema.fields[field_name].nested_binding_names:
+            continue
+        nested.add(field_name)
+        result.type_errors.setdefault(
+            field_name,
+            f"encrypted, and the app reads it from inside the JSON value of {input_key}, "
+            "where envdrift cannot stand in for it, so the model's own validators could not run",
+        )
+    return nested
+
+
 def _model_with_stand_ins(
     schema: SchemaMetadata,
     model_class: type[BaseSettings],
@@ -436,17 +459,7 @@ def _model_with_stand_ins(
     """
     if not ciphertext_fields or not schema.has_model_checks:
         return model_class, set()
-    nested = {
-        name: input_key
-        for name, (input_key, _) in ciphertext_fields.items()
-        if input_key in schema.fields[name].nested_binding_names
-    }
-    for field_name, input_key in nested.items():
-        result.type_errors.setdefault(
-            field_name,
-            f"encrypted, and the app reads it from inside the JSON value of {input_key}, "
-            "where envdrift cannot stand in for it, so the model's own validators could not run",
-        )
+    nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
     needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
     if not needed:
         return model_class, set()

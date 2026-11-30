@@ -14,10 +14,15 @@ _WINDOWS = os.name == "nt"
 # PowerShell expands $NAME, escapes with a backtick and ends a string at a curly double quote.
 _READ_IN_DOUBLE_QUOTES = frozenset("%!$`\u201c\u201d\u201e")
 
+# A double quote inside a word, which windows_word doubles: Windows PowerShell 5.1 passes it on
+# to the program it runs without escaping it, so the program reads another word.
+_DOUBLED_QUOTE = '""'
+
 _EXPANSION_NOTE = (
-    " A name in a command here holds `%`, `!`, `$`, a backtick or a curly quote, which "
-    "cmd.exe or PowerShell can change even in double quotes: check that your shell passes "
-    "the name as it is (in PowerShell, put it in single quotes) before you run the command."
+    " A name in a command here holds `%`, `!`, `$`, a backtick, a double quote or a curly "
+    "quote, which cmd.exe or PowerShell can change even in double quotes: check that your "
+    "shell passes the name as it is (in PowerShell, put it in single quotes) before you run "
+    "the command."
 )
 
 
@@ -81,9 +86,12 @@ def expansion_note(*words: str) -> str:
     ``%NAME%`` inside double quotes too. A command that names such a file or ref acts on
     another one, so each printed command that holds one says so (#1000). POSIX words
     (``shlex.quote``) keep every character: there the note is "". It starts with a space,
-    so it reads as the sentence after the one that holds the commands.
+    so it reads as the sentence after the one that holds the commands. A double quote inside
+    a word (a git ref can hold one) gets it too: :func:`windows_word` doubles it, which
+    cmd.exe and PowerShell 7 read as one quote, but Windows PowerShell 5.1 does not pass it on.
     """
-    if not _WINDOWS or not _READ_IN_DOUBLE_QUOTES.intersection("".join(words)):
+    text = "".join(words)
+    if not _WINDOWS or not (_READ_IN_DOUBLE_QUOTES.intersection(text) or _DOUBLED_QUOTE in text):
         return ""
     return _EXPANSION_NOTE
 

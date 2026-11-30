@@ -1082,10 +1082,13 @@ def _verify_decryption_with_vault(
                 console.print("[bold]To fix:[/bold]")
                 # Each value is one word for the user's shell, so the commands run as
                 # printed: an unquoted path with a space split in two (#1000). No command's
-                # line is broken at the terminal's width, which cut it short when copied.
+                # line is broken at the terminal's width, which cut it short when copied. git
+                # reads the path literally: as a pathspec, a name with `*` restored other files.
                 file_word = path_word(env_file)
                 console.print(
-                    Text(f"  1. Restore the encrypted file: git restore {file_word}"),
+                    Text(
+                        f"  1. Restore the encrypted file: git --literal-pathspecs restore {file_word}"
+                    ),
                     soft_wrap=True,
                 )
 

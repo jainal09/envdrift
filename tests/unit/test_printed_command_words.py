@@ -152,6 +152,39 @@ def test_a_path_that_starts_with_a_dash_is_named_from_the_current_folder(windows
     assert _argv(shell.path_word(Path("-prod env"))) == [f"{os.curdir}{os.sep}-prod env"]
 
 
+def test_a_double_quote_in_a_windows_word_comes_with_the_note(windows: bool) -> None:
+    """A git ref can hold ``"``: doubled, cmd.exe and PowerShell 7 read it as one, but
+    Windows PowerShell 5.1 drops it when it runs a program, so the command says to check."""
+    word = shell.shell_word('release"blue')
+
+    assert bool(shell.expansion_note(word)) is windows
+    assert not shell.expansion_note(shell.shell_word("my dir/.env"))
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("git") is None,
+    reason="runs the printed git command; Windows names cannot hold a '*'",
+)
+def test_guard_untrack_advice_untracks_only_the_file_it_names(project: Path) -> None:
+    """A git newer than 2.43 read ``svc*/.env.keys`` as a pathspec that matched ``svc-other``."""
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    for folder in ("svc*", "svc-other"):
+        (project / folder).mkdir()
+        (project / folder / ".env.keys").write_text(
+            "DOTENV_PRIVATE_KEY=" + "a" * 64 + "\n", encoding="utf-8"
+        )
+    subprocess.run(["git", "add", "--force", "--all"], cwd=project, check=True)
+
+    findings = _guard_findings("svc*", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert "--literal-pathspecs" in _argv(untrack)
+    ran = subprocess.run(_argv(untrack), cwd=project, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == "svc-other/.env.keys\n"
+
+
 def test_a_path_that_starts_with_a_colon_is_named_from_the_current_folder(windows: bool) -> None:
     """git reads a path that starts with ``:`` as pathspec magic: ``:(bogus)`` is refused."""
     assert _argv(shell.path_word(Path(":(x) env"))) == [f"{os.curdir}{os.sep}:(x) env"]
@@ -334,7 +367,8 @@ def test_verify_vault_repair_commands_name_each_value_as_one_argument(
     restore = _argv(_line_after(result.output, "1. Restore the encrypted file:"))
     sync = _argv(_line_after(result.output, "2. Restore vault key locally:"))
     encrypt = _argv(_line_after(result.output, "3. Re-encrypt with the vault key:"))
-    assert restore == ["git", "restore", str(env_path)]
+    # git reads the path literally, not as a pathspec that could name other files too.
+    assert restore == ["git", "--literal-pathspecs", "restore", str(env_path)]
     assert sync[:4] == ["envdrift", "sync", "--force", "-c"]
     assert Path(sync[4]).resolve() == (project / "envdrift.toml").resolve()
     assert sync[5:] == ["-p", "aws", "--region", "us-east-1"]
@@ -358,7 +392,7 @@ def test_verify_vault_repair_commands_stay_on_one_line_in_a_narrow_terminal(
     restore = _argv(_line_after(result.output, "1. Restore the encrypted file:"))
     sync = _argv(_line_after(result.output, "2. Restore vault key locally:"))
     encrypt = _argv(_line_after(result.output, "3. Re-encrypt with the vault key:"))
-    assert restore == ["git", "restore", str(LONG)]
+    assert restore == ["git", "--literal-pathspecs", "restore", str(LONG)]
     assert Path(sync[4]).resolve() == (project / "envdrift.toml").resolve()
     assert sync[5:] == ["-p", "aws", "--region", "us-east-1"]
     assert encrypt == ["envdrift", "encrypt", str(LONG)]
@@ -523,7 +557,7 @@ def test_guard_findings_name_the_file_as_one_argument(
     encrypt = next(c for c in _quoted_commands(findings["unencrypted-env-file"]))
     untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
     assert _argv(encrypt) == ["envdrift", "encrypt", str(env_path)]
-    assert _argv(untrack) == ["git", "rm", "--cached", str(keys)]
+    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
     for rule in ("unencrypted-env-file", "committed-private-key"):
         assert _noted(findings[rule]) is _needs_note(windows, env_path), findings[rule]
 
@@ -559,7 +593,8 @@ def test_guard_untrack_advice_names_the_file_git_tracks(
     findings = _guard_findings("alias", exit_code=EXIT_CRITICAL_FINDINGS)
 
     untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
-    assert _argv(untrack) == ["git", "-C", str(keys.parent), "rm", "--cached", keys.name]
+    git = ["git", "-C", str(keys.parent), "--literal-pathspecs"]
+    assert _argv(untrack) == [*git, "rm", "--cached", keys.name]
     note = _noted(findings["committed-private-key"])
     assert note is _needs_note(windows, keys), findings["committed-private-key"]
 
@@ -577,7 +612,7 @@ def test_guard_staged_untrack_advice_names_the_staged_file(
     findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
 
     untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
-    assert _argv(untrack) == ["git", "rm", "--cached", str(keys)]
+    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
     note = _noted(findings["committed-private-key"])
     assert note is _needs_note(windows, keys), findings["committed-private-key"]
 

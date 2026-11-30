@@ -392,17 +392,19 @@ def _untrack_command(key_file: Path) -> str:
     git tracks is the one the link leads to (``git_tracks`` follows it), and the command
     named the link, so it matched no file git tracks and the key stayed in the index. Then
     it names that file in its own folder, and runs git there (``git -C``), where git finds
-    the repository that tracks it, as encrypt's advice does (#1057).
+    the repository that tracks it, as encrypt's advice does (#1057). git reads the path
+    literally (``--literal-pathspecs``): read as a pathspec, ``svc*/.env.keys`` also matched
+    ``svc-other/.env.keys`` in a git newer than 2.43.
     """
     if not any(path.is_symlink() for path in (key_file, *key_file.parents)):
-        return f"git rm --cached {path_word(key_file)}"
+        return f"git --literal-pathspecs rm --cached {path_word(key_file)}"
     target = _resolved(key_file) or key_file
     try:
         folder = target.parent.relative_to(Path.cwd().resolve())
     except (ValueError, OSError):  # not below the working directory: named in full
         folder = target.parent
     git = "git" if folder == Path() else f"git -C {path_word(folder)}"
-    return f"{git} rm --cached {path_word(target.name)}"
+    return f"{git} --literal-pathspecs rm --cached {path_word(target.name)}"
 
 
 class _FileListError(Exception):
