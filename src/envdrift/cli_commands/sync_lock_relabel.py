@@ -155,12 +155,15 @@ def _write_relabel(
     """Write each ``(path, before, after)``; on failure put every written file back.
 
     Each file is replaced whole (a temp file renamed over it), so a write that
-    fails or is interrupted leaves the file as it was, never half written.
+    fails or is interrupted leaves the file as it was, never half written. The
+    temp file goes over the file a write to ``path`` lands in, as dotenvx writes:
+    renamed over a symlink, it made the link a regular file, and the file the
+    link points to, a keys file other folders share say, kept the old name (#1028).
     """
     written: list[tuple[Path, bytes]] = []
     try:
         for path, before, after in writes:
-            atomic_write(path, after.decode("utf-8"))
+            atomic_write(path.resolve(), after.decode("utf-8"))
             written.append((path, before))
     except OSError as exc:
         return f"could not write {env_file.name} or {keys_file}: {exc}{_put_back(written)}"
@@ -168,11 +171,11 @@ def _write_relabel(
 
 
 def _put_back(written: list[tuple[Path, bytes]]) -> str:
-    """Write back each file's old bytes; describe the files that could not be."""
+    """Write back each file's old bytes, as ``_write_relabel`` wrote; name the ones that failed."""
     failed: list[str] = []
     for path, before in reversed(written):
         try:
-            atomic_write(path, before.decode("utf-8"))
+            atomic_write(path.resolve(), before.decode("utf-8"))
         except OSError as exc:
             failed.append(f"{path} ({exc})")
     return f"; could not put back {', '.join(failed)}" if failed else ""

@@ -488,6 +488,7 @@ class SyncEngine:
                 message="Update skipped by user",
                 vault_value_preview=ctx.vault_preview,
                 local_value_preview=local_preview,
+                update_declined=True,
             )
 
     @staticmethod

@@ -52,6 +52,17 @@ class TestCombineMode:
         config = PartialEncryptionEnvironmentConfig(name="production", secret_file="  ")
         assert _key_files(config) == []
 
+    def test_a_leading_space_stays_in_the_key_files_folder(self) -> None:
+        """dotenvx writes the key beside ``secret_file`` as written, in `` config``: the
+        stripped path named ``config/.env.keys``, a file dotenvx never writes."""
+        config = PartialEncryptionEnvironmentConfig(
+            name="production",
+            clear_file=" config/.env.production.clear",
+            secret_file=" config/.env.production.secret",
+            combined_file=" config/.env.production",
+        )
+        assert _key_files(config) == [Path(" config/.env.keys")]
+
 
 class TestSecretsOnlyMode:
     def test_flat_pattern_has_one_key_file_in_secrets_dir(self, tmp_path: Path) -> None:

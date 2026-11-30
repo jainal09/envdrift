@@ -74,6 +74,10 @@ GCP project ID for Secret Manager. Required for the `gcp` provider unless config
 
 Force encryption without prompting.
 
+Without `--force`, `lock` asks before it encrypts each file. A file you decline stays in
+plaintext, so `lock` does not say the files are encrypted and ready to commit: it names
+each declined file and exits 1.
+
 ```bash
 envdrift lock --force
 ```
@@ -123,6 +127,20 @@ The verification phase checks that every configured vault secret exists and
 contains usable key material even when its mapping has no local env file yet;
 an unavailable or unusable secret is an error, not a successful skip.
 
+Without `--force`, `lock` asks before it replaces a local key that differs from the
+vault's. Declining keeps a key the vault does not hold, so `lock` names the mapping and
+exits 1 **before** encrypting anything, as `--verify-vault` does for the same mismatch.
+
+With `ephemeral_keys = true`, the key fetched from the vault is never written to disk.
+`lock` writes its public key into the file's header and dotenvx encrypts with it, so the
+vault key decrypts the file and no keys file is created. A vault value that is not a
+dotenvx key is an error for that file, and nothing is encrypted with it. Run
+`lock --sync-keys` for an ephemeral mapping: plain `lock` does not fetch the vault key.
+A keys file left in the folder from before does not hold the mapping's key, so `lock`
+leaves the key names in it as they are, and an old key there does not stop the encryption.
+dotenvx still reads and rewrites that file, so one that is not valid UTF-8 is an error and
+nothing is changed.
+
 ```bash
 envdrift lock --sync-keys
 ```
@@ -145,6 +163,14 @@ that is supposed to be fully encrypted.
 
 Exits 1 when any file still needs encryption (including, with `--all`,
 partial-encryption `.secret` files); exits 0 only when everything is encrypted.
+
+It sets up no git hooks either. With `[git_hook_check]` configured, a hook that is
+missing (from `.git/hooks`, or `.pre-commit-config.yaml`), or that envdrift's checks do
+not run in (a Python hook, say), is reported as a warning, and the exit code stays the
+verdict on the files: `envdrift lock` without `--check` sets the hook up, or says why it
+cannot and exits 1. A `[git_hook_check]` setting that is wrong (an unknown
+`method`, or `"precommit.yaml"` without `precommit_config`) exits 1, as it does for
+`envdrift lock`: it is wrong in every checkout.
 
 ```bash
 envdrift lock --check
@@ -206,14 +232,60 @@ renames it; `lock --check` changes nothing and reports that it would. Until then
 `lock --verify-vault` fails for that folder, because it checks the key under its canonical
 name before the encryption step renames anything: run a plain `lock` (or `pull`) once first.
 
+`lock` renames that metadata (the file's `DOTENV_PUBLIC_KEY_*` line, its `# <file>` line and
+the key's name in the keys file) before it decides what to do with the file. The rename stays
+when `lock` encrypts the file, re-labels its key or finds it already encrypted. When it refuses
+the file, undoes a re-label, fails the encryption or you decline the prompt, it puts both files
+back byte for byte, so "nothing was changed" holds. A file that something else changed in the
+meantime, such as a keys file another mapping shares, is left as it is.
+
 An already-encrypted file must be encrypted with the key held for it. When the key name
 holds two different keys, or the file's public key is not the held key's, the file is an
-error (also with `--check`), not "already encrypted".
+error (also with `--check`), not "already encrypted". After `--sync-keys` replaces a local
+key with the vault's, a file still encrypted under the replaced key is such an error: the
+replaced key is kept in `<env_keys_filename>.backup.<timestamp>` next to the keys file
+(`.env.keys.backup.<timestamp>` by default), so decrypt the file with it and lock again.
+For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
+a file whose public key is not the vault key's, or that holds encrypted values but no
+public key, is an error, and no local keys file is consulted or re-labeled.
+A public key that is the vault key's is not enough, since each value keeps the key it was
+encrypted with (one copied in from another environment's file, say). So dotenvx decrypts
+every encrypted value with the vault key, and discards it: the key is passed in its
+environment and never written to disk, and the file is checked as a copy in a temporary
+directory, so no keys file beside it is read. A value it cannot decrypt makes the file an
+error naming the vault key and the value, also with `--check`, and a partially encrypted
+file is checked before `lock` re-encrypts it. When dotenvx cannot run that check, the file
+is an error too: `lock` never reports a file it could not check as encrypted with the vault
+key.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
 `.env.localenv`), `lock` finds the key by the file's public key and saves the same key under
 the expected name, renaming the header to match. Nothing is re-encrypted and the old key line
-is kept. `--check` reports it as `would re-key`.
+is kept. `--check` reports it as `would re-key`. A keys file or env file that is a symlink
+stays a link, and the file it points to gets the new name, as dotenvx writes through a link:
+the link used to become a regular file holding a copy of the key, while the shared keys file
+it pointed to kept the old name.
+
+### The keys file stays out of git
+
+dotenvx writes a new private key to the keys file when the folder holds none. After it is
+done with the files, `lock` makes git ignore each keys file it wrote or used, as
+[`encrypt`](encrypt.md) does. With `--all` that includes the `.env.keys` next to each
+partial-encryption `.secret` file, where dotenvx writes the key it encrypts that file
+with. It also includes each keys file `--sync-keys` writes the vault key to, even when
+`lock` then stops before encrypting (a declined update, a key that failed to sync, a
+Ctrl-C during the sync) or skips that mapping's file. For each keys file, `lock` adds it to the repository's
+`.gitignore` (saying so) and then asks git whether it ignores it. An entry has no effect on
+a file git already tracks, nor on one that a later `!` rule re-includes, so in those cases
+`lock` exits 1 and names the file, never saying the files are ready to commit. For a
+committed keys file it says to run `git -C <folder> rm --cached -- <name>`, commit that, and
+rotate the keys its history holds: git runs in the keys file's folder, where it finds the
+repository that tracks the file (a submodule's, say). For a `!` rule, it says to remove or
+narrow it. A `.gitignore` that cannot be read or written is an error too. `--check` changes
+nothing, so it adds no entry, except for a keys file `--sync-keys` wrote: the sync still
+writes the vault key with `--check`. A keys file that is a symlink is two paths to git, the
+link and the file it points to, and each is gitignored and checked where git would stage
+it, as `encrypt` does: a committed link is an error as well.
 
 ## Smart Encryption
 
@@ -463,6 +535,8 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | `is not a valid dotenvx key` | The held value is not a key dotenvx can use: nothing was encrypted, and an already encrypted file counts as an error |
 | `encrypted with another public key` | The file is not encrypted with the key held for it |
 | `holds encrypted values but no DOTENV_PUBLIC_KEY` | Nothing shows which key the values need; restore the file's public-key line |
+| `cannot decrypt every value in it` | An ephemeral mapping's vault key does not decrypt a value of the file; replace it with its plaintext |
+| `could not check that ... decrypts every value in it` | dotenvx could not run the ephemeral mapping's decryption check, so the file is not reported as encrypted |
 | `holds two different keys for <file>` | A custom filename's key and the canonical key differ; neither is overwritten |
 | `cannot re-label its key` | The renamed file's key could not be saved under the expected name; nothing changed |
 
@@ -475,10 +549,13 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | 1    | A mapping's `folder_path` does not exist (broken sync config, reported per row)            |
 | 1    | A mapped env file or `.env.keys` cannot be read (e.g. not valid UTF-8) — per-file error    |
 | 1    | `--verify-vault`: a mapping failed or could not be verified (nothing is encrypted)         |
+| 1    | `--sync-keys`: the update of a key that differs from the vault was declined (nothing is encrypted) |
 | 1    | `--check`: one or more files still need encryption                                         |
 | 1    | A key name holds two keys, or a file is encrypted with another key than the one held      |
 | 1    | A key change was refused (two keys for one file, or dotenvx did not reuse the held key)   |
 | 1    | `--all`: a skipped secrets-only environment still holds plaintext (run `envdrift push`)    |
+| 1    | A file was left in plaintext because encrypting it was declined at the prompt             |
+| 1    | git would stage a keys file `lock` wrote or used (it tracks it, or a `!` rule re-includes it) |
 
 ## Configuration File Format
 

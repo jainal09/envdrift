@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -170,6 +171,31 @@ def native_path(posix: str) -> str:
     need this.
     """
     return str(Path(posix))
+
+
+def run_printed(
+    command: str, cwd: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``command``, a command envdrift printed, in ``cwd``, as a user would paste it there.
+
+    envdrift writes each word for this platform's shell: POSIX words (``shlex.quote``),
+    which ``shlex.split`` reads, or on Windows words for cmd.exe and PowerShell, where a
+    backslash is a plain character (``svc\\.env.keys``) that ``shlex.split`` drops. There
+    the command line goes to the program as it is, and the program splits it into its
+    arguments as it does when either shell starts it.
+    """
+    args: str | list[str] = command if os.name == "nt" else shlex.split(command)
+    return subprocess.run(  # nosec B603
+        args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
 
 
 @contextlib.contextmanager

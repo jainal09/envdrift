@@ -47,6 +47,9 @@ class ServiceSyncResult:
     # Why --validate-schema validated nothing here (``schema_valid`` is None then), so
     # the row says "not validated" instead of reporting the check as passed (#958).
     schema_skip_reason: str | None = None
+    # The local key differs from the vault's and replacing it was declined at the
+    # prompt: the row is SKIPPED, but the local key is not the vault key (#959).
+    update_declined: bool = False
 
 
 @dataclass
@@ -84,6 +87,11 @@ class SyncResult:
     def ephemeral_count(self) -> int:
         """Number of services with ephemeral keys (fetched, not stored)."""
         return sum(1 for s in self.services if s.action == SyncAction.EPHEMERAL)
+
+    @property
+    def declined_count(self) -> int:
+        """Number of services whose differing local key was kept at the prompt (#959)."""
+        return sum(1 for s in self.services if s.update_declined)
 
     @property
     def decryption_tested(self) -> int:

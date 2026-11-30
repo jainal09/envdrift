@@ -147,10 +147,12 @@ def test_lock_encrypt_prompt_names_the_file_as_written(project) -> None:
 
     result = _invoke("lock", "-c", str(config), answer="n\n")
 
-    assert result.exit_code == 0, result.output
+    # Declining leaves the file in plaintext, so lock is not complete (#969).
+    assert result.exit_code == 1, result.output
     env_file = Path("svc[/x]") / ".env.production"
     assert f"Encrypt {env_file}? (y/N):" in result.output
     assert f"= {env_file} - skipped (user declined)" in _flat(result.output)
+    assert f"encrypting them was declined: {env_file}." in _flat(result.output)
 
 
 def test_lock_check_names_a_missing_bracketed_folder(project) -> None:

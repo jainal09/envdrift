@@ -23,7 +23,8 @@ without edits re-encrypts the same secrets.
 inside `secrets_dir` in place. No combined file is involved. The `pattern` glob is
 non-recursive by default; use `**/.env*` if your secrets are in nested
 subdirectories. `secrets_dir` is required — pulling with `secrets_only = true`
-but no `secrets_dir` is rejected at config-load time.
+but no `secrets_dir` is refused before anything is decrypted, and so is a
+`secrets_only` that is not `true` or `false` (a quoted `"false"`).
 
 The summary panel reports `Decrypted: N` (files actually decrypted on this run)
 and `Skipped: M` (files that were already decrypted, including those skipped in
@@ -35,10 +36,9 @@ even read, say); the files decrypted before it are still counted in
 Like `push`, `pull-partial` first makes sure `.gitignore` lists each combined file
 and the dotenvx private-key file next to each secret file (`<secret dir>/.env.keys`,
 or one per folder in secrets-only mode), so a key you place there for the pull is
-never committed. If git still does not ignore a key file (a `!` rule re-includes it,
-or git already tracks it),
-or cannot say whether it does, it exits 1 before decrypting anything. See
-[push](push.md#description).
+never committed. If git still does not ignore a key file or a combined file (a `!` rule
+re-includes it, or git already tracks it), or cannot say whether it does, it exits 1
+before decrypting anything. See [push](push.md#description).
 
 This command requires partial encryption to be configured in `envdrift.toml`.
 
@@ -139,6 +139,25 @@ with the reason:
 - `outside a git repository`: there is no repository to protect it in.
 - `skip-worktree failed`: git tracks the file but could not mark it, for example
   while another git process holds the index lock.
+- `marked only in the index of the commit in progress (<index>), which git may discard`:
+  run from a `pre-commit` hook of `git commit <path>` or `git commit -a`, the mark goes
+  into the index git gave the hook (`next-index-<pid>.lock`, or `index.lock`: the
+  index's name with `.lock` added). git deletes the first when the commit ends, and the
+  second when a later hook aborts the commit. The index git keeps is `.git/index`, or
+  the one you named with `GIT_INDEX_FILE` for the commit, and git holds it locked
+  meanwhile, so the mark there cannot be made as well. For `git commit -a`, a file that
+  the index git keeps marked before the commit is not named: git keeps that mark
+  whatever becomes of the commit. `git commit <path>` does not tell its hooks which
+  index it keeps, so envdrift cannot check it: a file it marks in the hook's index is
+  named whichever index has the mark, and the reason ends with `git does not tell a hook
+  which index it keeps, so envdrift cannot check it`. To mark the file in the index git
+  keeps, run `pull-partial` outside the commit, with the same `GIT_INDEX_FILE` when the
+  commit had one: `GIT_INDEX_FILE=<index> envdrift pull-partial`. Without it,
+  `pull-partial` marks `.git/index`, and `<index>` stays unmarked, so a `git add` that
+  uses it can stage the file. `git ls-files -t -- <file>`, run with that same
+  `GIT_INDEX_FILE`, shows `S` when the file is marked there and `H` when it is not
+  (`-v` shows them in lowercase for a file also marked assume-unchanged).
+  A plain `git commit` gives its hooks the index it keeps itself, whose mark lasts.
 
 ```text
 Decryption succeeded, but git skip-worktree could not be applied to these decrypted files:

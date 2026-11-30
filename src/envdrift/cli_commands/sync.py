@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
-from envdrift.output.rich import console, print_warning
+from envdrift.output.rich import console, print_error, print_warning
 from envdrift.sync.operations import atomic_write
 from envdrift.utils import normalize_max_workers
 from envdrift.utils.text import styled_text
@@ -91,7 +91,7 @@ def _normalize_max_workers(max_workers: int | None) -> int | None:
 
 def _normalize_mapped_dotenvx_metadata(
     env_file: Path,
-    env_keys_file: Path,
+    env_keys_file: Path | None,
     effective_environment: str,
     backend_provider: Any,
     check_only: bool = False,
@@ -113,7 +113,8 @@ def _normalize_mapped_dotenvx_metadata(
     # `lock --check` is a documented read-only dry run (see #303): the file's
     # non-canonical key name is still surfaced downstream (re-key detection
     # reports "would re-key"), but we must NOT rewrite .env.keys / the header
-    # here. normalize_dotenvx_metadata() rewrites both files.
+    # here. normalize_dotenvx_metadata() rewrites both files (only the header when
+    # env_keys_file is None: an ephemeral mapping's key is in no keys file).
     if check_only:
         return
 
@@ -134,7 +135,13 @@ def _find_config_path(config_file: Path | None) -> Path | None:
 def _load_partial_encryption_paths(
     config_file: Path | None,
 ) -> tuple[set[Path], set[Path], set[Path]]:
-    from envdrift.config import ConfigLoadError, ConfigNotFoundError, load_config
+    from envdrift.config import (
+        ConfigLoadError,
+        ConfigNotFoundError,
+        checked_partial_environments,
+        load_config,
+        partial_encryption_enabled,
+    )
 
     config_path = _find_config_path(config_file)
 
@@ -150,13 +157,20 @@ def _load_partial_encryption_paths(
         print_warning(f"Unable to read config for partial encryption: {exc}")
         return set(), set(), set()
 
-    if not config.partial_encryption.enabled:
-        return set(), set(), set()
+    try:
+        # A quoted boolean (enabled = "false") is refused where it is read (#945),
+        # as is each environment's secrets_only.
+        if not partial_encryption_enabled(config.partial_encryption):
+            return set(), set(), set()
+        environments = checked_partial_environments(config.partial_encryption)
+    except ValueError as exc:
+        print_error(f"Invalid config in {config_path}: {exc}")
+        raise typer.Exit(code=1) from None
 
     clear_files: set[Path] = set()
     secret_files: set[Path] = set()
     combined_files: set[Path] = set()
-    for env_config in config.partial_encryption.environments:
+    for env_config in environments:
         if env_config.secrets_only:
             # Secrets-only environments encrypt files in place within secrets_dir
             # and have no clear/secret/combined files. Their clear_file/secret_file/

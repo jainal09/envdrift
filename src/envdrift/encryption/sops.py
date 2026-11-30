@@ -511,7 +511,8 @@ class SOPSEncryptionBackend(EncryptionBackend):
 
         Only the recipient-carrying key-group family counts (``sops_age__*`` /
         ``sops_pgp__*`` / ``sops_kms__*`` / ``sops_gcp_kms__*`` /
-        ``sops_azure_kv__*`` / ``sops_hc_vault__*``, via the canonical
+        ``sops_azure_kv__*`` / ``sops_hc_vault__*`` / ``sops_hckms__*``, and each
+        nested under ``sops_key_groups__list_N__map_``, via the canonical
         ``_SOPS_METADATA_GROUP_KEY``):
         recipients are never recorded in scalar bookkeeping, so an unrelated
         scalar value (``sops_shamir_threshold=1``) must not satisfy a short

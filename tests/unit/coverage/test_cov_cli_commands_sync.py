@@ -1466,9 +1466,11 @@ class TestLockInteractivePrompt:
         mapping = ServiceMapping(secret_name="s", folder_path=tmp_path, environment="production")
         loaded_config(_sync_config([mapping]))
 
-        # no --force => prompt is shown; we answer "n" => declined => skipped
+        # no --force => prompt is shown; we answer "n" => declined => skipped, and
+        # the file is still plaintext, so lock is not complete (#969)
         result = runner.invoke(app, ["lock"])
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
+        assert "Lock complete" not in result.output
         mock_console.input.assert_called_once()
         # declining means nothing was encrypted
         assert backend.encrypt_calls == []

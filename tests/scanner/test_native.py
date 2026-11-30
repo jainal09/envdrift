@@ -1814,6 +1814,142 @@ class TestEntropyDetection:
         assert len(entropy_findings) == 0
 
 
+# A public age key, as SOPS records each recipient; high-entropy, but no secret.
+_AGE_RECIPIENT = "age1c89jtrvyl72y0muvdp5lm3jpemvc2gr303up4g37tuq4uftcku3q4svqau"
+# A 32-character base62 value that only the entropy check catches (concatenated: push protection).
+_ENTROPY_SECRET = "Zx9Kq2Wm7" + "Lp4Rt8Nv6" + "Bs3Yd1Hf5Gj0Qc"
+_SOPS_ENVELOPE = "ENC[AES256_GCM,data:pruKYVEI,iv:kwd=,tag:MHao==,type:str]"
+
+
+class TestSopsMetadataEntropy:
+    """The entropy check leaves out SOPS's own metadata, and only that (#1055).
+
+    ``test_guard_sops_metadata_e2e.py`` runs the real sops; these pin the edges.
+    """
+
+    @staticmethod
+    def _flagged(content: str, name: str = ".env.production") -> list[int | None]:
+        scanner = NativeScanner(check_entropy=True)
+        return [f.line_number for f in scanner._scan_entropy(Path(name), content)]
+
+    def test_the_recipient_is_high_entropy_outside_a_sops_file(self):
+        """The control: without SOPS's markers, the same line is a user's own variable."""
+        assert self._flagged(f"sops_age__list_0__map_recipient={_AGE_RECIPIENT}\n") == [1]
+
+    def test_a_dotenv_file_s_metadata_is_left_out(self):
+        content = (
+            f"API_KEY={_SOPS_ENVELOPE}\n"
+            "sops_age__list_0__map_enc=-----BEGIN AGE ENCRYPTED FILE-----\\n"
+            f"{_ENTROPY_SECRET}==\\n-----END AGE ENCRYPTED FILE-----\\n\n"
+            f"sops_age__list_0__map_recipient={_AGE_RECIPIENT}\n"
+            f"sops_mac={_SOPS_ENVELOPE}\n"
+            "sops_version=3.13.3\n"
+        )
+        assert self._flagged(content) == []
+
+    def test_a_user_s_own_values_in_a_sops_file_are_still_scanned(self):
+        """A value SOPS left unencrypted, and a name that only looks like metadata."""
+        content = (
+            f"API_KEY={_SOPS_ENVELOPE}\n"
+            f"CACHE_SALT_unencrypted={_ENTROPY_SECRET}\n"
+            f"sops_age_backup={_ENTROPY_SECRET}\n"
+            f"sops_age__list_0__map_recipient={_AGE_RECIPIENT}\n"
+            f"sops_mac={_SOPS_ENVELOPE}\n"
+        )
+        assert self._flagged(content) == [2, 3]
+
+    def test_a_yaml_file_s_sops_block_is_left_out_and_what_follows_it_is_not(self):
+        content = (
+            f"api_key: {_SOPS_ENVELOPE}\n"
+            f"cache_salt_unencrypted: {_ENTROPY_SECRET}\n"
+            "sops:\n"
+            "    age:\n"
+            "        - enc: |\n"
+            "            -----BEGIN AGE ENCRYPTED FILE-----\n"
+            "            -----END AGE ENCRYPTED FILE-----\n"
+            "\n"
+            "# a comment at column 0 does not end the block\n"
+            f"          recipient: {_AGE_RECIPIENT}\n"
+            f"    mac: {_SOPS_ENVELOPE}\n"
+            "    version: 3.13.3\n"
+            "---\n"
+            f"extra: {_ENTROPY_SECRET}\n"
+        )
+        assert self._flagged(content, "app.yaml") == [2, 14]
+
+    def test_the_yaml_block_needs_a_top_level_sops_key(self):
+        """An indented ``sops:`` opens no block: it is no SOPS metadata."""
+        from envdrift.scanner._native_filters import _sops_yaml_block_lines
+
+        lines = ["app:", "  sops:", f"    recipient: {_AGE_RECIPIENT}", "sops:", "  version: 3"]
+        assert _sops_yaml_block_lines(lines) == frozenset({4, 5})
+
+    @pytest.mark.parametrize(
+        ("header", "opens"),
+        [
+            ("sops:", True),
+            ("sops:  ", True),
+            ("sops: # encryption metadata", True),
+            ("sops:\t# encryption metadata", True),
+            ("sops: value", False),  # a scalar, not a mapping
+            ("sops:#x", False),  # YAML reads one plain scalar: no comment without a space
+        ],
+    )
+    def test_a_comment_after_the_sops_header_still_opens_the_block(self, header: str, opens: bool):
+        """sops still reads a file whose ``sops:`` line has a comment after it."""
+        from envdrift.scanner._native_filters import _sops_yaml_block_lines
+
+        lines = ["api_key: x", header, f"    recipient: {_AGE_RECIPIENT}", "port: 1"]
+        assert _sops_yaml_block_lines(lines) == (frozenset({2, 3}) if opens else frozenset())
+
+    def test_a_sops_line_in_a_dotenv_file_hides_nothing(self):
+        """Only a YAML file has a ``sops:`` block: in a dotenv file the lines after one are values."""
+        content = (
+            f"API_KEY={_SOPS_ENVELOPE}\n"
+            'NOTES_unencrypted="one\n'
+            "sops:\n"
+            f'  token={_ENTROPY_SECRET}"\n'
+            f"sops_mac={_SOPS_ENVELOPE}\n"
+        )
+        assert self._flagged(content) == [4]
+
+    def test_a_yaml_file_with_a_commented_sops_header_is_left_out(self):
+        content = (
+            f"api_key: {_SOPS_ENVELOPE}\n"
+            "sops: # encryption metadata\n"
+            "    age:\n"
+            f"        - recipient: {_AGE_RECIPIENT}\n"
+            f"    mac: {_SOPS_ENVELOPE}\n"
+            f"extra: {_ENTROPY_SECRET}\n"
+        )
+        assert self._flagged(content, "app.yaml") == [6]
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            f"sops_key_groups__list_0__map_age__list_0__map_recipient={_AGE_RECIPIENT}",
+            f"sops_key_groups__list_1__map_pgp__list_0__map_enc={_ENTROPY_SECRET}",
+            f"sops_hckms__list_0__map_enc={_ENTROPY_SECRET}",
+            f"sops_key_groups__list_0__map_hckms__list_0__map_enc={_ENTROPY_SECRET}",
+        ],
+    )
+    def test_key_group_and_hckms_metadata_is_left_out(self, metadata: str):
+        """With Shamir key groups, sops 3.13.3 nests each group's keys under ``key_groups``.
+
+        ``hckms`` is HuaweiCloud KMS. ``test_guard_sops_metadata_e2e.py`` runs the real sops on
+        a file with two key groups.
+        """
+        content = f"API_KEY={_SOPS_ENVELOPE}\n{metadata}\nsops_mac={_SOPS_ENVELOPE}\n"
+        assert self._flagged(content) == []
+
+    @pytest.mark.parametrize(
+        "name", ["sops_key_groups", "sops_key_groups_backup", "sops_hckms", "sops_hckms_key"]
+    )
+    def test_a_name_that_only_looks_like_key_group_metadata_is_still_scanned(self, name: str):
+        content = f"API_KEY={_SOPS_ENVELOPE}\n{name}={_ENTROPY_SECRET}\nsops_mac={_SOPS_ENVELOPE}\n"
+        assert self._flagged(content) == [2]
+
+
 class TestIgnorePatterns:
     """Tests for file ignore patterns."""
 

@@ -167,6 +167,8 @@ class DotenvxEncryptionBackend(EncryptionBackend):
                 - cwd (Path | str): Working directory for subprocess.
                 - environment (str): The mapping environment of a mapped file;
                   its key is ``DOTENV_PRIVATE_KEY_<ENVIRONMENT>`` in the keys file.
+                - held_key (str): The key to encrypt with when it is kept off disk
+                  (ephemeral mode's vault key); only its public key is written.
 
         Returns:
             EncryptionResult: Result of the encryption operation. A refusal to
@@ -267,6 +269,7 @@ class DotenvxEncryptionBackend(EncryptionBackend):
                 env=kwargs.get("env"),
                 cwd=kwargs.get("cwd"),
                 environment=kwargs.get("environment"),
+                held_key=kwargs.get("held_key"),
             )
         except (DotenvxKeyError, DotenvxValueError) as e:
             # A refusal, not a crash: the folder's key could not be reused (or

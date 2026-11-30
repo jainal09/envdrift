@@ -517,12 +517,15 @@ def is_file_tracked(file_path: Path, *, env: Mapping[str, str] | None = None) ->
         return False
 
 
-def git_tracks(file_path: Path, *, env: Mapping[str, str] | None = None) -> bool:
+def git_tracks(
+    file_path: Path, *, env: Mapping[str, str] | None = None, follow_symlinks: bool = True
+) -> bool:
     """Whether git tracks ``file_path``, as ``is_file_tracked`` says, or raise when it cannot tell.
 
     A file outside any repository is not tracked. git failing, timing out or not running at all
     is not an answer, so it is not read as "not tracked" (#1016): neither for the file, nor for
-    the repository a ``.git`` above it names, which get_git_root cannot tell from none.
+    the repository a ``.git`` above it names, which get_git_root cannot tell from none. With
+    ``follow_symlinks`` False, a symlink is asked about as the link itself (``_located``).
 
     Raises:
         GitError: git could not tell whether it tracks the file.
@@ -531,7 +534,7 @@ def git_tracks(file_path: Path, *, env: Mapping[str, str] | None = None) -> bool
     if git_root is None:
         return False
     try:
-        relative_path = file_path.resolve().relative_to(git_root)
+        relative_path = _located(file_path, follow_symlinks).relative_to(git_root)
     except ValueError:
         return False  # not below the repository's root, so not a file it tracks
     return _listed_by_git(file_path, git_root, relative_path, env)
@@ -587,7 +590,9 @@ def _first_line(stderr: str) -> str:
     return f": {lines[0]}" if lines else ""
 
 
-def ensure_gitignore_entries(paths: Iterable[Path], *, git_root: Path | None = None) -> list[str]:
+def ensure_gitignore_entries(
+    paths: Iterable[Path], *, git_root: Path | None = None, follow_symlinks: bool = True
+) -> list[str]:
     """
     Ensure the provided paths are listed in their repository's .gitignore.
 
@@ -601,12 +606,15 @@ def ensure_gitignore_entries(paths: Iterable[Path], *, git_root: Path | None = N
         paths: Iterable of file paths to ignore.
         git_root: Optional git root override: every entry goes in its .gitignore, and a
             path outside it is skipped. Auto-detected for each path when omitted.
+        follow_symlinks: Whether a symlink stands for the file it points to, as by
+            default, or for the link itself, which `git add` stages too (``_located``).
 
     Returns:
         List of entries added, as written in their .gitignore files.
     """
     added: list[str] = []
-    for root, group in _by_repository(paths, git_root).items():
+    located = [_located(Path(path), follow_symlinks) for path in paths]
+    for root, group in _by_repository(located, git_root).items():
         added.extend(_add_gitignore_entries(root, group))
     return added
 
@@ -629,11 +637,34 @@ def _repository_of(path: Path) -> Path | None:
     """The root of the repository that would stage the file ``path`` names.
 
     git reports it for the file's folder, or for its nearest existing parent when the
-    folder does not exist yet. Symlinks are followed: it is the repository of the file the
-    bytes are in. None when that folder is outside every repository, or git cannot say.
+    folder does not exist yet. A symlink on the way to the folder is followed, and
+    ``path`` itself is taken as it is (``_staged``): ``_located`` has made a symlinked
+    file the file the bytes are in, or the link. None when that folder is outside every
+    repository, or git cannot say.
     """
-    folder = _nearest_folder(path.resolve())
+    folder = _nearest_folder(_staged(path))
     return None if folder is None else get_git_root(folder)
+
+
+def _located(path: Path, follow_symlinks: bool) -> Path:
+    """``path`` in full, as git is asked about it: a symlink as the file it points to, or itself.
+
+    `git add` stages a symlink as a link, a blob that holds the path it points to, and the
+    file it points to as a file of its own, wherever that is. So a symlinked file is two
+    paths to git. With ``follow_symlinks``, it is the file the bytes are in; without, the
+    link (``_staged``).
+    """
+    return path.resolve() if follow_symlinks else _staged(path)
+
+
+def _staged(path: Path) -> Path:
+    """``path`` in full as `git add` names it: its folders resolved, its own name kept.
+
+    A symlink stays the link. Any other path is ``path.resolve()``.
+    """
+    if path.name in ("", ".."):  # no name of its own to keep: a root, or a parent
+        return path.resolve()
+    return path.parent.resolve() / path.name
 
 
 def _nearest_folder(resolved: Path) -> Path | None:
@@ -650,49 +681,53 @@ def _nearest_folder(resolved: Path) -> Path | None:
 def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
     """Add each path in ``path_list`` that git does not ignore yet to ``git_root``'s .gitignore.
 
-    Returns the entries added, as written there.
+    Returns the entries added, as written there. The file is read and extended as bytes,
+    as ``_append_gitignore_entry`` does: git reads a ``.gitignore`` that is not UTF-8 (a
+    Latin-1 comment, say) without complaint, and decoding it as UTF-8 raised after dotenvx
+    had written the private key, which then stayed stageable (#1030).
     """
     gitignore_path = git_root / ".gitignore"
-    content = ""
-    existing_lines: list[str] = []
-    if gitignore_path.exists():
-        content = gitignore_path.read_text(encoding="utf-8")
-        existing_lines = content.splitlines()
-
-    existing = {line.strip() for line in existing_lines if line.strip()}
+    content = gitignore_path.read_bytes() if gitignore_path.exists() else b""
+    existing = {line.strip() for line in content.splitlines() if line.strip()}
     new_entries: list[str] = []
 
     for path in path_list:
         if _is_path_ignored(path, git_root):
             continue
         try:
-            relative_path = path.resolve().relative_to(git_root)
+            relative_path = _staged(path).relative_to(git_root)
         except ValueError:
             continue
 
         entry = gitignore_escape(relative_path.as_posix())
         # Compared stripped, as the lines are: an escaped trailing space must not
         # make every run append the entry again.
-        if entry.strip() not in existing:
+        line = _entry_bytes(entry).strip()
+        if line not in existing:
             new_entries.append(entry)
-            existing.add(entry.strip())
+            existing.add(line)
 
     if new_entries:
         _append_lines(gitignore_path, content, new_entries)
     return new_entries
 
 
-def _append_lines(gitignore_path: Path, content: str, lines: list[str]) -> None:
-    """Append ``lines`` to ``gitignore_path``, whose text is ``content``, one per line.
+def _entry_bytes(entry: str) -> bytes:
+    """``entry`` as the bytes of a ``.gitignore`` line: UTF-8, a raw filename byte as it is."""
+    return entry.encode("utf-8", errors="surrogateescape")
+
+
+def _append_lines(gitignore_path: Path, content: bytes, lines: list[str]) -> None:
+    """Append ``lines`` to ``gitignore_path``, whose bytes are ``content``, one per line.
 
     A line break goes first when ``content`` does not end with one, so the first line is
     not glued to the last line already there.
     """
-    with gitignore_path.open("a", encoding="utf-8") as handle:
-        if content and not content.endswith("\n"):
-            handle.write("\n")
+    with gitignore_path.open("ab") as handle:
+        if content and not content.endswith(b"\n"):
+            handle.write(b"\n")
         for line in lines:
-            handle.write(f"{line}\n")
+            handle.write(_entry_bytes(line) + b"\n")
 
 
 def gitignore_escape(name: str) -> str:
@@ -713,7 +748,7 @@ def gitignore_escape(name: str) -> str:
 
 
 def unignored_paths(
-    paths: Iterable[Path], *, git_root: Path | None = None
+    paths: Iterable[Path], *, git_root: Path | None = None, follow_symlinks: bool = True
 ) -> list[tuple[str, str | None]]:
     """The paths in ``paths`` that git does not confirm it ignores, each with the reason.
 
@@ -721,7 +756,9 @@ def unignored_paths(
     still be overridden, by a later ``!`` rule in a .gitignore for example. Each path is
     asked about in the repository that would stage it, where ``ensure_gitignore_entries``
     writes its entry (``git_root`` when given, and then a path outside it is skipped). The
-    repository's own rules count, a user's global excludes file does not.
+    repository's own rules count, a user's global excludes file does not. A symlink is
+    asked about as the file it points to, or, with ``follow_symlinks`` False, as the link
+    itself (``_located``).
 
     It fails closed: every path in a repository is listed unless git says it ignores it.
     The reason is None when git says it does not (a rule re-includes it), else why git
@@ -734,33 +771,33 @@ def unignored_paths(
     """
     listed: list[tuple[Path, str | bool]] = []
     for path in (Path(path) for path in paths):
-        resolved = path.resolve()
-        verdict = _ignore_status(resolved, git_root)
+        located = _located(path, follow_symlinks)
+        verdict = _ignore_status(located, git_root)
         if verdict is not None and verdict is not True:
-            listed.append((resolved, verdict))
+            listed.append((located, verdict))
     if not listed:
         return []
     base = git_root if git_root is not None else _working_directory_root()
     return [
-        (_shown(resolved, base), None if verdict is False else str(verdict))
-        for resolved, verdict in listed
+        (_shown(located, base), None if verdict is False else str(verdict))
+        for located, verdict in listed
     ]
 
 
-def _ignore_status(resolved: Path, git_root: Path | None) -> str | bool | None:
-    """``_ignore_verdict`` for ``resolved`` in the repository that would stage it.
+def _ignore_status(located: Path, git_root: Path | None) -> str | bool | None:
+    """``_ignore_verdict`` for ``located`` in the repository that would stage it.
 
     That is ``git_root`` when it is given, else the one git reports (``_repository_of``).
-    None when there is none: ``resolved`` is outside ``git_root``, or outside every
-    repository. When git reports none although a ``.git`` is above ``resolved``, git
+    None when there is none: ``located`` is outside ``git_root``, or outside every
+    repository. When git reports none although a ``.git`` is above ``located``, git
     failed there, and the verdict says so.
     """
     if git_root is not None:
-        return _ignore_verdict(resolved, git_root) if resolved.is_relative_to(git_root) else None
-    root = _repository_of(resolved)
+        return _ignore_verdict(located, git_root) if located.is_relative_to(git_root) else None
+    root = _repository_of(located)
     if root is not None:
-        return _ignore_verdict(resolved, root)
-    checkout = _checkout_above(resolved.parent)
+        return _ignore_verdict(located, root)
+    checkout = _checkout_above(located.parent)
     if checkout is None:
         return None  # outside every repository: git cannot stage it
     return f"git did not report the repository at {checkout}"
@@ -893,9 +930,11 @@ def _ignore_verdict(path: Path, git_root: Path) -> str | bool:
     The path follows ``--`` and starts with ``./``, so git reads it as a path. Without
     them a folder named ``-secrets`` was read as options (exit 129), and one named
     ``:secrets`` as pathspec magic: git answered for ``secrets/.env.keys`` instead.
+    ``path`` names the file as `git add` would stage it (``_staged``): a symlink is the
+    link, as git's own answer is about the name.
     """
     try:
-        relative_path = path.resolve().relative_to(git_root)
+        relative_path = _staged(path).relative_to(git_root)
     except ValueError:
         return f"it is not under the repository root git reports ({git_root})"
 

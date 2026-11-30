@@ -401,7 +401,9 @@ ephemeral_keys = true   # or enable per-mapping
 ```
 
 With ephemeral keys, `pull` fetches the key, passes it via `DOTENV_PRIVATE_KEY_*`,
-decrypts in place, and writes no key file. Ephemeral services render with their
+decrypts in place, and writes no key file. `lock --sync-keys` fetches it the same way and
+encrypts with it: only its public key is written, into the file's header, and no key
+file is created. Ephemeral services render with their
 own `*` status row (`ephemeral (key not stored locally)`) and an `Ephemeral:`
 line in the sync summary — they are successes, not errors.
 `sync --check-decryption` tests an ephemeral mapping too, with the key it

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import typer
@@ -19,6 +20,17 @@ if TYPE_CHECKING:
     from .sync_lock_helpers import LockRequest, LockRuntime, _LockState
 
 
+# One mapping: its secret, folder and environment, as the sync engine reports them.
+EphemeralKeyId = tuple[str, Path, str | None]
+
+
+def ephemeral_key_id(
+    secret_name: str, folder_path: Path, environment: str | None
+) -> EphemeralKeyId:
+    """The id the vault key of an ephemeral mapping is kept under, for the encrypt step."""
+    return (secret_name, folder_path, environment)
+
+
 @dataclass(frozen=True)
 class _LocalLockKey:
     mapping: ServiceMapping
@@ -29,7 +41,15 @@ class _LocalLockKey:
     values: tuple[str, ...] = ()
 
 
-def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
+def _sync_lock_keys(
+    request: LockRequest, context: SyncCommandContext, state: _LockState
+) -> dict[EphemeralKeyId, str]:
+    """Sync the keys from the vault; return the vault key of each ephemeral mapping.
+
+    An ephemeral mapping's key is fetched but never written to disk, so the encrypt
+    step must use it from memory: without it dotenvx found no key and created one
+    the vault does not hold (#966).
+    """
     from envdrift.output.rich import print_service_sync_status, print_sync_result
     from envdrift.sync.config import SyncConfigError
 
@@ -38,11 +58,15 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
         request.force,
         verify_skipped_secrets=True,
     )
+    before = _keys_file_contents(context)
     try:
         sync_result = engine.sync_all()
     except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
         print_error(f"Key sync failed: {exc}")
         raise typer.Exit(code=1) from None
+    finally:
+        _note_changed_keys_files(before, state)
+    _note_synced_keys_files(sync_result, context, state)
     for service_result in sync_result.services:
         print_service_sync_status(service_result)
     print_sync_result(sync_result)
@@ -53,6 +77,89 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> None:
             "local keys with 'envdrift vault-push') and rerun."
         )
         raise typer.Exit(code=1)
+    _stop_on_declined_update(sync_result)
+    return _ephemeral_vault_keys(sync_result)
+
+
+def _note_synced_keys_files(
+    sync_result: Any, context: SyncCommandContext, state: _LockState
+) -> None:
+    """Keep each keys file the sync wrote a vault key to, to make git ignore it after.
+
+    lock kept only the keys files of the env files it went on to lock, so one the sync
+    wrote stayed for `git add .` to stage when lock stopped first (a declined update, a
+    key that failed to sync) or skipped the mapping's file (#1091).
+    """
+    from envdrift.sync.result import SyncAction
+
+    name = context.sync_config.env_keys_filename or ".env.keys"
+    for row in sync_result.services:
+        if row.action not in (SyncAction.CREATED, SyncAction.UPDATED):
+            continue
+        keys_file = row.folder_path / name
+        if keys_file not in state.keys_files:
+            state.keys_files.append(keys_file)
+
+
+def _keys_file_contents(context: SyncCommandContext) -> dict[Path, bytes | str | None]:
+    """What each mapping's keys file holds before the key sync (``_file_state``), by path."""
+    name = context.sync_config.env_keys_filename or ".env.keys"
+    paths = dict.fromkeys(mapping.folder_path / name for mapping in context.sync_config.mappings)
+    return {path: _file_state(path) for path in paths}
+
+
+def _note_changed_keys_files(before: dict[Path, bytes | str | None], state: _LockState) -> None:
+    """Keep each keys file the sync created or changed, whether or not it finished.
+
+    ``_note_synced_keys_files`` reads them from the result the sync returns, which a sync
+    that stops early, at a Ctrl-C while the vault answers, never does: the keys files it
+    had written were left for ``git add .`` to stage (CodeRabbit, PR #1107). One whose
+    content is the same as before is not the sync's, and gets no ``.gitignore`` entry.
+    """
+    for path, content in before.items():
+        if _file_state(path) != content and path not in state.keys_files:
+            state.keys_files.append(path)
+
+
+def _file_state(path: Path) -> bytes | str | None:
+    """The bytes of the file ``path``; None when there is none, why when it cannot be read."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"unreadable: {exc}"
+
+
+def _ephemeral_vault_keys(sync_result: Any) -> dict[EphemeralKeyId, str]:
+    """The fetched vault key of each ephemeral row, by its mapping."""
+    from envdrift.sync.result import SyncAction
+
+    return {
+        ephemeral_key_id(row.secret_name, row.folder_path, row.environment): row.vault_key_value
+        for row in sync_result.services
+        if row.action == SyncAction.EPHEMERAL and row.vault_key_value
+    }
+
+
+def _stop_on_declined_update(sync_result: Any) -> None:
+    """Fail before encrypting when a vault key update was declined at the prompt.
+
+    A declined update keeps a local key that is not the vault's, and lock used to
+    encrypt with it, exit 0 (#959). ``--sync-keys`` implies ``--verify-vault``, under
+    which that mismatch fails before anything is encrypted, so it fails the same way.
+    """
+    declined = [row for row in sync_result.services if row.update_declined]
+    if not declined:
+        return
+    names = ", ".join(f"{row.folder_path} ({row.secret_name})" for row in declined)
+    print_error(
+        f"The vault key update was declined for {names}: the local key differs from "
+        "the vault key, so nothing was encrypted. Rerun 'envdrift lock --sync-keys' "
+        "and accept the update, or publish the local key with 'envdrift vault-push' "
+        "if it is the key your team should use."
+    )
+    raise typer.Exit(code=1)
 
 
 def _read_local_lock_key(
@@ -254,6 +361,6 @@ def _verify_or_sync_lock_keys(
     console.print("[bold cyan]Step 1:[/bold cyan] Verifying keys with vault...")
     console.print()
     if request.sync_keys:
-        _sync_lock_keys(request, context)
+        state.ephemeral_keys = _sync_lock_keys(request, context, state)
     else:
         _verify_lock_keys(context, state, runtime)

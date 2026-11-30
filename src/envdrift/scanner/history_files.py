@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 from envdrift.scanner.base import ScanFinding
 from envdrift.utils.git import file_at_commit, get_git_root
+from envdrift.utils.text import git_lines
 
 # A commit as scanners report it. Anything else is never handed to git, which could read it as
 # an option or another revision; the finding is kept instead.
@@ -71,7 +72,7 @@ class CommittedFiles:
             self._files.move_to_end(key)
             return self._files[key]
         text = self._read(Path(file_path), commit)
-        read = self._files[key] = _CommittedFile(text, _lines(text or ""))
+        read = self._files[key] = _CommittedFile(text, git_lines(text or ""))
         self._size += len(text or "")
         while self._size > _CACHED_CHARACTERS and len(self._files) > 1:
             _, oldest = self._files.popitem(last=False)
@@ -115,16 +116,3 @@ def _below(path: Path, root: Path) -> PurePath | None:
         return path.relative_to(root)
     except ValueError:
         return None
-
-
-def _lines(text: str) -> list[str]:
-    """The lines of ``text`` as git counts them, at ``\\n`` only.
-
-    A history finding names the line its commit holds it on, so a lone ``\\r`` stays in its
-    line here, where ``split_lines`` would break it. The ``\\r`` of a ``\\r\\n`` is no part of
-    the line it ends; a final ``\\r`` with no ``\\n`` after it ends no line, and stays. As with
-    ``split_lines``, a line break at the end starts no empty line.
-    """
-    *ended, last = text.split("\n")
-    lines = [line.removesuffix("\r") for line in ended]
-    return [*lines, last] if last else lines

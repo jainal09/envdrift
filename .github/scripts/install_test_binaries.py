@@ -10,6 +10,11 @@ Works on Linux, macOS and Windows. Standalone (no ``envdrift`` import) so the
 production installer's own cross-platform behaviour is exercised by *its* tests,
 not entangled with the feature tests this enables.
 
+Each download is checked against the SHA-256 its release publishes, from the
+``<tool>_checksums_url`` (or per-platform ``<tool>_checksums_urls``) that
+``constants.json`` names, before anything reaches the bin directory (#932). A
+binary that does not match is not installed.
+
 Resilient by design: each tool installs independently and a failure is logged
 and skipped (it becomes a real finding — the test that needs it then skips for an
 honest "binary absent" reason) rather than aborting every other tool's install.
@@ -19,9 +24,11 @@ total failure but tolerates a partial one.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
+import re
 import stat
 import sys
 import tarfile
@@ -59,6 +66,49 @@ def _platform_key(urls: dict[str, str]) -> str:
 def _download(url: str, dest: Path) -> None:
     print(f"    GET {url}")
     urllib.request.urlretrieve(url, dest)
+
+
+def _fetch_text(url: str) -> str:
+    print(f"    GET {url}")
+    # The URL is an https template from constants.json, as for the downloads.
+    with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
+        return response.read().decode("utf-8")
+
+
+def _checksums_url(binary: str, key: str, version: str) -> str:
+    """The checksums file the release publishes for the tool's platform ``key`` build.
+
+    The keys envdrift's own installers read: ``<tool>_checksums_urls`` where a tool
+    publishes one file per platform (Infisical's macOS builds), else ``<tool>_checksums_url``.
+    """
+    template = (
+        CONST.get(f"{binary}_checksums_urls", {}).get(key) or CONST[f"{binary}_checksums_url"]
+    )
+    return template.format(version=version)
+
+
+def _expected_sha256(checksums: str, asset: str) -> str:
+    """The SHA-256 that ``sha256sum``-style ``checksums`` lines give for ``asset``.
+
+    Accepts ``digest  name``, ``digest *name`` and ``digest  ./dir/name``, as envdrift's own
+    ``parse_checksums`` does.
+    """
+    for line in checksums.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            continue
+        if parts[1].strip().lstrip("*").replace("\\", "/").rsplit("/", 1)[-1] == asset:
+            return parts[0].lower()
+    raise RuntimeError(f"its release publishes no checksum for {asset}")
+
+
+def _verify(path: Path, asset: str, checksums_url: str) -> None:
+    """Fail unless ``path`` has the SHA-256 that ``checksums_url`` gives for ``asset``."""
+    expected = _expected_sha256(_fetch_text(checksums_url), asset)
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != expected:
+        raise RuntimeError(f"checksum mismatch for {asset}: expected {expected}, got {actual}")
+    print(f"    sha256 {actual} verified")
 
 
 def _make_executable(path: Path) -> None:
@@ -114,23 +164,26 @@ def _install_tool(bindir: Path, binary: str, urls_key: str, version_key: str) ->
     url = urls[key].format(version=CONST[version_key])
     final_name = f"{binary}.exe" if IS_WIN else binary
     dest = bindir / final_name
-    archive = bindir / Path(url).name
+    asset = Path(url).name
+    # Downloaded beside the bin directory's binaries, under a name no test runs, and checked
+    # before any of it is installed: a raw binary went straight to its place on PATH.
+    download = bindir / f"_{asset}.download"
+    _download(url, download)
+    _verify(download, asset, _checksums_url(binary, key, CONST[version_key]))
 
     if url.endswith((".tar.gz", ".tgz")):
-        _download(url, archive)
         extract_dir = bindir / f"_{binary}_x"
-        with tarfile.open(archive) as tf:
+        with tarfile.open(download) as tf:
             _safe_extract_tar(tf, extract_dir)
         dest.write_bytes(_find_binary(extract_dir, binary).read_bytes())
     elif url.endswith(".zip"):
-        _download(url, archive)
         extract_dir = bindir / f"_{binary}_x"
-        with zipfile.ZipFile(archive) as zf:
+        with zipfile.ZipFile(download) as zf:
             _safe_extract_zip(zf, extract_dir)
         dest.write_bytes(_find_binary(extract_dir, binary).read_bytes())
     else:
         # Raw, single-file binary (e.g. sops, talisman).
-        _download(url, dest)
+        download.replace(dest)
 
     if not IS_WIN:
         _make_executable(dest)

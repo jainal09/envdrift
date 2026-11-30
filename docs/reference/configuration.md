@@ -35,6 +35,14 @@ non-zero instead of silently continuing with default settings. This covers:
   example `vault = "a string"`, a `[[vault.sync.mappings]]` entry missing
   `secret_name`/`folder_path`, or a non-string mapping value such as
   `folder_path = 456` or `env_file = 456`).
+- **A boolean setting that is not a TOML boolean** — every option of type `bool`
+  accepts only `true` or `false`, without quotes. A quoted `"false"` is a string,
+  and it used to be read as on: `ephemeral_keys = "false"` turned ephemeral mode
+  on. It is now refused, naming the setting:
+  `[vault.sync] ephemeral_keys must be a boolean (true or false), got 'false'`.
+  `[partial_encryption]` and `[guardian]` are checked by the commands that use
+  them (`push`, `pull-partial`, `pull`, `lock`, `guard`, `agent register`), so a
+  mistake there never stops a command that does not read them.
 
 Keys that envdrift does not consume produce a warning on **stderr** (stdout
 stays clean for `--json`/`--sarif`/`--format json` consumers), with a
@@ -380,7 +388,13 @@ ephemeral_keys = true  # Always fetch from vault
 
 Configuration for automatic git hook setup checks. When enabled, envdrift
 commands install or verify either direct git hooks or a `.pre-commit-config.yaml`
-entry.
+entry. `encrypt` (with or without `--check`), `decrypt`, `lock`, `pull` and `sync` set
+the hooks up, and exit 1 when they cannot. `lock --check` and `sync --verify`, which
+change nothing, write no hook and no config: they report a hook that is missing, or that
+envdrift's checks do not run in, as a warning, which does not change their exit code.
+A setting that is wrong (an unknown `method`, or `"precommit.yaml"` without
+`precommit_config`) is wrong in every checkout, so every command exits 1 on it, those
+two included.
 
 | Option | Type | Default | Description |
 |:-------|:-----|:--------|:------------|
@@ -398,6 +412,31 @@ method = "direct git hook"
 
 The installed pre-commit enforcement runs `envdrift guard --staged --native-only --ci`,
 so custom `[vault.sync].mappings.env_file` names are checked before commit.
+
+With `method = "direct git hook"`, envdrift puts its checks in the `pre-commit` and
+`pre-push` hooks of the repository (`.git/hooks`, or the `core.hooksPath` folder). In
+an existing hook they go right after the `#!` line, before the hook's own commands, so
+they run even when the hook ends in an `exec`, as the pre-commit framework's hook does.
+A block of envdrift checks further down the hook, where an older envdrift appended it,
+is moved up. The lines from `# >>> envdrift hook: pre-commit` to
+`# <<< envdrift hook: pre-commit` (and the `pre-push` pair) are envdrift's: when they
+are not the ones this envdrift writes (cut short, edited, or an older envdrift's, which
+has no guard step), envdrift replaces them, so keep your own commands outside them. A
+hook counts as installed only when the checks envdrift writes, all of them, come before
+every command in it: one that only mentions envdrift does not, nor one that has
+envdrift's begin and end lines around other lines. When the existing hook is not a shell
+script (a Python hook, say: `#!/usr/bin/env python3`, or `#!/usr/bin/env -S python3`), or
+its `#!` line gives the shell `-n` (or `-o noexec`), `-s` or `-c`, with which the shell runs
+none of the hook's commands (as with bash's `-D`, `--version` and its other options that
+print something and exit), envdrift adds nothing to it. The commands that set the hooks
+up exit 1 on such a hook: run that program from a shell hook, take that option out of the
+`#!` line, or use `method = "precommit.yaml"`. `lock --check` and `sync --verify` report
+it as a warning, and their exit code stays their verdict. For a `#!/usr/bin/env` line,
+envdrift reads env's options as env does, with their values (`-u NAME`, `-C DIR`, `-S`), so
+`#!/usr/bin/env -S -u bash python3` runs python3; a hook whose env has an option envdrift
+does not know is refused as well, since that option's value could be taken for the program.
+So is one whose `-S` string has quotes, a backslash, a `${NAME}` or a `#` comment, which env
+reads and envdrift does not: `#!/usr/bin/env -S -u "foo bash bar" python3` runs python3 too.
 
 ### [partial_encryption] — Partial Encryption Settings
 
@@ -433,13 +472,17 @@ secrets-only mode; omit it (or set `false`) for the default combine mode.
 |:-------|:-----|:--------|:------------|
 | `name` | `string` | **required** | Environment name |
 | `secrets_only` | `bool` | `false` | Enable secrets-only mode |
-| `secrets_dir` | `string` | **required** | Directory containing secret env files to encrypt/decrypt. Must be set and resolve to a directory; configs with `secrets_only = true` but no `secrets_dir` are rejected at load time. |
+| `secrets_dir` | `string` | **required** | Directory containing secret env files to encrypt/decrypt. Must be set and resolve to a directory; `push` and `pull-partial` refuse `secrets_only = true` without a `secrets_dir`. |
 | `pattern` | `string` | `".env*"` | Glob pattern applied inside `secrets_dir`. Non-recursive by default — use `**/.env*` for nested subdirectories. |
 
-Envdrift validates each environment entry at config-load time and raises a
-`ValueError` if required fields for the selected mode are missing (e.g.
-combine-mode entries without `clear_file`/`secret_file`/`combined_file`, or
-secrets-only entries without `secrets_dir`).
+Each environment entry is checked by the commands that use it (`push` and
+`pull-partial` check every field before they start), not when the config
+loads, so a mistake here never stops an unrelated command. A missing field
+for the selected mode is an error (e.g. combine-mode entries without
+`clear_file`/`secret_file`/`combined_file`, or secrets-only entries without
+`secrets_dir`), and so are `enabled` and `secrets_only` values that are not
+`true` or `false`: `pull` and `lock` refuse those before they process any
+environment.
 
 ```toml
 # Combine mode — merges .clear + encrypted .secret into a single output file

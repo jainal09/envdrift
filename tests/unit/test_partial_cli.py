@@ -746,7 +746,7 @@ def _patch_sync_command_seams(monkeypatch, tmp_path: Path, partial_config):
     )
     monkeypatch.setattr(
         "envdrift.integrations.hook_check.ensure_git_hook_setup",
-        lambda config_file=None: [],
+        lambda **_kwargs: [],
     )
     backend = SimpleNamespace(
         name="dotenvx",

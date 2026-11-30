@@ -379,3 +379,95 @@ class TestEnsureGitignoreGlob:
         assert message.startswith(
             "envdrift cannot make sure git ignores .env.keys.backup.1: git check-ignore exited 128"
         ), message
+
+
+def _symlink(link: Path, target: Path) -> None:
+    """``link``, a symlink to ``target``; the test is skipped where none can be made."""
+    if sys.platform == "win32":
+        pytest.skip("making a symlink needs privileges on Windows")
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+class TestSymlinks:
+    """`git add` stages a symlink as a link, and the file it points to as a file of its own.
+
+    By default a symlink stands for the file it points to, which holds the bytes. With
+    ``follow_symlinks=False`` the helpers take the link itself, the path `git add .`
+    stages for it, which the encrypt and lock key checks need as well.
+    """
+
+    def test_by_default_the_file_a_symlink_points_to_gets_the_entry(self, tmp_path: Path):
+        repo = _repo(tmp_path / "repo")
+        (repo / "keys").mkdir()
+        (repo / "keys" / ".env.keys").write_text("DOTENV_PRIVATE_KEY=k\n", encoding="utf-8")
+        _symlink(repo / ".env.keys", Path("keys") / ".env.keys")
+
+        assert ensure_gitignore_entries([repo / ".env.keys"]) == ["keys/.env.keys"]
+        assert unignored_paths([repo / ".env.keys"]) == []
+        assert ".env.keys" in _untracked(repo)  # the link: what the next test is about
+
+    def test_without_following_the_link_itself_gets_the_entry(self, tmp_path: Path):
+        """The link's entry goes in the link's repository, whatever it points to."""
+        repo = _repo(tmp_path / "repo")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=k\n", encoding="utf-8")
+        link = repo / ".env.keys"
+        _symlink(link, shared / ".env.keys")
+
+        # Followed, the key file is outside every repository: no entry, nothing listed.
+        assert ensure_gitignore_entries([link]) == []
+        assert unignored_paths([link]) == []
+        assert ".env.keys" in _untracked(repo)
+
+        assert ensure_gitignore_entries([link], follow_symlinks=False) == [".env.keys"]
+        assert unignored_paths([link], follow_symlinks=False) == []
+        assert ".env.keys" not in _untracked(repo)
+        assert link.is_symlink()
+
+    def test_a_link_a_rule_re_includes_is_listed_as_the_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        repo = _repo(tmp_path / "repo")
+        (repo / "config").mkdir()
+        (repo / "config" / ".gitignore").write_text("!.env.keys\n", encoding="utf-8")
+        (repo / "real.keys").write_text("DOTENV_PRIVATE_KEY=k\n", encoding="utf-8")
+        link = repo / "config" / ".env.keys"
+        _symlink(link, Path("..") / "real.keys")
+        monkeypatch.chdir(repo)
+
+        assert ensure_gitignore_entries([link], follow_symlinks=False) == ["config/.env.keys"]
+        assert unignored_paths([link], follow_symlinks=False) == [("config/.env.keys", None)]
+        assert unignored_paths([link]) == [("real.keys", None)]  # its own entry not written
+
+    def test_git_tracks_asks_about_the_link_without_following_it(self, tmp_path: Path):
+        from envdrift.utils.git import git_tracks
+
+        repo = _repo(tmp_path / "repo")
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=k\n", encoding="utf-8")
+        link = repo / ".env.keys"
+        _symlink(link, shared / ".env.keys")
+        _git(repo, "add", ".env.keys")
+        _git(repo, "commit", "-q", "-m", "link")
+
+        assert git_tracks(link, follow_symlinks=False) is True
+        assert git_tracks(link) is False  # the file it points to is in no repository
+
+    def test_a_path_with_no_name_of_its_own_is_resolved_whole(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``..`` keeps no name: as the link's name it would stay in the path unresolved."""
+        from envdrift.utils.git import _staged
+
+        (tmp_path / "a").mkdir()
+        monkeypatch.chdir(tmp_path / "a")
+
+        assert _staged(Path("..")) == tmp_path.resolve()
+        assert _staged(Path()) == (tmp_path / "a").resolve()
+        assert _staged(Path("b.keys")) == (tmp_path / "a").resolve() / "b.keys"

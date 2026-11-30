@@ -44,6 +44,7 @@ from envdrift.config import (
     ConfigNotFoundError,
     EnvdriftConfig,
     load_config,
+    partial_encryption_enabled,
 )
 from envdrift.config import (
     GuardConfig as GuardFileConfig,
@@ -757,7 +758,13 @@ def _collect_policy_file_lists(
     allowed_clear_files: list[str] = []
     combined_files: list[str] = []
     mapped_env_files: list[str] = []
-    if file_config.partial_encryption.enabled:
+    try:
+        partial_enabled = partial_encryption_enabled(file_config.partial_encryption)
+    except ValueError as e:
+        # A quoted boolean (enabled = "false") is refused where it is read (#945).
+        _emit_error(json_output, sarif, f"Invalid config: {e}")
+        raise typer.Exit(code=EXIT_OPERATIONAL_ERROR) from e
+    if partial_enabled:
         for env in file_config.partial_encryption.environments:
             if env.clear_file:
                 allowed_clear_files.append(env.clear_file)

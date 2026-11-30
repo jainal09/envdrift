@@ -454,6 +454,9 @@ class TestLockAllPartialLifecycle:
             tmp_path, "partial/.env.production.secret", ["API_KEY=oldvalue1"]
         )
         assert self._git(["init", "-q"], tmp_path).returncode == 0
+        # The private keys stay out of the repo, as in a real project: lock fails
+        # closed on a keys file git tracks (#1091).
+        (tmp_path / ".gitignore").write_text(".env.keys\n", encoding="utf-8")
         assert self._git(["add", "-A"], tmp_path).returncode == 0
         assert self._git(["commit", "-qm", "init"], tmp_path).returncode == 0
         return tmp_path, secret_file

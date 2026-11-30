@@ -76,7 +76,33 @@ exit code (dotenvx can exit `0` without encrypting):
   reads it.
 - **Gitignores the key file on failure too.** `.env.keys` is added to `.gitignore`
   after a run that fails its outcome check as well, since dotenvx may already have
-  written a new private key to it.
+  written a new private key to it. A `.gitignore` that is not UTF-8 (a Latin-1 comment,
+  say), which git reads without complaint, is extended as it is, byte for byte. When
+  `.gitignore` cannot be read or written, `encrypt` exits 1 either way, and the key may be
+  on disk by then, so add it to `.gitignore` yourself. After a failed encryption, the
+  encryption's error is followed by the warning
+  `Could not add .env.keys to .gitignore (<why>): do not commit it.` After a successful
+  one, the error is `` Could not add <dir>/.env.keys to .gitignore (<why>), so `git add .`
+  would stage the private key it holds ``.
+- **Checks that git really ignores the key file.** A `.gitignore` entry has no effect on
+  a file git already tracks, nor on one that a later `!` rule re-includes (in a deeper
+  `.gitignore`, say). So after the entry is written, git is asked whether it ignores
+  `.env.keys`. When it does not, or cannot say, `encrypt` exits 1 even though the file
+  was encrypted: for a committed `.env.keys` the error says to run
+  `git rm --cached -- .env.keys`, commit that, and rotate the keys its history holds;
+  for a `!` rule it says to remove or narrow that rule. For a key file in another folder,
+  the command runs git there, where git finds the repository that tracks the file:
+  `git -C services/api rm --cached -- .env.keys` for one in a submodule, say, which the
+  superproject's git cannot untrack.
+- **Keeps a symlinked key file out of git, link and target.** `git add .` stages a
+  `.env.keys` that is a symlink as the link itself, and the file it points to as a file of
+  its own when that is in a repository. Each gets its `.gitignore` entry and the check, in
+  the repository that would stage it: only the target used to, so the link was staged
+  without a word. A committed link fails the check too, as a clone without the target has
+  a broken link, and dotenvx writes the next private key in its place, where
+  `git commit -a` commits it; its `git rm --cached` runs in the link's folder and names
+  the link. When the target is the file git tracks, the error names it and says where to
+  run `git rm --cached`, `git -C keys rm --cached -- .env.keys` say.
 - **Refuses a value dotenvx would cut at a `#`.** dotenvx ends an unquoted value at its
   first `#` and keeps the rest of the line as a comment, while python-dotenv (and so
   envdrift) starts a comment only at a `#` after whitespace. `DB_PASSWORD=hunter2#Spring2024!`
@@ -136,6 +162,11 @@ exit code (dotenvx can exit `0` without encrypting):
   when the file's own header is also there. On its own it still holds the public key the
   file's values were encrypted with, so `.env.staging` renamed to `.env.production` keeps
   encrypting with its key instead of getting a second one.
+- **Encrypts the file a symlink points to.** An env file that is a symlink stays a link,
+  and its target is encrypted, whatever its line endings. Before dotenvx runs, envdrift
+  writes the file with CRLF or CR endings turned into LF. That write, and the put-back
+  after a failed run, replaced the link with a regular file: dotenvx encrypted the copy,
+  and the target, the file git tracks, kept its plaintext behind an `[OK] Encrypted`.
 
 Multiple env files can be passed in one invocation. With `--check`, each secret
 store gets its own report, plaintext companions are skipped, and the exit code is 1
