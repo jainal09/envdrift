@@ -403,6 +403,36 @@ def test_a_mark_dot_git_index_had_before_the_commit_is_called_applied(
 
 
 @pytest.mark.parametrize("kind", ["-a", "aborted -a"])
+def test_a_mark_on_a_file_also_marked_assume_unchanged_is_called_applied(
+    tmp_path: Path, kind: str
+) -> None:
+    """``.git/index`` marks the secret file skip-worktree and assume-unchanged before the commit.
+
+    ``git ls-files -v`` tags such a file ``s``, not ``S``, so a check of the mark with it
+    finds none. The docs and envdrift check it with ``git ls-files -t``, which tags it ``S``
+    whatever that bit is (CodeRabbit, PR #1107).
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    secret = "config/.env.secret"
+    # One update-index sets one of the two marks, so each gets its own.
+    _git(repo, "update-index", "--skip-worktree", "--", secret)
+    _git(repo, "update-index", "--assume-unchanged", "--", secret)
+    (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
+    tags = {
+        option: _git(repo, "ls-files", option, "--", secret).split()[0] for option in ["-v", "-t"]
+    }
+    assert tags == {"-v": "s", "-t": "S"}
+
+    commit = _commit_with_a_marking_hook(repo, kind)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == (1 if kind.startswith("aborted") else 0), hook_output
+    assert "MARKED=True" in hook_output, hook_output
+    assert _git(repo, "ls-files", "-t", "--", secret).split()[0] == "S"
+    assert secret not in _git(repo, "add", "--dry-run", "-A")
+
+
+@pytest.mark.parametrize("kind", ["-a", "aborted -a"])
 def test_a_mark_an_index_of_the_users_own_had_before_git_commit_a_is_called_applied(
     tmp_path: Path, kind: str
 ) -> None:
