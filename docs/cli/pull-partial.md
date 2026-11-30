@@ -154,8 +154,9 @@ with the reason:
   keeps, run `pull-partial` outside the commit, with the same `GIT_INDEX_FILE` when the
   commit had one: `GIT_INDEX_FILE=<index> envdrift pull-partial`. Without it,
   `pull-partial` marks `.git/index`, and `<index>` stays unmarked, so a `git add` that
-  uses it can stage the file. `git ls-files -v -- <file>`, run with that same
-  `GIT_INDEX_FILE`, shows `S` when the file is marked there and `H` when it is not.
+  uses it can stage the file. `git ls-files -t -- <file>`, run with that same
+  `GIT_INDEX_FILE`, shows `S` when the file is marked there and `H` when it is not
+  (`-v` shows them in lowercase for a file also marked assume-unchanged).
   A plain `git commit` gives its hooks the index it keeps itself, whose mark lasts.
 
 ```text

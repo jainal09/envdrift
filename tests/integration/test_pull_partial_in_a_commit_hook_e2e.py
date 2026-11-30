@@ -193,5 +193,5 @@ def test_pull_partial_in_a_partial_commits_hook_with_an_index_of_the_users_own(
     # the commit used, marks the file in that index, so `git add` with it leaves the file.
     pulled = _run(["envdrift", "pull-partial"], git_repo, own)
     assert pulled.returncode == 0, pulled.stdout + pulled.stderr
-    assert _git(git_repo, own, "ls-files", "-v", "--", _SECRET).stdout.split()[0] == "S"
+    assert _git(git_repo, own, "ls-files", "-t", "--", _SECRET).stdout.split()[0] == "S"
     assert _SECRET not in _git(git_repo, own, "add", "--dry-run", "-A").stdout
