@@ -34,7 +34,7 @@ from envdrift.output.rich import (
     print_warning,
 )
 from envdrift.utils.git import ensure_gitignore_entries
-from envdrift.utils.shell import path_word, shell_word
+from envdrift.utils.shell import expansion_note, path_word, shell_word
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
 if TYPE_CHECKING:
@@ -319,12 +319,13 @@ def _refuse_cross_backend_encryption(
         if not foreign:
             continue
         report_backend = foreign[0]
+        word = path_word(env_file)
         print_error(
             f"{env_file} is already encrypted with {report_backend}, but the "
             f"{backend.value} backend was selected. Double-encrypting would nest "
             f"ciphertexts and break decryption. Decrypt it first with "
-            f"`envdrift decrypt {path_word(env_file)} --backend {report_backend}` or re-run with "
-            f"`--backend {report_backend}`."
+            f"`envdrift decrypt {word} --backend {report_backend}` or re-run with "
+            f"`--backend {report_backend}`." + expansion_note(word)
         )
         raise typer.Exit(code=1)
 
@@ -922,6 +923,10 @@ def _verify_decryption_with_vault(
                 console.print(
                     Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {file_word}")
                 )
+                # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
+                note = expansion_note(file_word, sync_cmd)
+                if note:
+                    console.print(Text(f"  Note:{note}"))
                 return False
 
     except SecretNotFoundError:

@@ -5,17 +5,28 @@ A long commented default broke right after the ``# ``, so pasted into ``.env`` t
 optional default was a live assignment with its value cut short. Rich also read ``[...]``
 in a default or a description as markup. A default or a description spanning lines left
 its later lines uncommented, so they were live too (#1010).
+
+The template writes each variable under the name its field binds to (#951), but wrote that
+name bare. python-dotenv reads a key with whitespace, ``=`` or ``#`` in it only in single
+quotes: ``MY KEY=`` bound nothing, and ``A=B=`` bound ``A``. A name no spelling holds got a
+line that bound nothing too (#951 review).
 """
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
+from pydantic import Field, create_model
+from pydantic_settings import BaseSettings
 from typer.testing import CliRunner
 
 from envdrift.cli import app
 from envdrift.core.parser import EnvParser
+from envdrift.core.schema import SchemaLoader
+from envdrift.core.validator import Validator
 
 runner = CliRunner()
 
@@ -66,3 +77,161 @@ def test_the_template_is_printed_whole_and_literal(
     assert {k: v.value for k, v in EnvParser().parse_string(template).variables.items()} == {
         "DATABASE_URL": ""
     }
+
+
+QUOTED_SETTINGS = """\
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    spaced: str = Field(alias="MY KEY")
+    hashed: str = Field(alias="A#B")
+    equals: str = Field(alias="A=B")
+    secret: str = Field(alias="MY SECRET", json_schema_extra={"sensitive": True})
+    chosen: str = Field(validation_alias=AliasChoices("IT'S ME", "ITS_ME"))
+    optional: str = Field(default="dflt", alias="OPT KEY")
+"""
+
+
+def fill_in(template: str) -> str:
+    """The template as its user fills it in: a value after each ``=``, the default uncommented."""
+    lines = []
+    for line in template.splitlines():
+        if line.startswith("# ") and line.endswith("=dflt"):
+            line = line.removeprefix("# ").removesuffix("dflt") + "mine"
+        elif not line.startswith("#") and line.endswith("="):
+            line += "filled"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def template_for(settings: type[BaseSettings]) -> str:
+    """The real template for ``settings`` when its .env file is empty."""
+    schema = SchemaLoader().extract_metadata(settings)
+    validator = Validator()
+    missing = validator.validate(EnvParser().parse_string(""), schema, check_encryption=False)
+    return validator.generate_fix_template(missing, schema)
+
+
+def test_a_filled_template_binds_a_name_dotenv_reads_only_in_quotes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "fix_quoted_951.py").write_text(QUOTED_SETTINGS, encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+
+    result = runner.invoke(
+        app, ["validate", ".env", "--schema", "fix_quoted_951:Settings", "--fix"]
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = template_of(result.output).splitlines()
+    assert "'MY KEY'=" in lines
+    assert "'MY SECRET'=\"encrypted:YOUR_VALUE_HERE\"" in lines
+    assert "ITS_ME=" in lines  # the first choice cannot be written, the second binds
+    assert "# 'OPT KEY'=dflt" in lines
+    env_file.write_text(fill_in(template_of(result.output)), encoding="utf-8")
+    # python-dotenv reads each name, and no other: written bare, ``A=B=filled`` set ``A``.
+    assert dotenv_values(env_file) == {
+        "A=B": "filled",
+        "A#B": "filled",
+        "ITS_ME": "filled",
+        "MY SECRET": "encrypted:YOUR_VALUE_HERE",
+        "MY KEY": "filled",
+        "OPT KEY": "mine",
+    }
+    # The app, loading the file through pydantic-settings' dotenv source, gets every value.
+    settings = SchemaLoader().load("fix_quoted_951:Settings", tmp_path)
+    assert settings(_env_file=env_file).model_dump() == {
+        "spaced": "filled",
+        "hashed": "filled",
+        "equals": "filled",
+        "secret": "encrypted:YOUR_VALUE_HERE",
+        "chosen": "filled",
+        "optional": "mine",
+    }
+    check = runner.invoke(app, ["validate", ".env", "--schema", "fix_quoted_951:Settings", "--ci"])
+    assert check.exit_code == 0, check.output
+
+
+# Names python-dotenv reads only in single quotes, and a bare one that is not an identifier.
+WRITABLE_NAMES = [
+    "MY KEY",
+    "A#B",
+    "A=B",
+    "#LEADING_HASH",
+    'A"B',
+    "TAB\tKEY",
+    "NBSP\u00a0KEY",
+    " PADDED ",
+    "export X",
+    "O'BRIEN",
+    "LINE\nBREAK",
+]
+
+
+@pytest.mark.parametrize("name", WRITABLE_NAMES)
+def test_a_filled_template_line_binds_its_name_in_every_reader(tmp_path: Path, name: str) -> None:
+    settings = create_model("Settings", __base__=BaseSettings, value=(str, Field(alias=name)))
+    env_file = tmp_path / ".env"
+
+    env_file.write_text(fill_in(template_for(settings)), encoding="utf-8")
+
+    assert dotenv_values(env_file) == {name: "filled"}
+    variables = EnvParser().parse(env_file, lenient=True).variables
+    assert {key: var.value for key, var in variables.items()} == {name: "filled"}
+    assert settings(_env_file=env_file).model_dump() == {"value": "filled"}
+
+
+# A ``'`` with whitespace, ``=`` or ``#``, a leading ``'``, and a carriage return, which
+# reading the file turns into a newline: no .env line sets these names.
+UNWRITABLE_NAMES = ["O'B RIEN", "A'=B", "'LEADING_QUOTE", "CR\rKEY"]
+
+
+@pytest.mark.parametrize("name", UNWRITABLE_NAMES)
+def test_a_name_no_env_line_holds_gets_a_comment_and_no_line(name: str) -> None:
+    settings = create_model("Settings", __base__=BaseSettings, value=(str, Field(alias=name)))
+
+    template = template_for(settings)
+
+    assert (
+        f"# value is not in this template: python-dotenv cannot read {name!r} as a .env key"
+        in template.splitlines()
+    )
+    # Pasted into a file, the template sets nothing, and nothing in it fails to parse.
+    assert dotenv_values(stream=io.StringIO(template)) == {}
+    parsed = EnvParser().parse_string(template, lenient=True)
+    assert (parsed.variables, parsed.unparsed_lines) == ({}, [])
+
+
+def test_a_commented_line_stays_a_comment_for_a_name_that_spans_lines() -> None:
+    """A quoted key can span lines: ``# 'LINE`` left ``BREAK'=`` live after it."""
+    settings = create_model(
+        "Settings",
+        __base__=BaseSettings,
+        value=(str | None, Field(default=None, alias="LINE\nBREAK")),
+    )
+
+    template = template_for(settings)
+
+    assert dotenv_values(stream=io.StringIO(template)) == {}
+    parsed = EnvParser().parse_string(template, lenient=True)
+    assert (parsed.variables, parsed.unparsed_lines) == ({}, [])
+    # Uncommented, its lines bind the name.
+    uncommented = "\n".join(line.removeprefix("# ") for line in template.splitlines()[1:])
+    assert dotenv_values(stream=io.StringIO(uncommented)) == {"LINE\nBREAK": ""}
+
+
+def test_an_optional_field_no_env_line_holds_gets_the_comment_too() -> None:
+    settings = create_model(
+        "Settings", __base__=BaseSettings, value=(str, Field(default="dflt", alias="O'B RIEN"))
+    )
+
+    template = template_for(settings)
+
+    assert template.splitlines()[:2] == [
+        "# Missing optional variables (have defaults):",
+        '# value is not in this template: python-dotenv cannot read "O\'B RIEN" as a .env key',
+    ]

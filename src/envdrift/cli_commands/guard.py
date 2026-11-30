@@ -64,7 +64,7 @@ from envdrift.scanner.output import (
     format_sarif_error,
 )
 from envdrift.utils.git import without_git_location
-from envdrift.utils.shell import path_word, shell_word
+from envdrift.utils.shell import expansion_note, path_word, renamed_note, shell_word
 from envdrift.utils.text import strip_ansi, styled_text
 
 if TYPE_CHECKING:
@@ -339,7 +339,8 @@ def _remap_finding_paths(
     directory is deleted right after the scan. Scanner warnings are rewritten
     for the same reason: the native scanner names a file too big to scan in one.
     A command names the path as one shell word, which is renamed first, to the
-    display path's word, so the command still runs as printed (#1000).
+    display path's word, so the command still runs as printed (#1000), and the note
+    that ends the description is the one the display path's word needs (``renamed_note``).
     """
 
     renames = _mirror_renames(display_paths)
@@ -354,7 +355,10 @@ def _remap_finding_paths(
             return finding
         description = finding.description
         for mirror_str in (str(finding.file_path), str(resolved)):
-            description = description.replace(path_word(mirror_str), path_word(display))
+            mirror_word, display_word = path_word(mirror_str), path_word(display)
+            if mirror_word in description:
+                description = description.replace(mirror_word, display_word)
+                description = renamed_note(description, mirror_word, display_word)
             description = description.replace(mirror_str, str(display))
         return dataclasses.replace(finding, file_path=display, description=description)
 
@@ -560,7 +564,7 @@ def _collect_pr_base_targets(pr_base: str, json_output: bool, sarif: bool) -> li
                 json_output,
                 sarif,
                 f"--pr-base '{pr_base}' could not be diffed against: {reason.rstrip('.')}. "
-                f"Fetch or fix the base ref (e.g. `{fetch}`).",
+                f"Fetch or fix the base ref (e.g. `{fetch}`)." + expansion_note(fetch),
             )
             # An unresolvable base ref is an operational failure, not a
             # critical finding: exit 6, never 1 (#526 contract).

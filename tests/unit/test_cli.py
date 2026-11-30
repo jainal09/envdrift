@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import keyword
+import os
 import re
 import shlex
 import shutil
@@ -26,6 +27,7 @@ from envdrift.cli_commands.encryption import (
 from envdrift.encryption import EncryptionProvider
 from envdrift.encryption.base import EncryptionBackendError, EncryptionResult
 from envdrift.integrations.dotenvx import DotenvxError
+from envdrift.utils.shell import path_word
 from envdrift.vault import SecretValue, VaultError
 from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
 
@@ -2216,12 +2218,24 @@ class TestVaultVerification:
         joined = " ".join(printed)
         expected_sync_cmd = "envdrift sync --force"
         if config_path:
-            expected_sync_cmd += f" -c {shlex.quote(str(config_path))}"
+            # Quoted for this platform's shell, as envdrift quotes it (#1000): POSIX single
+            # quotes, or the double quotes cmd.exe and PowerShell read on Windows.
+            expected_sync_cmd += f" -c {path_word(config_path)}"
         expected_sync_cmd += f" -p {provider}{expected_extra_options}"
         assert "git restore" in joined
         assert str(env_file) in joined
         assert expected_sync_cmd in joined
         assert "-c pair.txt" not in joined
+        if config_path:
+            # Read back as this platform's shell reads it, the word is the config path whole:
+            # shlex on POSIX; on Windows a double-quoted word, whose backslashes are separators.
+            sync_line = next(p for p in printed if "Restore vault key locally:" in p)
+            command = sync_line.split("locally:", 1)[1]
+            if os.name == "nt":
+                args = [arg.strip('"') for arg in shlex.split(command, posix=False)]
+            else:
+                args = shlex.split(command)
+            assert args[args.index("-c") + 1] == str(config_path), sync_line
 
     def test_verify_vault_gcp_passes_project_id(self, monkeypatch, tmp_path: Path):
         """GCP provider should pass project_id through to the vault client."""

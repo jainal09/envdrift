@@ -217,7 +217,19 @@ DATABASE_URL=
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
 `env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
-`AliasChoices`).
+`AliasChoices` that a `.env` file can hold).
+
+python-dotenv reads a key that holds whitespace, `=` or `#` only in single quotes, so
+such a name is written in them: `'MY KEY'=` for `alias="MY KEY"`. Written bare,
+`MY KEY=` would bind nothing and `A=B=` would set a variable `A`. Single quotes cannot
+hold a `'`, so no `.env` line sets a name that has one and needs the quotes, such as
+`O'B RIEN`. Nor can one set a name that starts with `'` or holds a carriage return.
+For a field that binds only such names, the template prints a comment saying so, never a
+line that binds nothing:
+
+```text
+# obrien is not in this template: python-dotenv cannot read "O'B RIEN" as a .env key
+```
 
 The template is printed exactly as built: a long line is never broken at the terminal
 width, and square brackets in a default or a description are printed as written. An

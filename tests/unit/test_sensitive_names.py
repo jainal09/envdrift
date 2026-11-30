@@ -20,7 +20,8 @@ from envdrift.core.validator import Validator
 
 runner = CliRunner()
 
-# Bare words, and the words at the end of a longer name, in any case.
+# Bare words, and the words at the end of a longer name, in any case. Every word is here,
+# bare and after an underscore: the words share one pattern.
 SENSITIVE_NAMES = [
     "PASSWORD",
     "SECRET",
@@ -28,14 +29,36 @@ SENSITIVE_NAMES = [
     "PIN",
     "PASSCODE",
     "PASSPHRASE",
+    "KEY",
+    "PASS",
+    "DSN",
+    "CREDENTIAL",
     "ATM_PIN",
     "DOOR_PASSCODE",
     "WIFI_PASSPHRASE",
+    "API_KEY",
+    "DB_PASS",
+    "STRIPE_SECRET",
+    "GITHUB_TOKEN",
+    "SENTRY_DSN",
+    "GCP_CREDENTIALS_FILE",
     "password",
     "Db_Password",
 ]
 # The word inside a longer word is not the word.
-PLAIN_NAMES = ["PASSWORDLESS", "SECRETARY", "TOKENIZER", "SPIN", "PINNED", "HOST", "PORT"]
+PLAIN_NAMES = [
+    "PASSWORDLESS",
+    "SECRETARY",
+    "TOKENIZER",
+    "SPIN",
+    "PINNED",
+    "MONKEY",
+    "PASSPORT",
+    "DSNS",
+    "TOKEN_COUNT",
+    "HOST",
+    "PORT",
+]
 
 
 def _flat(text: str) -> str:

@@ -540,7 +540,9 @@ def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, wo
         ("prod secrets.env", False),
     ],
 )
-def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(name: str, warned: bool):
+def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(
+    monkeypatch, name: str, warned: bool
+):
     """Double quotes keep ``&`` in one word, but not ``%NAME%`` from cmd.exe or ``$NAME`` from
     PowerShell, and no quoting keeps them from both.
 
@@ -549,25 +551,21 @@ def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(name: st
     """
     import shlex
 
-    from envdrift.core.partial_encryption import _expansion_note
-    from envdrift.utils.shell import windows_word
+    from envdrift.utils import shell
 
-    note = _expansion_note(windows_word(name), windows=True)
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    note = shell.expansion_note(shell.windows_word(name))
     assert ("can change even in double quotes" in note) is warned, note
-    assert _expansion_note(shlex.quote(name), windows=False) == ""
+    monkeypatch.setattr(shell, "_WINDOWS", False)
+    assert shell.expansion_note(shlex.quote(name)) == ""
 
 
 def test_the_recovery_advice_warns_about_a_name_a_windows_shell_changes(monkeypatch, tmp_path):
     """Both kinds of recovery advice carry the warning when a command names such a file."""
-    import functools
-
     from envdrift.core import partial_encryption
+    from envdrift.utils import shell
 
-    monkeypatch.setattr(
-        partial_encryption,
-        "_expansion_note",
-        functools.partial(partial_encryption._expansion_note, windows=True),
-    )
+    monkeypatch.setattr(shell, "_WINDOWS", True)
     error = partial_encryption.PartialEncryptionError
 
     sops_advice = " ".join(str(error.still_encrypted(Path("a$HOME.env"), "SOPS", "")).split())

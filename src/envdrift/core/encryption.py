@@ -19,7 +19,7 @@ from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
 from envdrift.integrations.dotenvx_keys import colon_assignments, comment_cut_names
-from envdrift.utils.shell import path_word
+from envdrift.utils.shell import expansion_note, path_word
 
 if TYPE_CHECKING:
     pass
@@ -32,6 +32,12 @@ DOTENVX_PUBLIC_KEY_PREFIX = "DOTENV_PUBLIC_KEY"
 
 # Decides what is ciphertext in a ``KEY: value`` line, as it does for ``KEY=value``.
 _PARSER = EnvParser()
+
+# The words that make a variable name sensitive when it is one, or ends in one after an
+# underscore (#970), as the alternatives of one regex group.
+_SENSITIVE_WORDS = "|".join(
+    ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASS", "PASSCODE", "PASSPHRASE", "PIN", "DSN")
+)
 
 
 def is_dotenvx_public_key_var(var_name: str) -> bool:
@@ -110,6 +116,17 @@ class _SchemaSensitiveNames:
         if not isinstance(name, str):
             return False
         return name in self._field_names or self._lookup_key(name) in self._env_names
+
+
+def _schema_sensitive_names(schema: SchemaMetadata | None) -> Container[str]:
+    """The names that bind ``schema``'s sensitive fields: an empty set when it marks none.
+
+    Without a schema, or with one that marks no field sensitive, the schema makes no name
+    sensitive, and a set says so without a Python call for every variable checked.
+    """
+    if schema is None or not schema.sensitive_fields:
+        return frozenset()
+    return _SchemaSensitiveNames(schema)
 
 
 @dataclass
@@ -208,21 +225,16 @@ class EncryptionDetector:
     # Variable names that suggest sensitive content: a name that is a sensitive word, or
     # ends in one after an underscore, so ``PASSWORD`` and ``DB_PASSWORD`` match and
     # ``PASSWORDLESS`` does not (#970). ``Validator`` uses this same list, so
-    # ``encrypt --check``, ``init`` and ``validate`` judge a name alike.
+    # ``encrypt --check``, ``init`` and ``validate`` judge a name alike. The words share one
+    # pattern, so a name is one call and one pass, not one of each for every word. A pattern
+    # is the word or ``.*_`` and it, not an optional ``(?:.*_)?`` before it, which the regex
+    # engine runs on its slow path.
     SENSITIVE_NAME_PATTERNS = [
-        re.compile(r"(?:.*_)?KEY$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?SECRET$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?TOKEN$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?PASSWORD$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?PASS$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?PASSCODE$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?PASSPHRASE$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?PIN$", re.IGNORECASE),
-        re.compile(r"(?:.*_)?CREDENTIAL.*", re.IGNORECASE),
+        re.compile(rf"(?:{_SENSITIVE_WORDS}|.*_(?:{_SENSITIVE_WORDS}))$", re.IGNORECASE),
+        re.compile(r"(?:CREDENTIAL|.*_CREDENTIAL).*", re.IGNORECASE),
         re.compile(r"^JWT_.*", re.IGNORECASE),
         re.compile(r"^AUTH_.*", re.IGNORECASE),
         re.compile(r"^PRIVATE_.*", re.IGNORECASE),
-        re.compile(r"(?:.*_)?DSN$", re.IGNORECASE),
     ]
 
     def analyze(
@@ -251,7 +263,7 @@ class EncryptionDetector:
         report = EncryptionReport(path=env_file.path)
 
         # The names that bind the schema's sensitive fields, as pydantic-settings binds them
-        schema_sensitive = _SchemaSensitiveNames(schema)
+        schema_sensitive = _schema_sensitive_names(schema)
 
         assignments = env_file.variables.values()
         if include_overridden_assignments and env_file.assignments:
@@ -327,7 +339,7 @@ class EncryptionDetector:
         check called a file fully encrypted while a secret written that way stayed plaintext.
         It counts as any plaintext value does, and a warning says how to write it instead.
         """
-        schema_sensitive = _SchemaSensitiveNames(schema)
+        schema_sensitive = _schema_sensitive_names(schema)
         for name, value, cut in _colon_variables(text):
             if not value:
                 report.empty_vars.add(name)
@@ -665,6 +677,10 @@ class EncryptionDetector:
                 recommendations.append(f"Run: envdrift encrypt --backend sops {word}")
             else:
                 recommendations.append(f"Run: envdrift encrypt {word}")
+            # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
+            note = expansion_note(word)
+            if note:
+                recommendations.append(f"Note:{note}")
 
         if not report.is_fully_encrypted and report.encrypted_vars:
             recommendations.append(

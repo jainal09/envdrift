@@ -143,6 +143,35 @@ def _comment_lines(text: str) -> list[str]:
     return [f"# {line}" for line in _LINE_ENDS.split(text)]
 
 
+def _dotenv_key(name: str) -> str | None:
+    """``name`` written as a .env key that python-dotenv reads back as ``name``, or None.
+
+    python-dotenv reads a key bare up to whitespace, ``=`` or ``#``, or, when it starts with
+    a ``'``, in single quotes that have no escapes. Written bare, ``MY KEY=`` bound nothing
+    and ``A=B=`` bound ``A`` (#951 review). No spelling holds an empty name, a leading
+    ``'``, a ``'`` in a name that needs the quotes, or a carriage return, which reading the
+    file turns into a newline.
+    """
+    if EnvParser.UNQUOTED_KEY_PATTERN.fullmatch(name) and not name.startswith("'"):
+        return name
+    if name and "'" not in name and "\r" not in name:
+        return f"'{name}'"
+    return None
+
+
+def _first_dotenv_key(names: tuple[str, ...]) -> str | None:
+    """The first of a field's binding names that a .env file can hold, written as its key."""
+    return next((key for name in names if (key := _dotenv_key(name)) is not None), None)
+
+
+def _no_key_note(var_name: str, names: tuple[str, ...]) -> list[str]:
+    """Why the template sets ``var_name`` nowhere: no .env key reads back as a name it binds."""
+    spelled = " or ".join(repr(name) for name in names)
+    return _comment_lines(
+        f"{var_name} is not in this template: python-dotenv cannot read {spelled} as a .env key"
+    )
+
+
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
     """Warn that the app may not see the first key of a BOM-saved file.
 
@@ -769,10 +798,13 @@ class Validator:
         Returns:
             template (str): A newline-separated .env template. Required sensitive fields use the placeholder
             `encrypted:YOUR_VALUE_HERE`; optional fields include commented defaults when available.
-            Each variable is written under the first name its field binds to: its alias, or its
-            name after the `env_prefix`. The field's own name bound nothing under either (#951).
-            Each line of a description or a default is a comment: a default spanning lines
-            left its later lines live (#1010).
+            Each variable is written under the first name its field binds to that a .env file
+            can hold: its alias, or its name after the `env_prefix`. The field's own name bound
+            nothing under either (#951). A name with whitespace, `=` or `#` in it is written in
+            single quotes, the only way python-dotenv reads it; a field no name of which a .env
+            file can hold gets a comment saying so instead of a line that binds nothing
+            (#951 review). Each line of a description or a default is a comment: a default
+            spanning lines left its later lines live (#1010).
         """
         lines = []
 
@@ -780,27 +812,34 @@ class Validator:
             lines.append("# Missing required variables:")
             for var_name in sorted(result.missing_required):
                 field_meta = schema.fields.get(var_name)
-                env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
+                names = _field_binding_names(field_meta) if field_meta else (var_name,)
+                env_key = _first_dotenv_key(names)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
-                if field_meta and field_meta.sensitive:
-                    lines.append(f'{env_name}="encrypted:YOUR_VALUE_HERE"')
+                if env_key is None:
+                    lines.extend(_no_key_note(var_name, names))
+                elif field_meta and field_meta.sensitive:
+                    lines.append(f'{env_key}="encrypted:YOUR_VALUE_HERE"')
                 else:
-                    lines.append(f"{env_name}=")
+                    lines.append(f"{env_key}=")
                 lines.append("")
 
         if result.missing_optional:
             lines.append("# Missing optional variables (have defaults):")
             for var_name in sorted(result.missing_optional):
                 field_meta = schema.fields.get(var_name)
-                env_name = _field_binding_names(field_meta)[0] if field_meta else var_name
+                names = _field_binding_names(field_meta) if field_meta else (var_name,)
+                env_key = _first_dotenv_key(names)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
                 default = field_meta.default if field_meta else None
-                if default is not None:
-                    lines.extend(_comment_lines(f"{env_name}={default}"))
+                if env_key is None:
+                    lines.extend(_no_key_note(var_name, names))
+                elif default is not None:
+                    lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
-                    lines.append(f"# {env_name}=")
+                    # A quoted key can span lines: each of them stays a comment.
+                    lines.extend(_comment_lines(f"{env_key}="))
                 lines.append("")
 
         return "\n".join(lines)

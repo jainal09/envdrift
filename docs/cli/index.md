@@ -80,6 +80,13 @@ you paste it. A word that needs quotes gets them: single quotes on Linux and mac
 path that starts with `-` gets a leading `./` (`.\` on Windows), so the command does not
 read it as an option.
 
+Inside double quotes cmd.exe still expands `%NAME%` (and `!NAME!` with delayed expansion),
+and PowerShell expands `$NAME`, reads a backtick as its escape character and ends the
+string at a curly double quote. No quoting stops both shells, so on Windows, when a word in
+a suggested command holds `%`, `!`, `$`, a backtick or a curly quote, the message adds a
+note: check that your shell passes the name as it is (in PowerShell, put it in single
+quotes) before you run the command. A `guard` finding gives the note for the path it shows.
+
 No command fails on a character its output cannot encode. Linux lets a file name hold a
 byte that is not UTF-8, such as `caf\xe9` (`café` in Latin-1). In a UTF-8 locale such a
 byte is printed as its escape, `caf\udce9/.env`, and the command still reports its real

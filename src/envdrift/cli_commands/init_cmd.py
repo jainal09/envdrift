@@ -15,7 +15,7 @@ from pydantic_settings import BaseSettings
 from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.output.rich import console, print_error, print_success, print_warning
-from envdrift.utils.shell import path_word, shell_word
+from envdrift.utils.shell import expansion_note, path_word, shell_word
 from envdrift.utils.text import styled_text
 
 # Pydantic protects the ``model_`` attribute namespace: a BaseModel/BaseSettings
@@ -429,9 +429,11 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     (``validate`` defaults ``--service-dir`` to the cwd, so a project-root schema
     needs no flag; ``output.stem`` alone would drop the directory and fail). Each
     argument is one word for the user's shell, so the command is copy/paste-safe:
-    an unquoted module name with a space split ``--schema`` in two (#1000). The
-    command is printed as literal text: a path holding ``[/x]`` raised ``MarkupError``
-    after the module was written, and ``cfg[bold]`` was named ``cfg`` (#1084).
+    an unquoted module name with a space split ``--schema`` in two (#1000), and a word
+    that a Windows shell still changes in double quotes is warned about on the next line
+    (``expansion_note``). The command is printed as literal text: a path holding ``[/x]``
+    raised ``MarkupError`` after the module was written, and ``cfg[bold]`` was named
+    ``cfg`` (#1084).
     """
     cmd = "envdrift validate"
     if env_file != Path(".env"):
@@ -443,6 +445,9 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     console.print(
         styled_text("\n[bold]Next:[/bold] validate your .env against it — [cyan]{}[/cyan]", cmd)
     )
+    note = expansion_note(cmd)
+    if note:
+        console.print(styled_text("[yellow]Note:[/yellow]{}", note))
 
 
 def _generate_or_exit(

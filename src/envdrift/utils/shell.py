@@ -10,6 +10,16 @@ import shlex
 # stand in for either platform without changing ``os.name``, which pathlib reads too.
 _WINDOWS = os.name == "nt"
 
+# Read even inside double quotes: cmd.exe expands %NAME% (and !NAME! with delayed expansion), and
+# PowerShell expands $NAME, escapes with a backtick and ends a string at a curly double quote.
+_READ_IN_DOUBLE_QUOTES = frozenset("%!$`\u201c\u201d\u201e")
+
+_EXPANSION_NOTE = (
+    " A name in a command here holds `%`, `!`, `$`, a backtick or a curly quote, which "
+    "cmd.exe or PowerShell can change even in double quotes: check that your shell passes "
+    "the name as it is (in PowerShell, put it in single quotes) before you run the command."
+)
+
 
 def shell_word(text: str) -> str:
     """``text`` as one word of a command the user pastes into a shell.
@@ -44,7 +54,42 @@ def windows_word(text: str) -> str:
     quotes, which both read: a space or ``&`` there split the command in two, and
     ``|``, ``<``, ``>``, ``^``, ``(``, ``)``, ``;``, ``,`` and ``@`` are each special to one
     of them. A Windows file name cannot hold a double quote, so a path needs no escaping.
+    The shells still read ``%``, ``!``, ``$``, a backtick and a curly double quote inside
+    double quotes, and no quoting stops both: :func:`expansion_note` warns about those.
     """
     if re.fullmatch(r"[\w.:\\/~-]+", text):
         return text
     return f'"{text}"'
+
+
+def expansion_note(*words: str) -> str:
+    """The sentence that warns about a printed word a Windows shell still changes, else "".
+
+    ``words`` are the words of the printed commands, or the commands built from them.
+    Double quotes (:func:`windows_word`) keep a space or ``&`` in one word, but no quoting
+    keeps ``%NAME%`` from cmd.exe and ``$NAME`` from PowerShell alike: PowerShell keeps a
+    ``$`` only in single quotes or after a backtick, and cmd.exe reads neither and expands
+    ``%NAME%`` inside double quotes too. A command that names such a file or ref acts on
+    another one, so each printed command that holds one says so (#1000). POSIX words
+    (``shlex.quote``) keep every character: there the note is "". It starts with a space,
+    so it reads as the sentence after the one that holds the commands.
+    """
+    if not _WINDOWS or not _READ_IN_DOUBLE_QUOTES.intersection("".join(words)):
+        return ""
+    return _EXPANSION_NOTE
+
+
+def renamed_note(text: str, old_word: str, new_word: str) -> str:
+    """``text``, in which the command word ``old_word`` was renamed ``new_word``, with its note.
+
+    ``text`` ended with the :func:`expansion_note` of ``old_word``, as a guard finding's
+    description does for the path its command names. Guard shows that path in another form,
+    which can gain or lose a character a Windows shell changes (a folder above the cwd, a
+    symlink's name, the temporary folder of the staged copies), so the note becomes the one
+    ``new_word`` needs.
+    """
+    old_note, new_note = expansion_note(old_word), expansion_note(new_word)
+    if old_note == new_note:
+        return text
+    text = text.removesuffix(old_note)
+    return text if text.endswith(new_note) else text + new_note

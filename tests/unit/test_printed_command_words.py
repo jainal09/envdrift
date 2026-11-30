@@ -6,10 +6,16 @@ cmd.exe and PowerShell read double quotes. Each test runs for both, by standing 
 the platform with ``envdrift.utils.shell._WINDOWS`` (``os.name`` is read by pathlib
 too), and splits each printed command into the arguments the shell would pass. The
 integration twin, ``test_printed_commands_e2e``, runs the printed commands for real.
+
+Inside double quotes PowerShell still expands ``$HOME`` and cmd.exe ``%HOMEPATH%``, and
+no quoting stops both, so on Windows a printed command that names such a word comes
+with a note that says so. Each test runs for a path that needs none (``my dir``) and
+one that needs it (``my $HOME dir``).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -24,12 +30,19 @@ from envdrift.cli import app
 from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.encryption.sops import SOPSEncryptionBackend
+from envdrift.scanner.base import EXIT_CRITICAL_FINDINGS, EXIT_HIGH_FINDINGS
+from envdrift.scanner.native import NativeScanner
 from envdrift.utils import shell
 from envdrift.vault.base import SecretValue
+from tests.scanner.finding_paths_helpers import symlink
 
 runner = CliRunner()
 
 SPACED = Path("my dir") / ".env.production"
+# PowerShell expands ``$HOME`` even in double quotes, so this path needs the note there.
+DOLLAR = Path("my $HOME dir") / ".env.production"
+
+_SECRET = "API_KEY=" + "sk_" + "live_" + "abcdef1234567890\n"
 
 _SOPS_FILE = (
     "DB_PASSWORD=ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]\n"
@@ -39,6 +52,9 @@ _SOPS_FILE = (
     "sops_unencrypted_suffix=_unencrypted\n"
     "sops_version=3.13.1\n"
 )
+
+_IDENTITY = ["-c", "user.name=envdrift", "-c", "user.email=envdrift@example.invalid"]
+_IDENTITY += ["-c", "commit.gpgsign=false"]
 
 
 @pytest.fixture(params=["posix", "windows"])
@@ -51,18 +67,28 @@ def windows(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The cwd, ``my project``, with ``my dir/`` in it: every printed path holds a space."""
+    """The cwd, ``my project``, with ``my dir/`` and ``my $HOME dir/`` in it.
+
+    Every printed path holds a space.
+    """
     root = tmp_path / "my project"
-    (root / "my dir").mkdir(parents=True)
+    for path in (SPACED, DOLLAR):
+        (root / path.parent).mkdir(parents=True)
     monkeypatch.chdir(root)
     return root
 
 
+@pytest.fixture(params=[SPACED, DOLLAR], ids=["spaced", "dollar"])
+def env_path(request: pytest.FixtureRequest) -> Path:
+    """The file a printed command names: one a Windows shell keeps, one it changes."""
+    return request.param
+
+
 def _argv(command: str) -> list[str]:
-    """The arguments a shell passes for ``command``.
+    """The arguments a shell that keeps each character passes for ``command``.
 
     The POSIX single quotes and the Windows double quotes printed here both split this
-    way: no printed word holds ``$``, a backtick or a backslash escape.
+    way: no printed word holds a backslash escape, and ``shlex`` expands no ``$``.
     """
     return shlex.split(command)
 
@@ -71,13 +97,23 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
+def _noted(text: str) -> bool:
+    """Whether ``text`` warns that a Windows shell changes a name in its commands."""
+    return "cmd.exe or PowerShell can change even in double quotes" in _flat(text)
+
+
+def _needs_note(windows: bool, *names: object) -> bool:
+    """Whether a command that names ``names`` must warn: on Windows, for a ``$`` in one."""
+    return windows and any("$" in str(name) for name in names)
+
+
 def _invoke(*args: str):
     return runner.invoke(app, list(args), env={"COLUMNS": "250"})
 
 
 def _quoted_commands(text: str) -> list[str]:
-    """The commands written in backticks in ``text``."""
-    return re.findall(r"`([^`]+)`", _flat(text))
+    """The commands written in backticks in ``text``: not the characters the note names."""
+    return [c for c in re.findall(r"`([^`]+)`", _flat(text)) if " " in c]
 
 
 def _line_after(text: str, label: str) -> str:
@@ -95,6 +131,7 @@ def _line_after(text: str, label: str) -> str:
         ("my dir/.env", "'my dir/.env'", '"my dir/.env"'),
         ("a&b.env", "'a&b.env'", '"a&b.env"'),
         ("it's.env", "'it'\"'\"'s.env'", '"it\'s.env"'),
+        ("my $HOME app.env", "'my $HOME app.env'", '"my $HOME app.env"'),
     ],
 )
 def test_a_word_is_quoted_for_the_shell_it_is_pasted_into(
@@ -104,6 +141,7 @@ def test_a_word_is_quoted_for_the_shell_it_is_pasted_into(
 
     assert word == (windows_form if windows else posix)
     assert _argv(word) == [text]
+    assert bool(shell.expansion_note(word)) is _needs_note(windows, text)
 
 
 def test_a_path_that_starts_with_a_dash_is_named_from_the_current_folder(windows: bool) -> None:
@@ -111,40 +149,48 @@ def test_a_path_that_starts_with_a_dash_is_named_from_the_current_folder(windows
     assert _argv(shell.path_word(Path("-prod env"))) == [f"{os.curdir}{os.sep}-prod env"]
 
 
-def test_encrypt_check_advice_names_the_file_as_one_argument(windows: bool, project: Path) -> None:
+def test_encrypt_check_advice_names_the_file_as_one_argument(
+    windows: bool, project: Path, env_path: Path
+) -> None:
     """The #1000 repro: ``Run: envdrift encrypt my dir/.env.production``."""
-    SPACED.write_text("API_KEY=" + "sk_" + "live_" + "abcdef1234567890\n", encoding="utf-8")
+    env_path.write_text(_SECRET, encoding="utf-8")
 
-    result = _invoke("encrypt", str(SPACED), "--check")
+    result = _invoke("encrypt", str(env_path), "--check")
 
     assert result.exit_code == 1, result.output
-    assert _argv(_line_after(result.output, "Run:")) == ["envdrift", "encrypt", str(SPACED)]
+    assert _argv(_line_after(result.output, "Run:")) == ["envdrift", "encrypt", str(env_path)]
+    assert _noted(result.output) is _needs_note(windows, env_path), result.output
 
 
 @pytest.mark.parametrize(("backend", "flags"), [("dotenvx", []), ("sops", ["--backend", "sops"])])
 def test_the_recommendations_name_the_file_as_one_argument(
-    windows: bool, project: Path, backend: str, flags: list[str]
+    windows: bool, project: Path, env_path: Path, backend: str, flags: list[str]
 ) -> None:
-    SPACED.write_text("API_KEY=" + "sk_" + "live_" + "abcdef1234567890\n", encoding="utf-8")
+    env_path.write_text(_SECRET, encoding="utf-8")
     detector = EncryptionDetector()
-    report = detector.analyze(EnvParser().parse(SPACED))
+    report = detector.analyze(EnvParser().parse(env_path))
 
     recommendations = detector.get_recommendations(report, backend=backend)
 
     (run,) = [r for r in recommendations if r.startswith("Run: ")]
-    assert _argv(run.removeprefix("Run: ")) == ["envdrift", "encrypt", *flags, str(SPACED)]
+    assert _argv(run.removeprefix("Run: ")) == ["envdrift", "encrypt", *flags, str(env_path)]
+    notes = [r for r in recommendations if _noted(r)]
+    assert len(notes) == _needs_note(windows, env_path), recommendations
 
 
-def test_cross_backend_refusal_names_the_file_as_one_argument(windows: bool, project: Path) -> None:
-    SPACED.write_text(_SOPS_FILE, encoding="utf-8")
+def test_cross_backend_refusal_names_the_file_as_one_argument(
+    windows: bool, project: Path, env_path: Path
+) -> None:
+    env_path.write_text(_SOPS_FILE, encoding="utf-8")
 
-    result = _invoke("encrypt", str(SPACED), "--backend", "dotenvx")
+    result = _invoke("encrypt", str(env_path), "--backend", "dotenvx")
 
     assert result.exit_code == 1, result.output
     assert "envdrift decrypt" in _flat(result.output), result.output
     decrypt = next(c for c in _quoted_commands(result.output) if c.startswith("envdrift decrypt"))
-    assert _argv(decrypt) == ["envdrift", "decrypt", str(SPACED), "--backend", "sops"]
-    assert SPACED.read_text(encoding="utf-8") == _SOPS_FILE
+    assert _argv(decrypt) == ["envdrift", "decrypt", str(env_path), "--backend", "sops"]
+    assert _noted(result.output) is _needs_note(windows, env_path), result.output
+    assert env_path.read_text(encoding="utf-8") == _SOPS_FILE
 
 
 def _sops_backend(monkeypatch: pytest.MonkeyPatch) -> SOPSEncryptionBackend:
@@ -160,31 +206,33 @@ def _sops_backend(monkeypatch: pytest.MonkeyPatch) -> SOPSEncryptionBackend:
 
 
 def test_sops_plaintext_advice_names_the_file_as_one_argument(
-    windows: bool, project: Path, monkeypatch: pytest.MonkeyPatch
+    windows: bool, project: Path, env_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    SPACED.write_text(_SOPS_FILE + "LATE_SECRET=plaintext\n", encoding="utf-8")
+    env_path.write_text(_SOPS_FILE + "LATE_SECRET=plaintext\n", encoding="utf-8")
 
-    result = _sops_backend(monkeypatch).encrypt(SPACED)
+    result = _sops_backend(monkeypatch).encrypt(env_path)
 
     assert result.success is False
     commands = [_argv(c) for c in _quoted_commands(result.message)]
     assert commands == [
-        ["sops", "edit", str(SPACED)],
-        ["envdrift", "decrypt", str(SPACED)],
-        ["envdrift", "encrypt", str(SPACED)],
+        ["sops", "edit", str(env_path)],
+        ["envdrift", "decrypt", str(env_path)],
+        ["envdrift", "encrypt", str(env_path)],
     ], result.message
+    assert _noted(result.message) is _needs_note(windows, env_path), result.message
 
 
 def test_sops_recipient_advice_names_the_file_as_one_argument(
-    windows: bool, project: Path, monkeypatch: pytest.MonkeyPatch
+    windows: bool, project: Path, env_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    SPACED.write_text(_SOPS_FILE, encoding="utf-8")
+    env_path.write_text(_SOPS_FILE, encoding="utf-8")
 
-    result = _sops_backend(monkeypatch).encrypt(SPACED, age_recipients="age1newteammate")
+    result = _sops_backend(monkeypatch).encrypt(env_path, age_recipients="age1newteammate")
 
     assert result.success is False
     rotate = next(c for c in _quoted_commands(result.message) if c.startswith("sops rotate"))
-    assert _argv(rotate)[-1] == str(SPACED), result.message
+    assert _argv(rotate)[-1] == str(env_path), result.message
+    assert _noted(result.message) is _needs_note(windows, env_path), result.message
 
 
 class _Vault:
@@ -201,8 +249,8 @@ class _Vault:
         return SecretValue(name=name, value=self.secrets[name])
 
 
-def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch):
-    """Run ``decrypt --verify-vault`` for ``SPACED`` with a vault key that cannot decrypt it.
+def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch, env_path: Path):
+    """Run ``decrypt --verify-vault`` for ``env_path`` with a vault key that cannot decrypt it.
 
     dotenvx's verdict is replaced by the failure it gives a key that does not match; the
     CLI and the vault flow are real, the vault a stand-in.
@@ -217,32 +265,33 @@ def _verify_vault_fails(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(DotenvxWrapper, "is_installed", lambda _self: True)
     monkeypatch.setattr(DotenvxWrapper, "check_decryption", refuse)
     return _invoke(
-        *["decrypt", str(SPACED), "--verify-vault", "-p", "aws", "--region", "us-east-1"],
+        *["decrypt", str(env_path), "--verify-vault", "-p", "aws", "--region", "us-east-1"],
         *["--secret", "app-key"],
     )
 
 
 def test_verify_vault_repair_commands_name_each_value_as_one_argument(
-    windows: bool, project: Path, monkeypatch: pytest.MonkeyPatch
+    windows: bool, project: Path, env_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``git restore`` and the re-encrypt step named ``my dir/.env.production`` unquoted."""
     (project / "envdrift.toml").write_text('[encryption]\nbackend = "dotenvx"\n', encoding="utf-8")
-    SPACED.write_text(
+    env_path.write_text(
         'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
     )
 
-    result = _verify_vault_fails(monkeypatch)
+    result = _verify_vault_fails(monkeypatch, env_path)
 
     assert result.exit_code == 1, result.output
     assert "Vault key CANNOT decrypt this file!" in _flat(result.output)
     restore = _argv(_line_after(result.output, "1. Restore the encrypted file:"))
     sync = _argv(_line_after(result.output, "2. Restore vault key locally:"))
     encrypt = _argv(_line_after(result.output, "3. Re-encrypt with the vault key:"))
-    assert restore == ["git", "restore", str(SPACED)]
+    assert restore == ["git", "restore", str(env_path)]
     assert sync[:4] == ["envdrift", "sync", "--force", "-c"]
     assert Path(sync[4]).resolve() == (project / "envdrift.toml").resolve()
     assert sync[5:] == ["-p", "aws", "--region", "us-east-1"]
-    assert encrypt == ["envdrift", "encrypt", str(SPACED)]
+    assert encrypt == ["envdrift", "encrypt", str(env_path)]
+    assert _noted(result.output) is _needs_note(windows, env_path), result.output
 
 
 @pytest.mark.skipif(
@@ -250,58 +299,174 @@ def test_verify_vault_repair_commands_name_each_value_as_one_argument(
     reason="runs the printed git command in a POSIX shell",
 )
 def test_verify_vault_git_restore_runs_as_printed(
-    project: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, env_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The printed ``git restore`` restores the file it names, pasted into a shell."""
     committed = 'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n'
-    SPACED.write_text(committed, encoding="utf-8")
-    identity = ["-c", "user.name=envdrift", "-c", "user.email=envdrift@example.invalid"]
-    identity += ["-c", "commit.gpgsign=false"]
-    for args in (["init", "-q"], ["add", "-A"], [*identity, "commit", "-q", "-m", "base"]):
+    env_path.write_text(committed, encoding="utf-8")
+    for args in (["init", "-q"], ["add", "-A"], [*_IDENTITY, "commit", "-q", "-m", "base"]):
         subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
-    SPACED.write_text(committed.replace("QUJD", "WFla"), encoding="utf-8")
+    env_path.write_text(committed.replace("QUJD", "WFla"), encoding="utf-8")
 
-    result = _verify_vault_fails(monkeypatch)
+    result = _verify_vault_fails(monkeypatch, env_path)
     restore = _line_after(result.output, "1. Restore the encrypted file:")
     ran = subprocess.run(["sh", "-c", restore], cwd=project, capture_output=True, text=True)
 
     assert ran.returncode == 0, ran.stderr
-    assert SPACED.read_text(encoding="utf-8") == committed
+    assert env_path.read_text(encoding="utf-8") == committed
 
 
-def test_init_next_command_names_each_argument_as_one_word(windows: bool, project: Path) -> None:
+@pytest.mark.parametrize("env_name", ["my app.env", "my $HOME app.env"])
+def test_init_next_command_names_each_argument_as_one_word(
+    windows: bool, project: Path, env_name: str
+) -> None:
     """``--schema my settings:Settings`` gave ``validate`` an extra argument."""
-    Path("my app.env").write_text("APP_NAME=shop\n", encoding="utf-8")
+    Path(env_name).write_text("APP_NAME=shop\n", encoding="utf-8")
     (project / "my out").mkdir()
 
-    result = _invoke("init", "my app.env", "--output", str(Path("my out") / "my settings.py"))
+    result = _invoke("init", env_name, "--output", str(Path("my out") / "my settings.py"))
 
     assert result.exit_code == 0, result.output
-    next_step = _flat(result.output).split("validate your .env against it — ", 1)[1]
+    next_step = _line_after(result.output, "validate your .env against it —")
     assert _argv(next_step) == [
-        *["envdrift", "validate", "my app.env", "--schema", "my settings:Settings"],
+        *["envdrift", "validate", env_name, "--schema", "my settings:Settings"],
         *["--service-dir", "my out"],
     ]
+    assert _noted(result.output) is _needs_note(windows, env_name), result.output
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("base_ref", ["feature/a&b", "feature/$HOME"])
 def test_guard_fetch_hint_names_the_base_ref_as_one_word(
-    windows: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    windows: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_ref: str
 ) -> None:
     """A base ref holding ``&`` split the suggested fetch in two."""
-    identity = ["-c", "user.name=envdrift", "-c", "user.email=envdrift@example.invalid"]
-    identity += ["-c", "commit.gpgsign=false"]
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, capture_output=True)
     subprocess.run(
-        ["git", *identity, "commit", "-q", "--allow-empty", "-m", "base"],
+        ["git", *_IDENTITY, "commit", "-q", "--allow-empty", "-m", "base"],
         cwd=tmp_path,
         check=True,
         capture_output=True,
     )
     monkeypatch.chdir(tmp_path)
 
-    result = _invoke("guard", "--native-only", "--pr-base", "feature/a&b")
+    result = _invoke("guard", "--native-only", "--pr-base", base_ref)
 
     assert result.exit_code == 6, result.output
     fetch = next(c for c in _quoted_commands(result.output) if c.startswith("git fetch"))
-    assert _argv(fetch) == ["git", "fetch", "origin", "feature/a&b"]
+    assert _argv(fetch) == ["git", "fetch", "origin", base_ref]
+    assert _noted(result.output) is _needs_note(windows, base_ref), result.output
+
+
+def _guard_findings(*args: str, exit_code: int = EXIT_HIGH_FINDINGS) -> dict[str, str]:
+    """The description of each native finding ``guard --json`` reports, by rule."""
+    result = _invoke("guard", "--native-only", "--json", *args)
+    assert result.exit_code == exit_code, result.output
+    return {f["rule_id"]: f["description"] for f in json.loads(result.output)["findings"]}
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_guard_findings_name_the_file_as_one_argument(
+    windows: bool, project: Path, env_path: Path
+) -> None:
+    """Both commands a guard finding gives warn about a name a Windows shell changes.
+
+    Native reports the resolved path of the folder it walks; guard shows it relative.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    env_path.write_text(_SECRET, encoding="utf-8")
+    keys = env_path.parent / ".env.keys"
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", str(keys)], cwd=project, check=True)
+
+    findings = _guard_findings(".", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    encrypt = next(c for c in _quoted_commands(findings["unencrypted-env-file"]))
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(encrypt) == ["envdrift", "encrypt", str(env_path)]
+    assert _argv(untrack) == ["git", "rm", "--cached", str(keys)]
+    for rule in ("unencrypted-env-file", "committed-private-key"):
+        assert _noted(findings[rule]) is _needs_note(windows, env_path), findings[rule]
+
+
+def test_guard_warns_about_a_name_only_the_shown_path_holds(windows: bool, project: Path) -> None:
+    """Scanned through ``link $HOME``, native names the real folder, which holds no ``$``.
+
+    Guard shows the file below the link it was given, so its command names ``$HOME``:
+    the note follows the name the command prints.
+    """
+    (project / "real").mkdir()
+    (project / "real" / ".env").write_text(_SECRET, encoding="utf-8")
+    symlink(project / "link $HOME", project / "real")
+
+    description = _guard_findings("link $HOME")["unencrypted-env-file"]
+
+    encrypt = next(c for c in _quoted_commands(description))
+    assert _argv(encrypt) == ["envdrift", "encrypt", str(Path("link $HOME") / ".env")]
+    assert _noted(description) is windows, description
+
+
+def test_guard_drops_the_note_for_a_name_the_shown_path_no_longer_holds(
+    windows: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``$`` in a folder above the cwd is in native's path, not in the one guard shows."""
+    cwd = tmp_path / "Bob $HOME" / "proj"
+    cwd.mkdir(parents=True)
+    (cwd / ".env").write_text(_SECRET, encoding="utf-8")
+    monkeypatch.chdir(cwd)
+
+    description = _guard_findings(".")["unencrypted-env-file"]
+
+    assert _argv(next(c for c in _quoted_commands(description))) == ["envdrift", "encrypt", ".env"]
+    assert not _noted(description), description
+
+
+@pytest.mark.parametrize(
+    ("mirror_folder", "display"),
+    [("mirror", Path("repo $HOME") / "app.env"), ("tmp $HOME", Path("app.env"))],
+    ids=["gained", "lost"],
+)
+def test_a_staged_finding_warns_about_the_name_it_shows(
+    windows: bool, tmp_path: Path, mirror_folder: str, display: Path
+) -> None:
+    """``guard --staged`` scans copies in a temporary folder and shows the staged paths.
+
+    The note follows the path the command names once it is shown, not the copy's path.
+    """
+    from envdrift.cli_commands.guard import _remap_finding_paths
+    from envdrift.scanner.base import AggregatedScanResult
+
+    mirror_file = tmp_path / mirror_folder / "app.env"
+    mirror_file.parent.mkdir()
+    mirror_file.write_text(_SECRET, encoding="utf-8")
+    scanned = NativeScanner().scan([mirror_file])
+    result = AggregatedScanResult(
+        results=[scanned],
+        total_findings=len(scanned.findings),
+        unique_findings=list(scanned.findings),
+        scanners_used=["native"],
+        total_duration_ms=1,
+    )
+
+    remapped = _remap_finding_paths(result, {mirror_file.resolve(): display})
+
+    (description,) = [
+        f.description for f in remapped.unique_findings if f.rule_id == "unencrypted-env-file"
+    ]
+    encrypt = next(c for c in _quoted_commands(description))
+    assert _argv(encrypt) == ["envdrift", "encrypt", str(display)]
+    assert _noted(description) is _needs_note(windows, display), description
+
+
+def test_a_renamed_word_ends_with_the_note_it_needs(windows: bool) -> None:
+    """The note of the old word goes, the new word's comes, and never twice."""
+    plain, dollar = shell.path_word("app.env"), shell.path_word("my $HOME app.env")
+    note = shell.expansion_note(dollar)
+    assert bool(note) is windows
+
+    # Renamed from the $ word to the plain one: the note it ended with goes.
+    assert shell.renamed_note(f"Run `x {plain}`.{note}", dollar, plain) == f"Run `x {plain}`."
+    # Renamed from the plain word to the $ word: the note comes, once.
+    noted = f"Run `x {dollar}`.{note}"
+    assert shell.renamed_note(f"Run `x {dollar}`.", plain, dollar) == noted
+    assert shell.renamed_note(noted, plain, dollar) == noted

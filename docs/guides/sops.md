@@ -130,8 +130,10 @@ See [`encrypt`](../cli/encrypt.md) and [`decrypt`](../cli/decrypt.md).
   that already carries metadata, so the value would otherwise leak silently. Recover
   with `sops edit <file>`, or move the plaintext line aside, `envdrift decrypt`,
   re-add it, then `envdrift encrypt`. The message gives each command with the file's
-  path as one shell word, so it runs as printed. `envdrift lock` applies the same check
-  and will not report "ready to commit" over surviving plaintext.
+  path as one shell word, so it runs as printed (on Windows, with a note for a path a
+  shell still changes in double quotes; see [Output Streams](../cli/index.md#output-streams)).
+  `envdrift lock` applies the same check and will not report "ready to commit" over
+  surviving plaintext.
 - **A requested recipient is missing** — `encrypt --age <new key>` (or `--kms` /
   `--gcp-kms` / `--azure-kv`) on an already-encrypted file **fails** instead of
   silently ignoring the flag (which would leave the new recipient unable to decrypt).
