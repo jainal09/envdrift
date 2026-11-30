@@ -51,10 +51,14 @@ Type validation mirrors what the real app does at startup:
   stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
   once every field is valid, and an optional value was judged by its default. With the
   stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
-  and a check that `API_KEY` is set (`is not None`, or true) passes. A check that reads an
-  encrypted value, by comparing it, calling one of its methods or using it any other way,
-  fails validation, saying it read that value: run on the ciphertext, a check that tests
-  `PORT` only when `POLICY == "strict"` skipped the test, and passed a file the app rejects.
+  and a check that `API_KEY` is set passes: `is not None`, or true when its field reads text
+  and its ciphertext holds some. dotenvx encrypts an empty `API_KEY=` too, and the app then
+  reads `""`, so a dotenvx ciphertext of no more than 97 bytes, its key, nonce and tag, may
+  hold none. A check that reads an encrypted value, by comparing it, calling one of its
+  methods or using it any other way, fails validation, saying it read that value: run on the
+  ciphertext, a check that tests `PORT` only when `POLICY == "strict"` skipped the test, and
+  passed a file the app rejects. Whether a `bool` or a number is true is such a read, since
+  `FLAG=false` decrypts as false, and so is whether text that may be empty is.
   A stand-in never replaces a plaintext value that another field reads under the same name,
   such as a field named `payload` and another field whose alias is `payload`: that value is
   checked, against both fields. Encrypted values that fields read under one name share one

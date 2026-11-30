@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Collection, Mapping
@@ -380,6 +381,9 @@ def _stand_in_note(stand_ins: Collection[str]) -> str:
     return f"envdrift stood in for the encrypted {', '.join(sorted(stand_ins))}"
 
 
+_DOTENVX_EMPTY_CIPHERTEXT_BYTES = 97
+_SOPS_DATA = re.compile(r"ENC\[AES256_GCM,data:([^,\]]*)")
+
 _DROPPED_STAND_IN = (
     "encrypted, and a validator of the model removed envdrift's stand-in for it, so the "
     "model's own validators could not run"
@@ -390,26 +394,50 @@ class _EncryptedValueReadError(Exception):
     """A check of the model read an encrypted value, whose plaintext envdrift does not have."""
 
 
+def _holds_text(ciphertext: str) -> bool:
+    """Whether ``ciphertext`` encrypts a value that is not empty, as far as its length shows.
+
+    dotenvx encrypts an empty ``KEY=`` too, which the app reads as ``""``. Its ciphertext is
+    a 65-byte public key, a 16-byte nonce and a 16-byte tag, then the encrypted text: 97
+    bytes for an empty value (dotenvx 2.38.2), more for any other. A SOPS envelope holds
+    text when its ``data`` is not empty. Any other ciphertext may be empty.
+    """
+    text = strip_backtick_quotes(ciphertext)
+    if text.startswith("encrypted:"):
+        try:
+            encrypted = base64.b64decode(text.removeprefix("encrypted:"), validate=True)
+        except ValueError:
+            return False
+        return len(encrypted) > _DOTENVX_EMPTY_CIPHERTEXT_BYTES
+    sops = _SOPS_DATA.match(text)
+    return bool(sops and sops.group(1))
+
+
 class _StandIn:
     """What the model's checks see in place of an encrypted value: reading it raises.
 
     The ciphertext stood in before, and a check judged it: one that ran ``PORT`` only when
     ``POLICY == "strict"`` skipped it, and validate passed a file the app, given the
     decrypted ``strict``, rejects. No check can judge a value without its plaintext, so a
-    read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` and
-    truthiness are no read: an encrypted value is set. A read in C (``re.match``) raises
-    TypeError instead, as for any value that is not a string.
+    read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` is
+    no read. Nor is truthiness for ``text`` that its ciphertext shows is not empty
+    (``_holds_text``): it is true. Whether a ``bool`` or a number is true is a read
+    (``FLAG=false`` decrypts as false), and so it is for text that may be empty. A read in C
+    (``re.match``) raises TypeError instead, as for any value that is not a string.
     """
 
-    __slots__ = ("names",)
+    __slots__ = ("names", "text")
 
-    def __init__(self, names: str) -> None:
+    def __init__(self, names: str, *, text: bool) -> None:
         self.names = names
+        self.text = text
 
     def __repr__(self) -> str:
         return f"<encrypted {self.names}>"
 
     def __bool__(self) -> bool:
+        if not self.text:
+            self._read()
         return True
 
     def _read(self, *_args: object, **_kwargs: object) -> NoReturn:
@@ -438,14 +466,16 @@ def _add_stand_ins(
     there unless one was, in the order of a set, so the verdict changed from one run of
     Python to the next. Never in place of a plaintext value another field reads by the same
     key (one field's name, another's alias): the check then judged the stand-in, and passed
-    a file the app rejects.
+    a file the app rejects. A ``mode="before"`` validator reads it as the text of the file.
     """
-    readers: dict[str, list[str]] = {}
-    for field_name, (input_key, _) in ciphertext_fields.items():
+    readers: dict[str, list[tuple[str, str]]] = {}
+    for field_name, (input_key, ciphertext) in ciphertext_fields.items():
         if field_name in stand_ins:
-            readers.setdefault(input_key, []).append(field_name)
-    for input_key, names in readers.items():
-        values.setdefault(input_key, _StandIn(", ".join(names)))
+            readers.setdefault(input_key, []).append((field_name, ciphertext))
+    for input_key, fields in readers.items():
+        names = ", ".join(name for name, _ in fields)
+        text = all(_holds_text(ciphertext) for _, ciphertext in fields)
+        values.setdefault(input_key, _StandIn(names, text=text))
 
 
 def _stand_in_model(
@@ -458,21 +488,26 @@ def _stand_in_model(
     reported missing, so they never ran, and ``validate --ci`` passed what they reject
     (#1034). The subclass's wrap validator runs outside every other check of those
     fields, so a ``_StandIn`` never fails one: the field's own checks run on its
-    ciphertext, and their verdict says nothing about the plaintext. Wrapped in a secret
-    (``SecretStr``) when the field makes one of the ciphertext, the field keeps the
-    stand-in. Any other value it judges as usual: another field's plaintext, read by the
-    same input key, passed a check it fails. Raises whatever building the subclass raises.
+    ciphertext, and their verdict says nothing about the plaintext. The field keeps a
+    stand-in that is text when it makes text of the ciphertext, wrapped in the secret
+    (``SecretStr``) when it makes one. Any other value it judges as usual: another field's
+    plaintext, read by the same input key, passed a check it fails. Raises whatever
+    building the subclass raises.
     """
     from pydantic import ValidationInfo, ValidatorFunctionWrapHandler, create_model, field_validator
 
     def stand_in(value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> Any:
         if not isinstance(value, _StandIn):
             return handler(value)
+        ciphertext = ciphertexts.get(info.field_name or "", "")
         try:
-            made = handler(ciphertexts[info.field_name or ""])
+            made = handler(ciphertext)
         except Exception:
-            return value
-        return type(made)(value) if hasattr(made, "get_secret_value") else value
+            return _StandIn(value.names, text=False)
+        secret = hasattr(made, "get_secret_value")
+        text = isinstance(made.get_secret_value() if secret else made, str)
+        kept = _StandIn(value.names, text=text and _holds_text(ciphertext))
+        return type(made)(kept) if secret else kept
 
     first, *rest = sorted(ciphertexts)
     return create_model(

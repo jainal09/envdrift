@@ -71,16 +71,18 @@ class Settings(BaseSettings):
 """
 
 
-def _encrypt_only_the_key(cli: Cli, schema: str, plaintext: dict[str, str]) -> None:
+def _encrypt_only_the_key(
+    cli: Cli, schema: str, plaintext: dict[str, str], key: str = _API_KEY
+) -> None:
     """Write the schema and a .env, then encrypt API_KEY alone with dotenvx."""
     (cli.cwd / "settings_e2e.py").write_text(textwrap.dedent(schema), encoding="utf-8")
-    lines = [f"API_KEY={_API_KEY}", *(f"{name}={value}" for name, value in plaintext.items())]
+    lines = [f"API_KEY={key}", *(f"{name}={value}" for name, value in plaintext.items())]
     (cli.cwd / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
     encrypted = cli.dotenvx("encrypt", "-f", ".env", "-k", "API_KEY")
     assert encrypted.returncode == 0, encrypted.stdout + encrypted.stderr
     text = (cli.cwd / ".env").read_text(encoding="utf-8")
     variables = EnvParser().parse_string(text).variables
-    assert _API_KEY not in text and variables["API_KEY"].is_encrypted, text
+    assert variables["API_KEY"].is_encrypted and (not key or key not in text), text
     for name, value in plaintext.items():
         assert variables[name].value == value and not variables[name].is_encrypted, text
 
@@ -122,3 +124,20 @@ def test_validate_ci_does_not_judge_an_encrypted_key_by_its_default(
         assert "MIN must not exceed MAX" in output, output
     else:
         assert "Validation PASSED" in output, output
+
+
+def test_validate_ci_does_not_count_an_encrypted_empty_key_as_set(cli: Cli) -> None:
+    """dotenvx encrypts an empty ``API_KEY=`` too, and the app then reads ``""``.
+
+    The check that the key is set passed it. Its ciphertext holds no text beyond dotenvx's
+    key, nonce and tag, so validate cannot tell the key is set: the check reads it, and the
+    file fails, saying so.
+    """
+    _encrypt_only_the_key(cli, _OPTIONAL_KEY_SCHEMA, {"MIN": "1", "MAX": "5"}, key="")
+
+    code, output = cli.run(
+        "validate", ".env", "--schema", "settings_e2e:Settings", "--no-check-encryption", "--ci"
+    )
+
+    assert code == 1, output
+    assert "read the encrypted API_KEY" in " ".join(output.split()), output
