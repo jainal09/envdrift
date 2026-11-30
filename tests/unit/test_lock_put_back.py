@@ -4,20 +4,19 @@
 ``# <file>`` line and the private key's name in the keys file) before it decides what to
 do with the file. When it then refuses the file, is declined, or fails it, the rename is
 put back, but only while each file still holds the bytes the rename wrote. These tests
-run the put-back on real files in ``tmp_path``; the end-to-end versions, with the real
-dotenvx binary, are in ``tests/integration/test_lock_outcome_e2e.py``.
+run the put-back on real files in ``tmp_path``. The test that runs the real ``lock`` CLI
+needs the dotenvx binary, so it is in ``tests/integration/test_lock_put_back_e2e.py``.
+The end-to-end versions, which run the CLI as a subprocess with the real dotenvx binary,
+are in ``tests/integration/test_lock_outcome_e2e.py``.
 """
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from typer.testing import CliRunner
 
-from envdrift.cli import app
 from envdrift.cli_commands.sync_lock_helpers import (
     _EncryptTask,
     _EncryptTaskOutcome,
@@ -27,11 +26,11 @@ from envdrift.cli_commands.sync_lock_helpers import (
     _put_back_metadata,
     _Rewrite,
 )
-from envdrift.sync.config import ServiceMapping, SyncConfig
+from envdrift.sync.config import ServiceMapping
+from tests.lock_helpers import ENV_BEFORE, KEYS_BEFORE
 
-ENV_BEFORE = b'DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT="02ab"\n\n# custom.env\nA=encrypted:x\n'
+# ENV_BEFORE and KEYS_BEFORE as lock's rename leaves them for the production environment.
 ENV_AFTER = b'DOTENV_PUBLIC_KEY_PRODUCTION="02ab"\n\n# .env.production\nA=encrypted:x\n'
-KEYS_BEFORE = b"# custom.env\nDOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT=11\n"
 KEYS_AFTER = b"# .env.production\nDOTENV_PRIVATE_KEY_PRODUCTION=11\n"
 
 
@@ -120,37 +119,3 @@ class TestLockEncryptFailure:
         refused = SimpleNamespace(success=False, message="refused")
         assert _lock_encrypt_failure(self._outcome(refused, None)) == "refused"
         assert _lock_encrypt_failure(self._outcome(SimpleNamespace(success=True), None)) is None
-
-
-@pytest.mark.skipif(shutil.which("dotenvx") is None, reason="dotenvx binary not installed")
-def test_declined_custom_env_file_keeps_its_header(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The real lock CLI on a file dotenvx named for ``custom.env``; only the vault is stubbed."""
-    svc = tmp_path / "svc"
-    svc.mkdir()
-    (svc / "custom.env").write_bytes(ENV_BEFORE.replace(b"A=encrypted:x", b"A=plain"))
-    (svc / ".env.keys").write_bytes(KEYS_BEFORE)
-    before = ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes())
-    config = SyncConfig(
-        mappings=[
-            ServiceMapping(
-                secret_name="svc-key",
-                folder_path=svc,
-                environment="production",
-                env_file=Path("custom.env"),
-            )
-        ]
-    )
-    monkeypatch.setattr(
-        "envdrift.cli_commands.sync.load_sync_config_and_client",
-        lambda **_: (config, object(), "hashicorp", "http://vault", None, None),
-    )
-    monkeypatch.setattr("envdrift.integrations.hook_check.ensure_git_hook_setup", lambda **_: [])
-    monkeypatch.chdir(tmp_path)
-
-    result = CliRunner().invoke(app, ["lock"], input="n\n")
-
-    assert result.exit_code == 1, result.output  # a declined file is left in plaintext (#969)
-    assert "skipped (user declined)" in " ".join(result.output.split())
-    assert ((svc / "custom.env").read_bytes(), (svc / ".env.keys").read_bytes()) == before

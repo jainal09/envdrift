@@ -907,7 +907,8 @@ def _run_git_update_index(flag: str, path: Path) -> bool:
     and exited 0, so a pull called the submodule's plaintext protected.
 
     Returns True only when git exits 0, and a mark made in the index of a commit
-    in progress only when the index git keeps has it too (``_commit_index``). A
+    in progress only when the index git keeps has it too (``_commit_index``), so
+    never when envdrift cannot identify that index. A
     non-zero exit (e.g. the file is not tracked) is logged as a warning rather
     than failing silently; git being unavailable is logged at debug level. Either
     way the caller gets False so it can avoid claiming protection that was never
@@ -965,10 +966,13 @@ _PARTIAL_COMMIT_INDEX = re.compile(r"next-index-[0-9]+\.lock")
 
 
 class _CommitIndex(NamedTuple):
-    """The index of a commit in progress that git gave its hooks, and the index git keeps."""
+    """The index of a commit in progress that git gave its hooks, and the index git keeps.
+
+    ``kept`` is None when envdrift cannot identify the index git keeps (``_commit_index``).
+    """
 
     index: Path
-    kept: Path
+    kept: Path | None
 
 
 def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
@@ -988,24 +992,37 @@ def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
     index's name with ``.lock`` added, so for an index the user named with GIT_INDEX_FILE,
     ``<name>.lock``. A file named so is that lock only when ``<name>`` exists: an index of
     the user's own whose name ends in ``.lock`` is no commit's, and keeps its marks.
+
+    ``git commit <path>`` gives its hooks ``next-index-<pid>.lock`` whatever index it
+    keeps, and names that one nowhere in their environment. The index it keeps is
+    ``.git/index`` unless the user named another with GIT_INDEX_FILE, and git holds it
+    locked through the commit: it is ``.git/index`` when ``.git/index.lock`` is there.
+    Else ``kept`` is None, an index envdrift cannot identify: ``.git/index`` was read in
+    its place, and a mark only that one had was called applied.
     """
     value = (os.environ if env is None else env).get("GIT_INDEX_FILE")
     if not value:
         return None
     index = Path(value)
     if _PARTIAL_COMMIT_INDEX.fullmatch(index.name):
-        return _CommitIndex(index, index.with_name("index"))
+        kept = index.with_name("index")
+        return _CommitIndex(index, kept if index.with_name("index.lock").is_file() else None)
     if index.suffix == ".lock" and index.with_suffix("").is_file():
         return _CommitIndex(index, index.with_suffix(""))
     return None
 
 
-def _index_marks(index: Path, folder: Path, target: Path, env: dict[str, str] | None) -> bool:
+def _index_marks(
+    index: Path | None, folder: Path, target: Path, env: dict[str, str] | None
+) -> bool:
     """Whether the index file ``index`` marks ``target`` skip-worktree.
 
     git runs in ``folder`` with ``env`` (``git_location_for``), but reads ``index``: it can
-    while a commit in progress holds that index locked.
+    while a commit in progress holds that index locked. None, an index envdrift cannot
+    identify (``_commit_index``), has no mark envdrift can see.
     """
+    if index is None:
+        return False
     try:
         listed = subprocess.run(  # nosec B603, B607
             [
@@ -1054,7 +1071,8 @@ def unprotected_reason(path: Path) -> str:
     ``skip-worktree failed`` (a tracked file, for example while another git
     process holds the index lock), or, when the mark is in the index of a commit
     in progress (``_commit_index``) but not in the index git keeps, that git may
-    discard it (#1031). The name is a literal pathspec: as a glob,
+    discard it (#1031), and why, when envdrift cannot identify the index git keeps.
+    The name is a literal pathspec: as a glob,
     ``[prod]`` could match another, tracked file and call an untracked one
     tracked. When a symlink sends ``path`` elsewhere, the reason names the file
     the plaintext is in.
@@ -1094,6 +1112,10 @@ def unprotected_reason(path: Path) -> str:
         and not _index_marks(commit.kept, folder, target, env)
     ):
         reason = f"{_MARKED_ONLY_IN_A_COMMIT} ({commit.index.name}), which git may discard"
+        if commit.kept is None:
+            reason += (
+                ": envdrift cannot identify the index git keeps, the one your GIT_INDEX_FILE named"
+            )
     else:
         reason = "skip-worktree failed"
     if _through_symlink(path):
@@ -1619,8 +1641,10 @@ def dotenvx_key_files(env_config: PartialEncryptionEnvironmentConfig) -> list[Pa
     ``pattern`` reaches (a recursive pattern reaches nested folders).
     """
     if not env_config.secrets_only:
-        secret_file = env_config.secret_file.strip()
-        return [Path(secret_file).parent / ".env.keys"] if secret_file else []
+        # Not stripped: encrypt_secret_file hands dotenvx the path as written, and the
+        # key goes beside it, in " config" for " config/.env.secret".
+        secret_file = env_config.secret_file
+        return [Path(secret_file).parent / ".env.keys"] if secret_file.strip() else []
     raw_dir = env_config.secrets_dir.strip()
     if not raw_dir:
         return []

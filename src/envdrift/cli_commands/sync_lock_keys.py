@@ -41,7 +41,9 @@ class _LocalLockKey:
     values: tuple[str, ...] = ()
 
 
-def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> dict[EphemeralKeyId, str]:
+def _sync_lock_keys(
+    request: LockRequest, context: SyncCommandContext, state: _LockState
+) -> dict[EphemeralKeyId, str]:
     """Sync the keys from the vault; return the vault key of each ephemeral mapping.
 
     An ephemeral mapping's key is fetched but never written to disk, so the encrypt
@@ -61,6 +63,7 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> dict[E
     except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
         print_error(f"Key sync failed: {exc}")
         raise typer.Exit(code=1) from None
+    _note_synced_keys_files(sync_result, context, state)
     for service_result in sync_result.services:
         print_service_sync_status(service_result)
     print_sync_result(sync_result)
@@ -73,6 +76,26 @@ def _sync_lock_keys(request: LockRequest, context: SyncCommandContext) -> dict[E
         raise typer.Exit(code=1)
     _stop_on_declined_update(sync_result)
     return _ephemeral_vault_keys(sync_result)
+
+
+def _note_synced_keys_files(
+    sync_result: Any, context: SyncCommandContext, state: _LockState
+) -> None:
+    """Keep each keys file the sync wrote a vault key to, to make git ignore it after.
+
+    lock kept only the keys files of the env files it went on to lock, so one the sync
+    wrote stayed for `git add .` to stage when lock stopped first (a declined update, a
+    key that failed to sync) or skipped the mapping's file (#1091).
+    """
+    from envdrift.sync.result import SyncAction
+
+    name = context.sync_config.env_keys_filename or ".env.keys"
+    for row in sync_result.services:
+        if row.action not in (SyncAction.CREATED, SyncAction.UPDATED):
+            continue
+        keys_file = row.folder_path / name
+        if keys_file not in state.keys_files:
+            state.keys_files.append(keys_file)
 
 
 def _ephemeral_vault_keys(sync_result: Any) -> dict[EphemeralKeyId, str]:
@@ -305,6 +328,6 @@ def _verify_or_sync_lock_keys(
     console.print("[bold cyan]Step 1:[/bold cyan] Verifying keys with vault...")
     console.print()
     if request.sync_keys:
-        state.ephemeral_keys = _sync_lock_keys(request, context)
+        state.ephemeral_keys = _sync_lock_keys(request, context, state)
     else:
         _verify_lock_keys(context, state, runtime)

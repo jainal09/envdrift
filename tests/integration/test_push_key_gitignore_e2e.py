@@ -158,6 +158,32 @@ class TestPushIgnoresTheRealKeyFile:
         ):
             _assert_ignored(git_repo, key_file)
 
+    def test_folder_named_with_a_leading_space(
+        self, git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
+    ) -> None:
+        """The key is beside ``secret_file`` as written, in `` config``: push stripped the
+        path and gitignored ``config/.env.keys``, a file dotenvx never writes."""
+        _write_combine_config(git_repo, " config")
+        # The real dotenvx encrypts it from its folder and writes the key beside it.
+        subprocess.run(
+            ["dotenvx", "encrypt", "-f", ".env.production.secret", "-fk", ".env.keys"],
+            cwd=git_repo / " config",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+
+        result = _run_envdrift(
+            ["push"],
+            cwd=git_repo,
+            integration_pythonpath=integration_pythonpath,
+            envdrift_cmd=envdrift_cmd,
+        )
+
+        assert result.returncode == 0, _flat(result)
+        _assert_ignored(git_repo, " config/.env.keys")
+
     def test_folder_named_with_gitignore_syntax(
         self, git_repo: Path, integration_pythonpath: str, envdrift_cmd: list[str]
     ) -> None:

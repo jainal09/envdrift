@@ -7,6 +7,7 @@ dogfooding the first-run flow.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 import envdrift.cli_commands.encryption as enc
 from envdrift.cli_commands.encryption import _protect_private_keys
+from tests.helpers import run_printed
 
 
 def _git_init(path: Path) -> None:
@@ -375,3 +377,90 @@ class TestSymlinkedKeysFile:
             "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
             "it, run `git rm --cached -- .env.keys` and commit that."
         ]
+
+
+class TestKeysFileInASubmodule:
+    """A keys file, or a link to one, that a submodule tracks is untracked in the submodule.
+
+    git is asked in the submodule's repository whether it tracks the file. The
+    `git rm --cached` the error gave ran in the superproject, where git refused it: the
+    path is in a submodule, so the advice left the key tracked.
+    """
+
+    @pytest.fixture
+    def errors(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        printed: list[str] = []
+        monkeypatch.setattr(enc, "print_error", printed.append)
+        return printed
+
+    @pytest.fixture
+    def upstream(self, tmp_path: Path) -> Path:
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        _git_init(upstream)
+        return upstream
+
+    def _add_submodule(self, upstream: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """``upstream`` as the submodule ``sub`` of a superproject, the working directory."""
+        superproject = upstream.parent / "super"
+        superproject.mkdir()
+        _git_init(superproject)
+        allow_local = ("-c", "protocol.file.allow=always")  # git refuses a local one otherwise
+        _git(superproject, *allow_local, "submodule", "add", "-q", str(upstream), "sub")
+        _git(superproject, "commit", "-q", "-m", "submodule")
+        monkeypatch.chdir(superproject)
+        return superproject / "sub"
+
+    def _tracked(self, repo: Path) -> list[str]:
+        """The paths git tracks in ``repo``."""
+        listed = subprocess.run(  # nosec B603, B607
+            ["git", "ls-files"], cwd=repo, capture_output=True, text=True, check=True
+        )
+        return listed.stdout.splitlines()
+
+    def _untrack(self, error: str, ends: str) -> subprocess.CompletedProcess[str]:
+        """Run the `git rm --cached` that ``error`` gives, which ``ends`` follows, as printed."""
+        untrack = re.search(rf"Run `(git [^`]*rm --cached -- [^`]+)`{ends}", error)
+        assert untrack, error
+        return run_printed(untrack.group(1), Path.cwd())
+
+    def test_a_tracked_keys_file_is_untracked_in_the_submodule(
+        self, upstream: Path, monkeypatch: pytest.MonkeyPatch, errors: list[str]
+    ) -> None:
+        _commit_keys(upstream)
+        submodule = self._add_submodule(upstream, monkeypatch)
+
+        assert _protect_private_keys(Path("sub") / ".env") is False
+
+        assert len(errors) == 1
+        assert errors[0].startswith(
+            f"git tracks {Path('sub') / '.env.keys'}, which holds the private key"
+        ), errors
+        untracked = self._untrack(errors[0], ", commit that")
+        assert untracked.returncode == 0, untracked.stderr
+        assert "Run `git -C sub rm --cached -- .env.keys`, commit that" in errors[0]
+        assert ".env.keys" not in self._tracked(submodule)
+
+    def test_a_tracked_link_is_untracked_in_the_submodule(
+        self, upstream: Path, monkeypatch: pytest.MonkeyPatch, errors: list[str]
+    ) -> None:
+        """The command names the link, where git tracks it, not the file it points to."""
+        shared = upstream.parent / "shared"
+        shared.mkdir()
+        (shared / ".env.keys").write_text("DOTENV_PRIVATE_KEY=abc\n")
+        _symlink(upstream / ".env.keys", shared / ".env.keys")
+        _git(upstream, "add", ".env.keys")
+        _git(upstream, "commit", "-q", "-m", "link")
+        submodule = self._add_submodule(upstream, monkeypatch)
+
+        assert _protect_private_keys(Path("sub") / ".env") is False
+
+        assert len(errors) == 1
+        assert errors[0].startswith(
+            f"git tracks {Path('sub') / '.env.keys'}, a symlink to the private-key file"
+        ), errors
+        untracked = self._untrack(errors[0], " and commit that")
+        assert untracked.returncode == 0, untracked.stderr
+        assert "Run `git -C sub rm --cached -- .env.keys` and commit that" in errors[0]
+        assert ".env.keys" not in self._tracked(submodule)
+        assert (submodule / ".env.keys").is_symlink()

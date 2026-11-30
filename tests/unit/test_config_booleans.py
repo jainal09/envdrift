@@ -9,15 +9,14 @@ Sections validated at load time now refuse such a value with a clean config erro
 ``[partial_encryption]`` and ``[guardian]`` defer their validation so a mistake in them
 never fails a command that does not use them (#413), so their booleans are refused where
 a command reads them. These tests load real files from ``tmp_path`` and drive the real
-CLI with ``CliRunner``.
+CLI with ``CliRunner``. The one that runs the ``lock`` CLI needs the dotenvx binary to
+reach the config, so it is in ``tests/integration/test_config_booleans_e2e.py``.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
-from textwrap import dedent
 
 import pytest
 from typer.testing import CliRunner
@@ -33,18 +32,13 @@ from envdrift.config import (
 )
 from envdrift.scanner.base import EXIT_OPERATIONAL_ERROR
 from envdrift.sync.config import SyncConfig, SyncConfigError
+from tests.lock_helpers import (
+    _flat,
+    _write,
+    quoted_partial_fixture,  # noqa: F401  (fixture: quoted_partial)
+)
 
 runner = CliRunner()
-
-
-def _flat(output: str) -> str:
-    """Normalize Rich output for substring asserts (CI wraps narrow COLUMNS)."""
-    return " ".join(output.split())
-
-
-def _write(path: Path, text: str) -> Path:
-    path.write_text(dedent(text), encoding="utf-8")
-    return path
 
 
 # Every boolean setting of a section that is validated when the config loads.
@@ -284,28 +278,6 @@ class TestDeferredBooleans:
 class TestDeferredBooleanCommands:
     """Each command that reads a deferred boolean refuses a quoted one cleanly."""
 
-    @pytest.fixture
-    def quoted_partial(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        _write(
-            tmp_path / "envdrift.toml",
-            """\
-            [vault]
-            provider = "aws"
-
-            [[vault.sync.mappings]]
-            secret_name = "svc-key"
-            folder_path = "svc"
-            environment = "production"
-
-            [partial_encryption]
-            enabled = "false"
-            """,
-        )
-        (tmp_path / "svc").mkdir()
-        (tmp_path / "svc" / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
-        monkeypatch.chdir(tmp_path)
-        return tmp_path
-
     @pytest.mark.parametrize("command", ["push", "pull-partial"])
     def test_partial_commands_refuse_a_quoted_enabled(
         self, quoted_partial: Path, command: str
@@ -332,19 +304,6 @@ class TestDeferredBooleanCommands:
         captured = capsys.readouterr()
         out = _flat(captured.out + captured.err)
         assert "[partial_encryption] enabled must be a boolean (true or false)" in out
-
-    @pytest.mark.skipif(shutil.which("dotenvx") is None, reason="dotenvx binary not installed")
-    def test_lock_refuses_a_quoted_enabled(self, quoted_partial: Path) -> None:
-        before = (quoted_partial / "svc" / ".env.production").read_bytes()
-
-        result = runner.invoke(app, ["lock", "--force"])
-
-        assert result.exit_code == 1, result.output
-        assert isinstance(result.exception, SystemExit), repr(result.exception)
-        out = _flat(result.output)
-        assert "[partial_encryption] enabled must be a boolean (true or false)" in out
-        assert "Lock complete" not in out
-        assert (quoted_partial / "svc" / ".env.production").read_bytes() == before
 
     def test_guard_json_reports_a_quoted_enabled_as_a_config_error(
         self, quoted_partial: Path

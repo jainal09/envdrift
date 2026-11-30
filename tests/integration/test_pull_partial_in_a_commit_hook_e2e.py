@@ -119,3 +119,47 @@ def test_pull_partial_in_a_commits_hook_calls_a_file_marked_before_protected(
     assert "They are marked skip-worktree" in out, out
     assert _git(git_repo, env, "ls-files", "-v", "--", _SECRET).stdout.split()[0] == "S"
     assert _SECRET not in _git(git_repo, env, "add", "--dry-run", "-A").stdout
+
+
+@pytest.mark.parametrize("marked_in", [".git/index", "staging"])
+def test_pull_partial_in_a_partial_commits_hook_with_an_index_of_the_users_own(
+    git_repo: Path,
+    integration_env: dict[str, str],
+    tmp_path_factory: pytest.TempPathFactory,
+    marked_in: str,
+) -> None:
+    """``git commit <path>`` made with GIT_INDEX_FILE ``staging``, an index of the user's own.
+
+    git gives the hook next-index-<pid>.lock and keeps ``staging``, which the hook is not
+    told. The pull took ``.git/index`` for the index git keeps: with a mark there it said
+    the file was marked, while ``staging`` had none, and ``git add .`` with it staged the
+    plaintext. It cannot tell which index git keeps, so it names the file in its DANGER
+    warning, even when ``staging`` has the mark.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in the panel is folded
+    _commit_the_encrypted_secret(git_repo, env)
+    own = {**env, "GIT_INDEX_FILE": str(tmp_path_factory.mktemp("index") / "staging")}
+    _git(git_repo, own, "read-tree", "HEAD")
+    marking = own if marked_in == "staging" else env
+    _git(git_repo, marking, "update-index", "--skip-worktree", "--", _SECRET)
+
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "a.txt"], git_repo, own
+    )
+
+    out = " ".join((commit.stdout + commit.stderr).replace("│", " ").split())
+    assert commit.returncode == 0, out
+    assert f"JWT_SECRET={_JWT_VALUE}" in (git_repo / _SECRET).read_text(encoding="utf-8")
+    assert "Decrypted config/.env.production.secret" in out, out
+    assert "They are marked skip-worktree" not in out, out
+    assert "No Git Protection Applied" in out, out
+    shown = native_path(_SECRET)
+    assert f"{shown} (marked only in the index of the commit in progress (next-index-" in out, out
+    assert (
+        "which git may discard: envdrift cannot identify the index git keeps, the one your "
+        "GIT_INDEX_FILE named)"
+    ) in out, out
+    flag = _git(git_repo, own, "ls-files", "-v", "--", _SECRET).stdout.split()[0]
+    assert flag == ("S" if marked_in == "staging" else "H")
+    staged = _git(git_repo, own, "add", "--dry-run", "-A").stdout
+    assert (_SECRET in staged) is (flag == "H"), staged

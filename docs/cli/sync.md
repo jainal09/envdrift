@@ -80,9 +80,10 @@ Only required when using legacy configs or overriding the TOML defaults.
 ### `--verify`
 
 Check only mode. Reports differences without modifying files, git hooks included: with
-`[git_hook_check]` configured, a hook that is missing is reported as a warning, which does
-not change the exit code, and `envdrift sync` without `--verify` sets it up, or says why it
-cannot. A `[git_hook_check]` setting that is wrong (an unknown `method`, or
+`[git_hook_check]` configured, a hook that is missing, or that envdrift's checks do not run
+in (a Python hook, say), is reported as a warning, which does not change the exit code, and
+`envdrift sync` without `--verify` sets it up, or says why it cannot and exits 1. A
+`[git_hook_check]` setting that is wrong (an unknown `method`, or
 `"precommit.yaml"` without `precommit_config`) exits 1, as it does for `envdrift sync`: it
 is wrong in every checkout.
 
@@ -401,7 +402,8 @@ Update local file with vault value? (y/N):
 Answering `n` keeps the local key and reports the service as skipped. The local key
 still differs from the vault's, so the summary ends with
 `1 update(s) declined: the local key was kept` instead of
-`All services synced successfully`.
+`All services synced successfully`. When another service failed, that line follows
+`Sync completed with errors`, so the decline is reported either way.
 
 ### Verify Mode (`--verify`)
 

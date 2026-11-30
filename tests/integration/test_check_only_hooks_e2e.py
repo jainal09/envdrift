@@ -24,6 +24,8 @@ from pathlib import Path
 import pytest
 from tests.integration.conftest import VAULT_ROOT_TOKEN
 
+from envdrift.integrations.hook_check import _PRE_COMMIT_HOOK_LINES, _format_hook_block
+
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(shutil.which("dotenvx") is None, reason="dotenvx binary not installed"),
@@ -134,6 +136,43 @@ def test_lock_check_writes_no_direct_git_hook(git_repo: Path, env: dict[str, str
     assert result.returncode == 0, out
     assert sorted(path.name for path in hooks.iterdir()) == before
     assert "pre-commit (not found), pre-push (not found)" in out, out
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        ("#!/usr/bin/env python3\nimport sys\n", "it runs with python3, not a shell"),
+        ("#!/bin/sh -n\n{block}", "it runs with sh -n, which runs none of its commands"),
+    ],
+    ids=["python", "noexec"],
+)
+def test_lock_check_warns_about_a_hook_that_lock_refuses(
+    git_repo: Path, env: dict[str, str], content: str, problem: str
+) -> None:
+    """``envdrift lock`` exits 1 on a hook its checks cannot run in; ``lock --check`` warns.
+
+    The check sets up no hook, so its exit code stays the verdict on the files (CodeRabbit,
+    PR #1107). The noexec hook holds envdrift's block, which counted as installed.
+    """
+    _encrypted_project(git_repo, env)
+    (git_repo / "envdrift.toml").write_text(_DIRECT_METHOD + "\n" + _DUMMY_VAULT, encoding="utf-8")
+    hook = git_repo / ".git" / "hooks" / "pre-commit"
+    original = content.format(block=_format_hook_block(_PRE_COMMIT_HOOK_LINES))
+    hook.write_text(original, encoding="utf-8")
+    hook.chmod(0o755)
+
+    check = _run(["lock", "--check"], git_repo, env)
+    lock = _run(["lock"], git_repo, env)
+
+    out = _flat(check)
+    assert check.returncode == 0, out
+    assert "Check complete! All files are already encrypted." in out, out
+    assert f"[WARN] Missing envdrift git hook(s) in {hook.parent.resolve()}: " in out, out
+    assert f"pre-commit ({problem})" in out, out
+    assert lock.returncode == 1, _flat(lock)
+    assert f"[ERROR] Failed to update git hooks in {hook.parent.resolve()}: " in _flat(lock)
+    assert f"{hook.resolve()}: {problem}" in _flat(lock), _flat(lock)
+    assert hook.read_text(encoding="utf-8") == original
 
 
 @pytest.mark.parametrize(

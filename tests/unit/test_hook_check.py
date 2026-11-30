@@ -199,8 +199,65 @@ class TestInjectHookBlock:
             )
 
     @pytest.mark.parametrize(
+        "first_line", ["#!/usr/bin/env -Spython3", "#!/usr/bin/env --split-string=python3"]
+    )
+    def test_finds_the_program_in_the_value_of_envs_s_option(self, first_line: str):
+        """Attached to env's ``-S``, python3 went for an option of env's, and the hook for a
+        shell script: the Python hook got the shell lines (CodeRabbit, PR #1107)."""
+        with pytest.raises(hook_check.HookScriptError, match="it runs with python3, not a shell"):
+            hook_check._inject_hook_block(f"{first_line}\nprint(1)\n", _LINES)
+
+    @pytest.mark.parametrize(
+        "first_line", ["#!/usr/bin/env", "#!/usr/bin/env -i", "#!/usr/bin/env -S"]
+    )
+    def test_refuses_a_hook_whose_env_names_no_program(self, first_line: str):
+        """Such an env runs the hook itself again, forever: no shell runs it."""
+        with pytest.raises(hook_check.HookScriptError, match="it runs with env, not a shell"):
+            hook_check._inject_hook_block(f"{first_line}\necho ok\n", _LINES)
+
+    @pytest.mark.parametrize(
+        ("first_line", "command"),
+        [
+            ("#!/bin/sh -n", "sh -n"),
+            ("#!/bin/bash -ne", "bash -n"),
+            ("#!/bin/sh -en", "sh -n"),
+            ("#!/usr/bin/env -S bash -x -n", "bash -n"),
+            ("#!/usr/bin/env -S sh -eo noexec", "sh -o noexec"),
+            ("#!/bin/sh -s", "sh -s"),
+            ("#!/bin/bash -D", "bash -D"),
+            ("#!/bin/bash -eD", "bash -D"),
+            ("#!/bin/bash --dump-strings", "bash --dump-strings"),
+            ("#!/bin/bash --dump-po-strings", "bash --dump-po-strings"),
+            ("#!/bin/bash --help", "bash --help"),
+            ("#!/usr/bin/env -S bash --pretty-print", "bash --pretty-print"),
+            ("#!/bin/bash --version", "bash --version"),
+        ],
+    )
+    def test_refuses_a_shell_that_runs_none_of_the_hook(self, first_line: str, command: str):
+        """With -n (noexec) the shell reads the hook and runs none of it, envdrift's checks
+        included, yet they counted as installed (CodeRabbit, PR #1107). With -s it reads its
+        commands from its standard input instead."""
+        with pytest.raises(
+            hook_check.HookScriptError, match=f"it runs with {command}, which runs none of its"
+        ):
+            hook_check._inject_hook_block(f"{first_line}\necho ok\n", _LINES)
+
+    @pytest.mark.parametrize(
         "first_line",
-        ["#!/bin/sh", "#!/bin/bash -e", "#!/usr/bin/env bash", "#!/usr/bin/env -S zsh -f", "#!"],
+        [
+            "#!/bin/sh",
+            "#!/bin/bash -e",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S zsh -f",
+            "#!",
+            # Options that run the hook's commands, -n's long look-alikes included.
+            "#!/bin/bash -x",
+            "#!/bin/sh +n",
+            "#!/bin/bash --norc",
+            "#!/bin/bash --noprofile",
+            "#!/usr/bin/env -S bash -euo pipefail",
+            "#!/usr/bin/env -Sbash",
+        ],
     )
     def test_accepts_every_shell(self, first_line: str):
         new_content, updated = hook_check._inject_hook_block(
@@ -451,10 +508,26 @@ class TestCheckDirectHooks:
             "#!/usr/bin/env bash\nif true; then\n    exec true\nfi\n{block}",
             # A Python hook cannot run shell lines.
             "#!/usr/bin/env python3\n{block}",
+            # Nor one whose env has python3 attached to its -S (CodeRabbit, PR #1107).
+            "#!/usr/bin/env -Spython3\n{block}",
+            # A shell with -n (noexec) or -s runs none of the hook's lines.
+            "#!/bin/sh -n\n{block}",
+            "#!/usr/bin/env -S sh -o noexec\n{block}",
+            "#!/bin/sh -s\n{block}",
             # The block without its end line.
             "#!/bin/sh\n# >>> envdrift hook: pre-commit\n",
         ],
-        ids=["mentions-envdrift", "after-exec", "after-if-exec", "python", "no-end-line"],
+        ids=[
+            "mentions-envdrift",
+            "after-exec",
+            "after-if-exec",
+            "python",
+            "env-S-python",
+            "noexec",
+            "env-S-o-noexec",
+            "stdin",
+            "no-end-line",
+        ],
     )
     def test_checks_that_cannot_run_are_not_installed(self, tmp_path: Path, content: str):
         hooks_dir = tmp_path / "hooks"
@@ -663,6 +736,39 @@ class TestEnsureGitHookSetup:
         assert errors[0].startswith(f"Failed to update git hooks in {hooks_dir.resolve()}: ")
         assert f"{hook}: it runs with python3, not a shell" in errors[0]
         assert (hooks_dir / "pre-commit").read_text() == original
+
+    def test_direct_refuses_a_hook_whose_shell_runs_none_of_it(self, tmp_path: Path):
+        """It added its checks after ``#!/bin/bash -ne`` and reported success: none of them ran."""
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        original = "#!/bin/bash -ne\necho ok\n"
+        _write_hook(hooks_dir / "pre-commit", original)
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path)
+
+        hook = hooks_dir.resolve() / "pre-commit"
+        assert len(errors) == 1
+        assert errors[0].startswith(f"Failed to update git hooks in {hooks_dir.resolve()}: ")
+        assert f"{hook}: it runs with bash -n, which runs none of its commands" in errors[0]
+        assert (hooks_dir / "pre-commit").read_text() == original
+
+    def test_direct_check_names_a_hook_whose_shell_runs_none_of_it(self, tmp_path: Path):
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        pre_push = hook_check._format_hook_block(hook_check._PRE_PUSH_HOOK_LINES)
+        _write_hook(
+            hooks_dir / "pre-commit", "#!/bin/sh -n\n" + hook_check._format_hook_block(_LINES)
+        )
+        _write_hook(hooks_dir / "pre-push", f"#!/bin/sh\n{pre_push}")
+        config = EnvdriftConfig(git_hook_check=GitHookCheckConfig(method="direct git hook"))
+
+        errors = ensure_git_hook_setup(config=config, start_dir=tmp_path, auto_fix=False)
+
+        assert errors == [
+            f"Missing envdrift git hook(s) in {hooks_dir.resolve()}: pre-commit (it runs with "
+            "sh -n, which runs none of its commands)"
+        ]
 
     @pytest.mark.parametrize("name", list(_NOT_ENVDRIFTS_BLOCKS))
     def test_direct_puts_its_checks_in_place_of_a_block_that_is_not_envdrifts(

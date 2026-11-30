@@ -508,7 +508,7 @@ class TestKeysFileStaysUnstaged:
         assert f"git tracks {native_path('svc/.env.keys')}, which holds the private key" in out
         assert "ready to commit" not in out
         assert "Lock complete" not in out
-        untrack = re.search(r"Run `(git rm --cached -- [^`]+)`, commit that", out)
+        untrack = re.search(r"Run `(git -C svc rm --cached -- [^`]+)`, commit that", out)
         assert untrack, out
         untracked = run_printed(untrack.group(1), repo, env)
         assert untracked.returncode == 0, untracked.stdout + untracked.stderr
@@ -531,11 +531,14 @@ class TestKeysFileStaysUnstaged:
         assert "ready to commit" not in out
         assert "svc/.env.keys" in _git(repo, env, "add", "-A", "--dry-run")
 
-    def _partial_environment(self, repo: Path) -> Path:
-        """A partial-encryption environment in ``partial``, a folder that holds no key."""
+    def _partial_environment(self, repo: Path, name: str = "partial") -> Path:
+        """A partial-encryption environment in the folder ``name``, which holds no key."""
         config = repo / "envdrift.toml"
-        config.write_text(config.read_text(encoding="utf-8") + PARTIAL_CONFIG, encoding="utf-8")
-        folder = repo / "partial"
+        config.write_text(
+            config.read_text(encoding="utf-8") + PARTIAL_CONFIG.replace('"partial/', f'"{name}/'),
+            encoding="utf-8",
+        )
+        folder = repo / name
         folder.mkdir()
         (folder / ".env.production.clear").write_text("PUBLIC_URL=x\n", encoding="utf-8")
         (folder / ".env.production.secret").write_text("DB_PASSWORD=plain\n", encoding="utf-8")
@@ -583,6 +586,36 @@ class TestKeysFileStaysUnstaged:
         ) in out
         assert "ready to commit" not in out
         assert "partial/.env.keys" in _git(repo, env, "add", "-A", "--dry-run")
+
+    def test_the_keys_file_of_a_secret_file_in_a_folder_with_a_leading_space_is_gitignored(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """The key is beside ``secret_file`` as written, in `` partial``. lock stripped the
+        path, made git ignore ``partial/.env.keys``, a file that is not there, and said the
+        files were ready to commit while `git add -A` staged the key."""
+        folder = self._partial_environment(repo, " partial")
+        # The real dotenvx encrypts it from its folder and writes the key beside it.
+        subprocess.run(
+            ["dotenvx", "encrypt", "-f", ".env.production.secret", "-fk", ".env.keys"],
+            cwd=folder,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+
+        result = _lock(envdrift_cmd, ["--all", "--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 0, out
+        assert "skipped (already encrypted)" in out
+        assert "ready to commit" in out
+        assert "DOTENV_PRIVATE_KEY_PRODUCTION_SECRET=" in (folder / ".env.keys").read_text(
+            encoding="utf-8"
+        )
+        assert " partial/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+        _git(repo, env, "check-ignore", "-q", " partial/.env.keys")
 
     def test_a_symlinked_keys_file_is_gitignored_as_the_link(
         self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]

@@ -199,3 +199,79 @@ class TestSymlinkedKeysFile:
         assert untracked.returncode == 0, _flat(untracked)
         assert ".env.keys" not in _git(git_repo, env, "add", "--dry-run", "-A")
         assert (git_repo / ".env.keys").is_symlink()
+
+
+class TestKeysFileInASubmodule:
+    """A keys file, or a link to one, that a submodule tracks is untracked in the submodule.
+
+    git is asked in the submodule's repository whether it tracks the file. The
+    `git rm --cached` the error gave ran in the superproject, where git refused it: the
+    path is in a submodule, so the advice left the key tracked.
+    """
+
+    @pytest.fixture
+    def upstream(self, tmp_path_factory: pytest.TempPathFactory, env: dict[str, str]) -> Path:
+        upstream = tmp_path_factory.mktemp("upstream")
+        _git(upstream, env, "init", "-q")
+        return upstream
+
+    def _add_submodule(self, git_repo: Path, env: dict[str, str], upstream: Path) -> Path:
+        """``upstream`` as the submodule ``services/api`` of ``git_repo``, with a file to encrypt."""
+        allow_local = ("-c", "protocol.file.allow=always")  # git refuses a local one otherwise
+        _git(git_repo, env, *allow_local, "submodule", "add", "-q", str(upstream), "services/api")
+        _git(git_repo, env, "commit", "-q", "-m", "submodule")
+        submodule = git_repo / "services" / "api"
+        (submodule / "t.env").write_text("API_KEY=" + "abc-" + "123\n", encoding="utf-8")
+        return submodule
+
+    def test_a_tracked_keys_file_is_untracked_in_the_submodule(
+        self, git_repo: Path, env: dict[str, str], envdrift_cmd: list[str], upstream: Path
+    ) -> None:
+        (upstream / ".env.keys").write_text("DOTENV_PRIVATE_KEY_T=" + "old\n", encoding="utf-8")
+        _git(upstream, env, "add", ".env.keys")
+        _git(upstream, env, "commit", "-q", "-m", "keys")
+        submodule = self._add_submodule(git_repo, env, upstream)
+
+        result = _run([*envdrift_cmd, "encrypt", "services/api/t.env"], git_repo, env)
+
+        out = _flat(result)
+        assert result.returncode == 1, out
+        keys = native_path("services/api/.env.keys")
+        assert f"git tracks {keys}, which holds the private key" in out, out
+        assert "encrypted:" in (submodule / "t.env").read_text(encoding="utf-8")
+        untrack = re.search(r"Run `(git [^`]*rm --cached -- [^`]+)`, commit that", out)
+        assert untrack, out
+        untracked = run_printed(untrack.group(1), git_repo, env)
+        assert untracked.returncode == 0, _flat(untracked)
+        assert ".env.keys" not in _git(submodule, env, "ls-files")
+        assert ".env.keys" not in _git(submodule, env, "add", "--dry-run", "-A")
+
+    def test_a_tracked_link_is_untracked_in_the_submodule(
+        self,
+        git_repo: Path,
+        env: dict[str, str],
+        envdrift_cmd: list[str],
+        upstream: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        """The command names the link, where git tracks it, not the file it points to."""
+        shared = tmp_path_factory.mktemp("shared")
+        (shared / ".env.keys").write_bytes(b"")
+        _symlink(upstream / ".env.keys", shared / ".env.keys")
+        _git(upstream, env, "add", ".env.keys")
+        _git(upstream, env, "commit", "-q", "-m", "link")
+        submodule = self._add_submodule(git_repo, env, upstream)
+
+        result = _run([*envdrift_cmd, "encrypt", "services/api/t.env"], git_repo, env)
+
+        out = _flat(result)
+        assert result.returncode == 1, out
+        link = native_path("services/api/.env.keys")
+        assert f"git tracks {link}, a symlink to the private-key file" in out, out
+        untrack = re.search(r"Run `(git [^`]*rm --cached -- [^`]+)` and commit that", out)
+        assert untrack, out
+        untracked = run_printed(untrack.group(1), git_repo, env)
+        assert untracked.returncode == 0, _flat(untracked)
+        assert ".env.keys" not in _git(submodule, env, "ls-files")
+        assert ".env.keys" not in _git(submodule, env, "add", "--dry-run", "-A")
+        assert (submodule / ".env.keys").is_symlink()

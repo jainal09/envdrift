@@ -215,23 +215,23 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
     ``reason`` is ``unignored_paths``'s: None when git says it does not ignore the file.
     Through a symlink that file is the one the link leads to, which git was asked about:
     named by the link, the error gave a `git rm --cached` that matched no file git tracks.
-    So it names that file, and untracks it where git finds it (``_git_for_written_file``).
+    So it names that file. The command untracks it where git finds it, in its folder
+    (``_git_for_written_file``): git is asked in the repository there, a submodule's say,
+    and run from the superproject the command was refused.
     """
     from envdrift.core.partial_encryption import (
-        _command_word,
         _git_for_written_file,
         _shown,
         _through_symlink,
     )
 
     held, name, holds = keys_file, str(keys_file), "which holds the private key"
-    untrack = f"`git rm --cached -- {_command_word(str(keys_file))}`"
+    git, word = _git_for_written_file(keys_file)
+    untrack = f"`{git} rm --cached -- {word}`"
     if _through_symlink(keys_file):
         held = keys_file.resolve()
         name = str(_shown(held))
         holds += f" ({keys_file} leads to it through a symlink)"
-        git, word = _git_for_written_file(keys_file)
-        untrack = f"`{git} rm --cached -- {word}`"
     if reason is not None:
         return (
             f"git could not say whether it ignores {name} ({reason}), {holds}, so envdrift "
@@ -268,7 +268,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
     link's place, and `git commit -a` then commits the key. ``reason`` is
     ``unignored_paths``'s: None when git says it does not ignore the link.
     """
-    from envdrift.core.partial_encryption import _command_word, _shown
+    from envdrift.core.partial_encryption import _shown
 
     link_to = f"a symlink to the private-key file {_shown(link.resolve())}"
     if reason is not None:
@@ -276,7 +276,8 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
             f"git could not say whether it ignores {link} ({reason}), {link_to}, so envdrift "
             "cannot make sure `git add .` would not stage it. Never commit it."
         )
-    untrack = f"`git rm --cached -- {_command_word(str(link))}`"
+    git, word = _git_for_link(link)
+    untrack = f"`{git} rm --cached -- {word}`"
     try:
         tracked: bool | None = git_tracks(link, follow_symlinks=False)
     except GitError:
@@ -299,6 +300,21 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
         "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
         f"it, run {untrack} and commit that."
     )
+
+
+def _git_for_link(link: Path) -> tuple[str, str]:
+    """The ``git`` to type, and the name to give, to act on the symlink ``link`` itself.
+
+    git tracks the link in the repository of its folder, which ``git_tracks`` asks: a
+    submodule's, say, where git run from the superproject refused the command. So the
+    command runs git in that folder (``git -C``), unless it is the working directory,
+    and names the link there. ``_git_for_written_file`` names the file the link leads to.
+    """
+    from envdrift.core.partial_encryption import _command_word, _shown
+
+    folder = _shown(link.parent.resolve())
+    git = "git" if folder == Path() else f"git -C {_command_word(str(folder))}"
+    return git, _command_word(link.name)
 
 
 def _protect_private_keys_or_exit(env_file: Path) -> None:

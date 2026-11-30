@@ -165,9 +165,10 @@ Exits 1 when any file still needs encryption (including, with `--all`,
 partial-encryption `.secret` files); exits 0 only when everything is encrypted.
 
 It sets up no git hooks either. With `[git_hook_check]` configured, a hook that is
-missing (from `.git/hooks`, or `.pre-commit-config.yaml`) is reported as a warning, and
-the exit code stays the verdict on the files: `envdrift lock` without `--check` sets the
-hook up, or says why it cannot. A `[git_hook_check]` setting that is wrong (an unknown
+missing (from `.git/hooks`, or `.pre-commit-config.yaml`), or that envdrift's checks do
+not run in (a Python hook, say), is reported as a warning, and the exit code stays the
+verdict on the files: `envdrift lock` without `--check` sets the hook up, or says why it
+cannot and exits 1. A `[git_hook_check]` setting that is wrong (an unknown
 `method`, or `"precommit.yaml"` without `precommit_config`) exits 1, as it does for
 `envdrift lock`: it is wrong in every checkout.
 
@@ -247,6 +248,15 @@ replaced key is kept in `<env_keys_filename>.backup.<timestamp>` next to the key
 For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
 a file whose public key is not the vault key's, or that holds encrypted values but no
 public key, is an error, and no local keys file is consulted or re-labeled.
+A public key that is the vault key's is not enough, since each value keeps the key it was
+encrypted with (one copied in from another environment's file, say). So dotenvx decrypts
+every encrypted value with the vault key, and discards it: the key is passed in its
+environment and never written to disk, and the file is checked as a copy in a temporary
+directory, so no keys file beside it is read. A value it cannot decrypt makes the file an
+error naming the vault key and the value, also with `--check`, and a partially encrypted
+file is checked before `lock` re-encrypts it. When dotenvx cannot run that check, the file
+is an error too: `lock` never reports a file it could not check as encrypted with the vault
+key.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
 `.env.localenv`), `lock` finds the key by the file's public key and saves the same key under
@@ -262,15 +272,20 @@ dotenvx writes a new private key to the keys file when the folder holds none. Af
 done with the files, `lock` makes git ignore each keys file it wrote or used, as
 [`encrypt`](encrypt.md) does. With `--all` that includes the `.env.keys` next to each
 partial-encryption `.secret` file, where dotenvx writes the key it encrypts that file
-with. For each keys file, `lock` adds it to the repository's `.gitignore` (saying so)
-and then asks git whether it ignores it. An entry has no effect on a file git already tracks,
-nor on one that a later `!` rule re-includes, so in those cases `lock` exits 1 and names the
-file, never saying the files are ready to commit. For a committed keys file it says to run
-`git rm --cached -- <file>`, commit that, and rotate the keys its history holds; for a `!`
-rule, to remove or narrow it. A `.gitignore` that cannot be read or written is an error too.
-`--check` changes nothing, so it adds no entry. A keys file that is a symlink is two paths to
-git, the link and the file it points to, and each is gitignored and checked where git would
-stage it, as `encrypt` does: a committed link is an error as well.
+with. It also includes each keys file `--sync-keys` writes the vault key to, even when
+`lock` then stops before encrypting (a declined update, a key that failed to sync) or
+skips that mapping's file. For each keys file, `lock` adds it to the repository's
+`.gitignore` (saying so) and then asks git whether it ignores it. An entry has no effect on
+a file git already tracks, nor on one that a later `!` rule re-includes, so in those cases
+`lock` exits 1 and names the file, never saying the files are ready to commit. For a
+committed keys file it says to run `git -C <folder> rm --cached -- <name>`, commit that, and
+rotate the keys its history holds: git runs in the keys file's folder, where it finds the
+repository that tracks the file (a submodule's, say). For a `!` rule, it says to remove or
+narrow it. A `.gitignore` that cannot be read or written is an error too. `--check` changes
+nothing, so it adds no entry, except for a keys file `--sync-keys` wrote: the sync still
+writes the vault key with `--check`. A keys file that is a symlink is two paths to git, the
+link and the file it points to, and each is gitignored and checked where git would stage
+it, as `encrypt` does: a committed link is an error as well.
 
 ## Smart Encryption
 
@@ -520,6 +535,8 @@ The `lock` command catches many edge cases and provides helpful warnings and err
 | `is not a valid dotenvx key` | The held value is not a key dotenvx can use: nothing was encrypted, and an already encrypted file counts as an error |
 | `encrypted with another public key` | The file is not encrypted with the key held for it |
 | `holds encrypted values but no DOTENV_PUBLIC_KEY` | Nothing shows which key the values need; restore the file's public-key line |
+| `cannot decrypt every value in it` | An ephemeral mapping's vault key does not decrypt a value of the file; replace it with its plaintext |
+| `could not check that ... decrypts every value in it` | dotenvx could not run the ephemeral mapping's decryption check, so the file is not reported as encrypted |
 | `holds two different keys for <file>` | A custom filename's key and the canonical key differ; neither is overwritten |
 | `cannot re-label its key` | The renamed file's key could not be saved under the expected name; nothing changed |
 

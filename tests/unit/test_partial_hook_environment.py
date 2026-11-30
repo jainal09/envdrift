@@ -420,6 +420,8 @@ def test_a_failed_mark_of_a_file_dot_git_index_marks_is_not_one_git_may_discard(
     _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
     git_dir = repo / ".git"
     shutil.copyfile(git_dir / "index", git_dir / name)
+    if name != "index.lock":  # git commit <path> holds .git/index locked too, as index.lock
+        shutil.copyfile(git_dir / "index", git_dir / "index.lock")
     (git_dir / f"{name}.lock").write_text("", encoding="utf-8")  # another git holds it
     monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / name))
     monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
@@ -428,6 +430,32 @@ def test_a_failed_mark_of_a_file_dot_git_index_marks_is_not_one_git_may_discard(
     assert _git_skip_worktree(secret) is False
 
     assert unprotected_reason(secret) == "skip-worktree failed"
+
+
+def test_a_partial_commits_mark_is_not_called_applied_when_git_keeps_another_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook of ``git commit <path>`` made with an index of the user's own (GIT_INDEX_FILE).
+
+    git gives the hook next-index-<pid>.lock, and holds the index it keeps locked: that one,
+    not .git/index, so no .git/index.lock is next to the hook's index. envdrift took
+    .git/index for the index git keeps, and called the mark applied for the mark it had.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    git_dir = repo / ".git"
+    shutil.copyfile(git_dir / "index", git_dir / "next-index-4242.lock")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / "next-index-4242.lock"))
+    monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
+    secret = repo / "config" / ".env.secret"
+
+    assert _git_skip_worktree(secret) is False
+
+    assert unprotected_reason(secret) == (
+        "marked only in the index of the commit in progress (next-index-4242.lock), which git "
+        "may discard: envdrift cannot identify the index git keeps, the one your "
+        "GIT_INDEX_FILE named"
+    )
 
 
 def test_a_mark_git_cannot_be_asked_about_is_not_called_kept(
@@ -499,3 +527,51 @@ def test_a_hooks_mark_in_an_index_named_dot_lock_is_called_applied_when_git_keep
         assert (
             "REASON=marked only in the index of the commit in progress (staging.lock.lock)"
         ) in hook_output, hook_output
+
+
+# git commit <path> made with an index of the user's own, staging (GIT_INDEX_FILE): the index
+# that marks the secret file before the commit, and the flag staging has once git is done.
+_OWN_INDEX_PARTIAL_COMMITS = {
+    # .git/index, which git does not keep here: the hook's mark goes with next-index-<pid>.lock.
+    ".git/index": "H",
+    # staging, which git keeps, with its mark.
+    "staging": "S",
+}
+
+
+@pytest.mark.parametrize("marked_in", list(_OWN_INDEX_PARTIAL_COMMITS))
+def test_a_partial_commits_hook_calls_no_mark_applied_with_an_index_of_the_users_own(
+    tmp_path: Path, marked_in: str
+) -> None:
+    """A real ``pre-commit`` hook of ``git commit <path>`` made with an index named ``staging``.
+
+    git gives the hook next-index-<pid>.lock, and keeps ``staging``, which it names nowhere
+    in the hook's environment. envdrift took ``.git/index`` for the index git keeps: a mark
+    only that one had was called applied, while ``staging`` had none, and ``git add .`` with
+    it staged the plaintext. envdrift cannot tell which index git keeps, so it calls no mark
+    applied there, not even one ``staging`` has.
+    """
+    flag = _OWN_INDEX_PARTIAL_COMMITS[marked_in]
+    repo = _repo_tracking_a_secret(tmp_path)
+    index = tmp_path / "staging"
+    own = {**_outside_the_hook(), "GIT_INDEX_FILE": str(index)}
+    _git(repo, "read-tree", "HEAD", env=own)
+    marking = own if marked_in == "staging" else None
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret", env=marking)
+    (repo / "config" / ".env.secret").write_text("API_KEY=" + "plain\n", encoding="utf-8")
+
+    commit = _commit_with_a_marking_hook(repo, "partial", index)
+
+    hook_output = commit.stdout + commit.stderr  # git sends a hook's stdout to stderr
+    assert commit.returncode == 0, hook_output
+    assert "MARKED=False" in hook_output, hook_output
+    assert (
+        "REASON=marked only in the index of the commit in progress (next-index-"
+    ) in hook_output, hook_output
+    assert (
+        "which git may discard: envdrift cannot identify the index git keeps, the one your "
+        "GIT_INDEX_FILE named"
+    ) in hook_output, hook_output
+    assert _flag(repo, "config/.env.secret", index=index) == flag
+    staged = _git(repo, "add", "--dry-run", "-A", env=own)
+    assert ("config/.env.secret" in staged) is (flag == "H"), staged

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -449,7 +452,9 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
     """Fail an ephemeral mapping's encrypted file that its vault key cannot decrypt.
 
     With no keys file to compare, lock used to report any encrypted file as
-    "already encrypted", whatever key its header names, and exit 0 (#967).
+    "already encrypted", whatever key its header names, and exit 0 (#967). A
+    header that names the vault key does not make the values its, so they are
+    decrypted with it too.
     """
     from envdrift.integrations.dotenvx_keys import held_values_problem, unverifiable_ciphertext
 
@@ -460,13 +465,60 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
             f"the file holds encrypted values but no DOTENV_PUBLIC_KEY to check {key_name} against"
         )
     if problem is None:
-        return False
+        return _vault_key_cannot_decrypt(file, vault_key, content, state)
     _record_lock_key_error(
         file.env_file,
         f"{problem} (the vault key, kept off disk by ephemeral_keys), so the vault key "
         f"cannot decrypt it. Decrypt it with the key it was encrypted with, then lock again",
         state,
     )
+    return True
+
+
+def _vault_key_cannot_decrypt(
+    file: _LockFile, vault_key: str, content: str, state: _LockState
+) -> bool:
+    """Fail an ephemeral mapping's file that holds a value its vault key does not decrypt.
+
+    Each value keeps the key it was encrypted with, whatever the header says: one
+    copied in from another environment's file passed as "already encrypted". So
+    dotenvx decrypts every ciphertext with the vault key and discards it, as
+    ``sync --check-decryption`` tests an ephemeral key: the key goes in dotenvx's
+    environment, never on disk (#968), with every other ``DOTENV_PRIVATE_KEY*`` and
+    ``DOTENV_KEY`` taken out, and the file is copied alone into a temporary
+    directory, so no keys file beside it is read. A check dotenvx cannot make
+    fails the file too: lock does not call a file it could not check the vault key's.
+    """
+    from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError, DotenvxWrapper
+    from envdrift.integrations.dotenvx_keys import ciphertext_values
+
+    if not ciphertext_values(content):
+        return False
+    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    held = f"{key_name} (the vault key, kept off disk by ephemeral_keys)"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
+    env.pop("DOTENV_KEY", None)
+    env[key_name] = vault_key
+    try:
+        with tempfile.TemporaryDirectory(prefix=".envdrift-lock-check-") as folder:
+            copy = Path(folder) / file.env_file.name
+            shutil.copyfile(file.env_file, copy)
+            DotenvxWrapper().check_decryption(
+                copy, env_keys_file=Path(folder) / ".env.keys", env=env, cwd=folder
+            )
+    except DotenvxError as exc:
+        problem = (
+            f"{held} cannot decrypt every value in it: {exc}. Replace each value it "
+            "cannot decrypt with its plaintext, then lock again"
+        )
+    except (DotenvxNotFoundError, OSError) as exc:
+        problem = (
+            f"could not check that {held} decrypts every value in it: {exc}. Fix that, "
+            "then lock again"
+        )
+    else:
+        return False
+    _record_lock_key_error(file.env_file, problem, state)
     return True
 
 
@@ -533,6 +585,12 @@ def _handle_already_encrypted(
     state: _LockState,
 ) -> bool:
     if _plaintext_values_remain(file.env_file, context.encryption.provider):
+        # Re-encrypting leaves the encrypted values as they are, so an ephemeral
+        # mapping's must decrypt with the vault key first (encrypt checks the header).
+        if file.vault_key is not None and _vault_key_cannot_decrypt(
+            file, file.vault_key, content, state
+        ):
+            return True
         state.warnings.append(f"{file.env_file}: partially encrypted, plaintext values remain")
         if context.request.check_only:
             _print_line(
@@ -693,7 +751,8 @@ def _protect_lock_keys_files(state: _LockState) -> None:
     goes in .gitignore, and a file git still does not ignore (it tracks it, or a ``!`` rule
     re-includes it) is an error that names the file and the fix. It runs once lock is done
     with every file: ``--all`` encrypts each partial-encryption secret file after the
-    mappings, and dotenvx writes a key beside it too.
+    mappings, and dotenvx writes a key beside it too. It runs as well when lock stops
+    before that, for each keys file ``--sync-keys`` wrote.
     """
     from envdrift.cli_commands.encryption import protect_keys_file, unwritable_gitignore_message
 
@@ -1051,12 +1110,13 @@ def execute_lock(request: LockRequest, runtime: LockRuntime) -> None:
     _print_lock_header(request, context)
     state = _LockState()
     partial = _LockPartialState()
-    _verify_or_sync_lock_keys(request, context, state, runtime)
     try:
+        _verify_or_sync_lock_keys(request, context, state, runtime)
         _encrypt_lock_files(request, context, state, runtime)
         _process_lock_partial_encryption(request, state, partial, runtime)
     finally:
-        # After both steps, as either writes keys files, and even when one crashed (#1091).
+        # After every step, and even when one stopped lock or crashed: the key sync,
+        # the encryption and the partial step each write keys files (#1091).
         _protect_lock_keys_files(state)
     _print_lock_summary(request, state, partial)
     _print_lock_issues(state)

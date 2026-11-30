@@ -390,7 +390,8 @@ Configuration for automatic git hook setup checks. When enabled, envdrift
 commands install or verify either direct git hooks or a `.pre-commit-config.yaml`
 entry. `encrypt` (with or without `--check`), `decrypt`, `lock`, `pull` and `sync` set
 the hooks up, and exit 1 when they cannot. `lock --check` and `sync --verify`, which
-change nothing, write no hook and no config: they report a missing hook as a warning.
+change nothing, write no hook and no config: they report a hook that is missing, or that
+envdrift's checks do not run in, as a warning, which does not change their exit code.
 A setting that is wrong (an unknown `method`, or `"precommit.yaml"` without
 `precommit_config`) is wrong in every checkout, so every command exits 1 on it, those
 two included.
@@ -423,9 +424,14 @@ are not the ones this envdrift writes (cut short, edited, or an older envdrift's
 has no guard step), envdrift replaces them, so keep your own commands outside them. A
 hook counts as installed only when the checks envdrift writes, all of them, come before
 every command in it: one that only mentions envdrift does not, nor one that has
-envdrift's begin and end lines around other lines. When the existing hook is not
-a shell script (a Python hook, say), envdrift adds nothing to it and the command exits 1:
-run that program from a shell hook, or use `method = "precommit.yaml"`.
+envdrift's begin and end lines around other lines. When the existing hook is not a shell
+script (a Python hook, say: `#!/usr/bin/env python3`, or `#!/usr/bin/env -S python3`), or
+its `#!` line gives the shell `-n` (or `-o noexec`) or `-s`, with which the shell runs
+none of the hook's commands (as with bash's `-D`, `--version` and its other options that
+print something and exit), envdrift adds nothing to it. The commands that set the hooks
+up exit 1 on such a hook: run that program from a shell hook, take that option out of the
+`#!` line, or use `method = "precommit.yaml"`. `lock --check` and `sync --verify` report
+it as a warning, and their exit code stays their verdict.
 
 ### [partial_encryption] — Partial Encryption Settings
 
