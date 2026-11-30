@@ -560,10 +560,7 @@ def _record_constraint_errors(
     the model has its own checks, such a field already has its error, which says
     they could not run on it (``_model_with_stand_ins``).
 
-    A field in ``stand_ins`` was given a stand-in. A model-level error may then be about
-    that stand-in rather than the file, so it names them. Reported missing, such a field
-    lost its stand-in to a validator, which the file's value is no answer to: the checks
-    that run once every field is valid did not run.
+    A field in ``stand_ins`` was given a stand-in (``_constraint_message``).
     """
     alias_to_field = {
         binding_name: name
@@ -575,19 +572,35 @@ def _record_constraint_errors(
         entry = _constraint_error_entry(schema, alias_to_field, err)
         if entry is None:
             continue
-        field_name, message = entry
-        kind = err.get("type")
-        # missing/extra are reported via missing_required / extra_vars, but the file has the
-        # value of a field with a stand-in; don't override a base-type message already set.
-        if kind == "missing":
-            if field_name in stand_ins:
-                result.type_errors.setdefault(field_name, _DROPPED_STAND_IN)
-        elif kind == "extra_forbidden":
-            continue
-        elif field_name == MODEL_ERROR_KEY and stand_ins:
-            result.type_errors.setdefault(field_name, f"{message} ({_stand_in_note(stand_ins)})")
-        elif field_name not in ciphertext_fields:
-            result.type_errors.setdefault(field_name, message)
+        message = _constraint_message(err, entry, stand_ins, ciphertext_fields)
+        if message is not None:
+            # Don't override a base-type message the heuristic already set.
+            result.type_errors.setdefault(entry[0], message)
+
+
+def _constraint_message(
+    err: Mapping[str, Any],
+    entry: tuple[str, str],
+    stand_ins: Collection[str],
+    left_out: Collection[str],
+) -> str | None:
+    """What to record for ``err`` of the constraint pass, ``entry`` mapped: None for nothing.
+
+    missing and extra are reported via missing_required / extra_vars. But the file has the
+    value of a field with a stand-in: reported missing, it lost its stand-in to a validator,
+    so the checks that run once every field is valid did not run. A model-level error with a
+    stand-in in place may be about it rather than the file, so it names them. An error of a
+    field in ``left_out`` is about its default (``_record_constraint_errors``).
+    """
+    field_name, message = entry
+    kind = err.get("type")
+    if kind == "missing":
+        return _DROPPED_STAND_IN if field_name in stand_ins else None
+    if kind == "extra_forbidden":
+        return None
+    if field_name == MODEL_ERROR_KEY and stand_ins:
+        return f"{message} ({_stand_in_note(stand_ins)})"
+    return None if field_name in left_out else message
 
 
 class Validator:
