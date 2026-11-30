@@ -597,3 +597,110 @@ class TestSyncFamilyCleanErrors:
         out = _flat(result.output)
         assert "TOML syntax error in" in out
         assert "No sync configuration found" not in out
+
+
+# ---------------------------------------------------------------------------
+# [git_hook_check] method: non-string values fail cleanly at config load (#1112)
+# ---------------------------------------------------------------------------
+
+
+class TestGitHookCheckMethodWrongType:
+    @pytest.mark.parametrize(
+        ("raw_toml", "expected_repr"),
+        [
+            ("1", "1"),
+            ("true", "True"),
+            ('["direct git hook"]', "['direct git hook']"),
+            ("{ name = 'direct' }", "{'name': 'direct'}"),
+        ],
+        ids=["int", "bool", "list", "table"],
+    )
+    def test_non_string_method_raises_config_load_error(
+        self, tmp_path: Path, raw_toml: str, expected_repr: str
+    ):
+        from envdrift.config import ConfigLoadError, load_config
+
+        cfg = tmp_path / "envdrift.toml"
+        cfg.write_text(f"[git_hook_check]\nmethod = {raw_toml}\n", encoding="utf-8")
+
+        with pytest.raises(ConfigLoadError) as excinfo:
+            load_config(cfg)
+
+        msg = str(excinfo.value)
+        assert (
+            "[git_hook_check] method must be a string ('precommit.yaml' or 'direct git hook')"
+            in msg
+        )
+        assert f"got {expected_repr}" in msg
+
+    def test_pyproject_non_string_method_raises_config_load_error(self, tmp_path: Path):
+        from envdrift.config import ConfigLoadError, load_config
+
+        cfg = tmp_path / "pyproject.toml"
+        cfg.write_text("[tool.envdrift.git_hook_check]\nmethod = 1\n", encoding="utf-8")
+
+        with pytest.raises(
+            ConfigLoadError,
+            match=r"\[git_hook_check\] method must be a string "
+            r"\('precommit\.yaml' or 'direct git hook'\), got 1",
+        ):
+            load_config(cfg)
+
+    def test_string_and_unset_methods_still_load(self, tmp_path: Path):
+        from envdrift.config import load_config
+
+        unset_cfg = tmp_path / "unset.toml"
+        unset_cfg.write_text("[git_hook_check]\n", encoding="utf-8")
+        assert load_config(unset_cfg).git_hook_check.method is None
+
+        str_cfg = tmp_path / "str.toml"
+        str_cfg.write_text('[git_hook_check]\nmethod = "direct git hook"\n', encoding="utf-8")
+        assert load_config(str_cfg).git_hook_check.method == "direct git hook"
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["encrypt", ".env"],
+            ["decrypt", ".env"],
+            ["lock"],
+            ["pull"],
+            ["sync"],
+        ],
+        ids=["encrypt", "decrypt", "lock", "pull", "sync"],
+    )
+    def test_hook_commands_report_clean_error_without_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    ):
+        """#1112: every hook-checking command exits 1 cleanly instead of raising AttributeError."""
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        (tmp_path / "envdrift.toml").write_text(
+            dedent(
+                """\
+                [vault]
+                provider = "aws"
+
+                [[vault.sync.mappings]]
+                secret_name = "k"
+                folder_path = "."
+
+                [git_hook_check]
+                method = 1
+                """
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / ".env").write_text("A=1\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+
+        result = runner.invoke(app, argv)
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), repr(result.exception)
+        out = _flat(result.output)
+        assert (
+            "[git_hook_check] method must be a string "
+            "('precommit.yaml' or 'direct git hook'), got 1" in out
+        )
+        assert "Traceback" not in result.output

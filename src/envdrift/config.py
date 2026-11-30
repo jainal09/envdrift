@@ -243,6 +243,21 @@ def coerce_fail_on_severity(value: Any) -> str:
     raise ValueError(f"[guard] fail_on_severity must be a severity string, got {value!r}")
 
 
+def coerce_git_hook_method(value: Any) -> str | None:
+    """Validate that ``[git_hook_check] method`` is a string when set (#1112).
+
+    A non-string value (``method = 1``) crashed ``normalize_hook_method`` with
+    ``AttributeError`` on ``.strip()``. Method-name membership stays validated
+    downstream in ``_hook_config_errors``.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    raise ConfigValidationError(
+        f"[git_hook_check] method must be a string "
+        f"('precommit.yaml' or 'direct git hook'), got {value!r}"
+    )
+
+
 def normalize_ignore_rules(value: Any) -> dict[str, list[str]]:
     """Validate/normalize ``[guard] ignore_rules`` into ``{rule: [globs]}``.
 
@@ -696,7 +711,7 @@ class EnvdriftConfig:
         )
 
         git_hook_check = GitHookCheckConfig(
-            method=git_hook_check_section.get("method"),
+            method=coerce_git_hook_method(git_hook_check_section.get("method")),
             precommit_config=git_hook_check_section.get("precommit_config"),
         )
 
