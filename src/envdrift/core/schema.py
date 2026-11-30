@@ -329,12 +329,16 @@ class SchemaLoader:
         module: Any, module_path: str, class_name: str
     ) -> type[BaseSettings]:
         """Resolve and validate the named BaseSettings subclass on ``module``."""
-        try:
-            settings_cls = getattr(module, class_name)
-        except AttributeError as e:
-            raise SchemaLoadError(
-                f"Class '{class_name}' not found in module '{module_path}'"
-            ) from e
+        namespace = getattr(module, "__dict__", None)
+        if isinstance(namespace, dict) and class_name in namespace:
+            settings_cls = namespace[class_name]
+        else:
+            try:
+                settings_cls = getattr(module, class_name)
+            except AttributeError as e:
+                raise SchemaLoadError(
+                    f"Class '{class_name}' not found in module '{module_path}'"
+                ) from e
 
         if not isinstance(settings_cls, type) or not issubclass(settings_cls, BaseSettings):
             raise SchemaLoadError(f"'{class_name}' is not a Pydantic BaseSettings subclass")

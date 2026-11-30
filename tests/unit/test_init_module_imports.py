@@ -569,9 +569,18 @@ def test_a_class_may_have_a_name_the_module_evaluates(
         ("model_x", "model_x"),
         ("model_config", "model_config"),
         ("_Settings", "_Settings"),
+        ("__dict__", "__dict__"),
         (_fullwidth("schema"), "schema"),
     ],
-    ids=["schema", "copy", "model_x", "model_config", "leading-underscore", "fullwidth-schema"],
+    ids=[
+        "schema",
+        "copy",
+        "model_x",
+        "model_config",
+        "leading-underscore",
+        "module-dunder-dict",
+        "fullwidth-schema",
+    ],
 )
 def test_a_class_may_have_a_name_only_a_field_must_avoid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, class_name: str, bound_name: str
@@ -594,7 +603,7 @@ def test_a_class_may_have_a_name_only_a_field_must_avoid(
     out = " ".join(result.output.split())
     assert result.exit_code == 0, result.output
     assert f"--schema settings:{bound_name}" in out
-    settings_cls = getattr(_load(output), bound_name)
+    settings_cls = vars(_load(output))[bound_name]
     assert settings_cls().X == 1
 
     validated = runner.invoke(

@@ -13,6 +13,7 @@ no mocking of the behavior under test.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tomllib
 from pathlib import Path
@@ -668,6 +669,7 @@ class TestGitHookCheckMethodWrongType:
         ],
         ids=["encrypt", "decrypt", "lock", "pull", "sync"],
     )
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
     def test_hook_commands_report_clean_error_without_traceback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
     ):
