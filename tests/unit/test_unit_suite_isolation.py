@@ -28,6 +28,8 @@ def test_the_sync_requires_tests_pass_with_vault_settings_in_the_environment() -
     """A unit test reads no ``VAULT_ADDR`` or ``VAULT_TOKEN`` from the shell that runs pytest."""
     # Port 9 (discard) refuses at once, so a test that still reads the address fails fast.
     env = {**os.environ, "VAULT_ADDR": "http://127.0.0.1:9", "VAULT_TOKEN": "from-the-shell"}
+    # The parent's own pytest options, such as a -k filter, would deselect the tests named here.
+    env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-cov"]
         + _REQUIRES_TESTS,

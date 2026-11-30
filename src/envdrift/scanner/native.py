@@ -1295,9 +1295,12 @@ class NativeScanner(ScannerBackend):
         findings: list[ScanFinding] = []
         lines = split_lines(content)
         # SOPS's own metadata, such as each recipient's public key, is high-entropy but no
-        # secret (#1055): its dotenv keys and its YAML ``sops:`` block are left out.
+        # secret (#1055): its dotenv keys and a YAML file's ``sops:`` block are left out. Only
+        # a YAML file has that block: in a dotenv file, the lines after a ``sops:`` line are
+        # values like any other, and are scanned.
         sops = self._has_sops_markers(content)
-        sops_block = _sops_yaml_block_lines(lines) if sops else frozenset()
+        yaml = file_path.suffix.lower() in (".yaml", ".yml")
+        sops_block = _sops_yaml_block_lines(lines) if sops and yaml else frozenset()
 
         # Assignment-like statements (``_assignments``). The name may be lower, upper or
         # mixed case (#369) so lowercase or camelCase var names — api_key=, apiKey:,

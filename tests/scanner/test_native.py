@@ -1902,6 +1902,17 @@ class TestSopsMetadataEntropy:
         lines = ["api_key: x", header, f"    recipient: {_AGE_RECIPIENT}", "port: 1"]
         assert _sops_yaml_block_lines(lines) == (frozenset({2, 3}) if opens else frozenset())
 
+    def test_a_sops_line_in_a_dotenv_file_hides_nothing(self):
+        """Only a YAML file has a ``sops:`` block: in a dotenv file the lines after one are values."""
+        content = (
+            f"API_KEY={_SOPS_ENVELOPE}\n"
+            'NOTES_unencrypted="one\n'
+            "sops:\n"
+            f'  token={_ENTROPY_SECRET}"\n'
+            f"sops_mac={_SOPS_ENVELOPE}\n"
+        )
+        assert self._flagged(content) == [4]
+
     def test_a_yaml_file_with_a_commented_sops_header_is_left_out(self):
         content = (
             f"api_key: {_SOPS_ENVELOPE}\n"
