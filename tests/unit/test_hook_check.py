@@ -234,6 +234,29 @@ class TestInjectHookBlock:
             hook_check._inject_hook_block(f"{first_line}\necho ok\n", _LINES)
 
     @pytest.mark.parametrize(
+        "first_line",
+        [
+            '#!/usr/bin/env -S -u "foo bash bar" python3',
+            "#!/usr/bin/env -S -u 'foo bash bar' python3",
+            '#!/usr/bin/env --split-string=-u "foo bash bar" python3',
+            '#!/usr/bin/env -S bash "-n"',
+            "#!/usr/bin/env -S bash ${BASH_OPTIONS}",
+            "#!/usr/bin/env -S -u foo\\_python3 bash",
+            "#!/usr/bin/env -S -u #x bash",
+        ],
+    )
+    def test_refuses_a_hook_whose_env_split_string_envdrift_cannot_read(self, first_line: str):
+        """env reads quotes, backslash escapes, ``${NAME}`` and ``#`` comments in its ``-S``
+        string, which on Linux is the rest of the #! line. GNU env runs python3 for ``-S -u
+        "foo bash bar" python3``: it unsets a variable named ``foo bash bar``. envdrift split
+        the string at its spaces, took bash for the program, and wrote its shell block into a
+        Python hook (CodeRabbit, PR #1107). For ``-S -u #x bash`` env unsets a variable named
+        after the hook's path and runs nothing, exit 0. envdrift does not read env's quoting,
+        so it refuses such a hook."""
+        with pytest.raises(hook_check.HookScriptError, match="it runs with env, not a shell"):
+            hook_check._inject_hook_block(f"{first_line}\nprint(1)\n", _LINES)
+
+    @pytest.mark.parametrize(
         "first_line", ["#!/usr/bin/env", "#!/usr/bin/env -i", "#!/usr/bin/env -S"]
     )
     def test_refuses_a_hook_whose_env_names_no_program(self, first_line: str):

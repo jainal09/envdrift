@@ -65,6 +65,10 @@ _ENV_LONG_FLAGS = frozenset(
         "--null",
     }
 )
+# What env's -S reads in its string besides the spaces between words: quotes, backslash
+# escapes (`\_` is a space between words) and ${NAME}, the value of a variable. A word that
+# starts with # starts a comment, to the end of the string.
+_ENV_SPLIT_SYNTAX = frozenset("\"'\\$")
 _PRE_COMMIT_HOOK_LINES = [
     "# >>> envdrift hook: pre-commit",
     "if ! command -v envdrift >/dev/null 2>&1; then",
@@ -164,9 +168,10 @@ def _env_command(words: list[str]) -> tuple[str, list[str]]:
     That is the first word past env's options (with their values) and variable assignments,
     or the one after ``--``. The value of env's ``-S`` (``--split-string``) is more of them, a
     word of its own or not: ``-S python3``, ``-Spython3`` and ``--split-string=python3`` all
-    run python3. When envdrift finds no program, or an option it cannot read, the program is
-    env, so the hook is not taken for a shell script: an env that names no program runs the
-    hook itself again, and never a shell.
+    run python3. When envdrift finds no program, or an option it cannot read, or a ``-S``
+    string it cannot read (``_take_split_string``), the program is env, so the hook is not
+    taken for a shell script: an env that names no program runs the hook itself again, and
+    never a shell.
     """
     words = list(words)
     while words and words[0] != "--":
@@ -184,19 +189,37 @@ def _take_env_option(option: str, words: list[str]) -> bool:
     """Take env's option ``option``, and its value from ``words`` when it is the next word.
 
     The value of ``-S`` goes back into ``words``, split, as env does with it. False for an
-    option envdrift cannot read (``_ENV_FLAG_LETTERS``, ``_ENV_VALUE_LETTERS``).
+    option envdrift cannot read (``_ENV_FLAG_LETTERS``, ``_ENV_VALUE_LETTERS``), or a ``-S``
+    string (``_take_split_string``).
     """
     if option.startswith("--"):
         return _take_long_env_option(option, words)
     return _take_env_letters(option[1:], words)
 
 
+def _take_split_string(value: str, words: list[str]) -> bool:
+    """Put the words of ``value``, the string of env's ``-S``, back into ``words``.
+
+    env splits that string at its spaces, but also reads quotes, backslash escapes,
+    ``${NAME}`` and a ``#`` comment in it (``_ENV_SPLIT_SYNTAX``), and on Linux the string is
+    the rest of the #! line: ``words`` too. envdrift does not read them, so with any of them
+    it does not know which program env runs: for ``-S -u "foo bash bar" python3`` env unsets
+    a variable named ``foo bash bar`` and runs python3, not bash, and for ``-S -u #x bash``
+    it unsets one named after the hook's path and runs nothing. False then.
+    """
+    if any(
+        word.startswith("#") or not _ENV_SPLIT_SYNTAX.isdisjoint(word) for word in (value, *words)
+    ):
+        return False
+    words[:0] = value.split()
+    return True
+
+
 def _take_long_env_option(option: str, words: list[str]) -> bool:
     """``_take_env_option`` for a long option, such as ``--unset NAME`` or ``--chdir=DIR``."""
     name, attached, value = option.partition("=")
     if name == "--split-string":
-        words[:0] = (value if attached else _next_word(words)).split()
-        return True
+        return _take_split_string(value if attached else _next_word(words), words)
     if name in _ENV_LONG_VALUE_OPTIONS and not attached:
         _next_word(words)
     return name in _ENV_LONG_VALUE_OPTIONS or name in _ENV_LONG_FLAGS
@@ -211,9 +234,7 @@ def _take_env_letters(letters: str, words: list[str]) -> bool:
     for index, letter in enumerate(letters, start=1):
         if letter == "S" or letter in _ENV_VALUE_LETTERS:
             value = letters[index:] or _next_word(words)
-            if letter == "S":
-                words[:0] = value.split()
-            return True
+            return letter != "S" or _take_split_string(value, words)
         if letter not in _ENV_FLAG_LETTERS:
             return False
     return True

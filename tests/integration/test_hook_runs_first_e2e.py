@@ -51,6 +51,8 @@ _PYTHON_HOOK = "#!/usr/bin/env python3\nimport sys\n\nsys.exit(0)\n"
 _ENV_S_PYTHON_HOOK = _PYTHON_HOOK.replace("env python3", "env -Spython3", 1)
 # The same hook, with env told to unset a variable named bash: env still runs python3.
 _ENV_UNSET_PYTHON_HOOK = _PYTHON_HOOK.replace("env python3", "env -S -u bash python3", 1)
+# The same, with the variable's name in quotes, which GNU env reads: it still runs python3.
+_ENV_QUOTED_PYTHON_HOOK = _PYTHON_HOOK.replace("env python3", 'env -S -u "foo bash bar" python3', 1)
 # The pre-commit block of an envdrift before #296, between the same begin and end lines as
 # the one envdrift writes now but without its guard step: the hooks it wrote still hold it.
 _OLDER_BLOCK = (
@@ -122,6 +124,7 @@ def _install_hook(repo: Path, env: dict[str, str], name: str, kind: str) -> Path
             "python": _PYTHON_HOOK,
             "python, env -S": _ENV_S_PYTHON_HOOK,
             "python, env -u bash": _ENV_UNSET_PYTHON_HOOK,
+            "python, env -S quoted": _ENV_QUOTED_PYTHON_HOOK,
             "older envdrift": _older_hook(),
         }[kind],
         encoding="utf-8",
@@ -218,6 +221,32 @@ def test_a_hook_that_is_not_a_shell_script_is_refused_not_broken(
     assert hook.read_text(encoding="utf-8") == original
     if sys.platform == "win32":
         return  # git runs the hook with `/usr/bin/env python3`, which Windows may not have
+    _git(git_repo, env, "add", ".env.development")
+    commit = _git(git_repo, env, "commit", "-q", "-m", "harmless")
+    assert commit.returncode == 0, _flat(commit)
+
+
+def test_a_hook_whose_env_reads_quotes_in_its_split_string_is_refused(
+    git_repo: Path, env: dict[str, str]
+) -> None:
+    """GNU env reads quotes in its ``-S`` string: for ``-S -u "foo bash bar" python3`` it
+    unsets a variable named ``foo bash bar`` and runs python3. envdrift split the string at
+    its spaces, took bash for the program, and wrote its shell lines into the Python hook
+    (CodeRabbit, PR #1107). It does not read env's quoting, so it refuses the hook.
+    """
+    hook = _install_hook(git_repo, env, "pre-commit", "python, env -S quoted")
+    (git_repo / "envdrift.toml").write_text(_DIRECT, encoding="utf-8")
+    (git_repo / ".env.development").write_text("DEBUG=" + "true\n", encoding="utf-8")
+
+    result = _run(["envdrift", "encrypt", "--check", ".env.development"], git_repo, env)
+
+    out = _flat(result)
+    assert result.returncode == 1, out
+    assert f"{hook.resolve()}: it runs with env, not a shell" in out, out
+    assert hook.read_text(encoding="utf-8") == _ENV_QUOTED_PYTHON_HOOK
+    if sys.platform != "linux":
+        return  # Linux alone hands env the rest of the #! line as one string, quotes and all
+    # The reason: git runs the hook with python3, which shell lines would break.
     _git(git_repo, env, "add", ".env.development")
     commit = _git(git_repo, env, "commit", "-q", "-m", "harmless")
     assert commit.returncode == 0, _flat(commit)

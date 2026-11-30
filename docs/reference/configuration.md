@@ -435,6 +435,8 @@ it as a warning, and their exit code stays their verdict. For a `#!/usr/bin/env`
 envdrift reads env's options as env does, with their values (`-u NAME`, `-C DIR`, `-S`), so
 `#!/usr/bin/env -S -u bash python3` runs python3; a hook whose env has an option envdrift
 does not know is refused as well, since that option's value could be taken for the program.
+So is one whose `-S` string has quotes, a backslash, a `${NAME}` or a `#` comment, which env
+reads and envdrift does not: `#!/usr/bin/env -S -u "foo bash bar" python3` runs python3 too.
 
 ### [partial_encryption] — Partial Encryption Settings
 
