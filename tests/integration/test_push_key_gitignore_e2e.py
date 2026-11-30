@@ -611,6 +611,7 @@ def test_push_gitignores_symlinked_key_file_to_external_target(
     assert "DOTENV_PRIVATE_KEY_PRODUCTION_SECRET=" in target_keys.read_text(encoding="utf-8")
     dry_run = _git(git_repo, "-c", "core.excludesfile=/dev/null", "add", "-A", "--dry-run")
     assert "config/.env.keys" not in dry_run.stdout, dry_run.stdout
+    assert "add 'config/.env.production'\n" not in dry_run.stdout, dry_run.stdout
 
 
 @_EACH_COMMAND

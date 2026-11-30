@@ -176,7 +176,7 @@ class EnvKeysFile:
             new_content += "\n"
 
         self._require_only_value(edit.key_name, edit.value, content, new_content)
-        if not replace_if_unchanged(target, raw, new_content):
+        if not replace_if_unchanged(target, raw, new_content, max_permissions=0o640):
             raise self._changed_error(edit.key_name)
 
     def _create_with_key(self, target: Path, edit: _KeyWrite) -> None:
@@ -398,7 +398,13 @@ def _destination_mode(path: Path, permissions: int, max_permissions: int | None 
     return mode
 
 
-def replace_if_unchanged(path: Path, before: bytes, content: str) -> bool:
+def replace_if_unchanged(
+    path: Path,
+    before: bytes,
+    content: str,
+    *,
+    max_permissions: int | None = None,
+) -> bool:
     """Replace ``path`` with ``content`` whole, but only while it still holds ``before``.
 
     The new content is written to a temp file and synced first. Only then is
@@ -407,7 +413,7 @@ def replace_if_unchanged(path: Path, before: bytes, content: str) -> bool:
     not overwritten, except in the moment between that read and the rename.
     Returns False, with nothing written, when the file changed.
     """
-    mode = _destination_mode(path, 0o600)
+    mode = _destination_mode(path, 0o600, max_permissions)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".envdrift-tmp"
     )

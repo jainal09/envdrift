@@ -566,6 +566,33 @@ def test_write_key_writes_through_symlink_to_shared_keys_file(tmp_path: Path) ->
         assert (shared_keys.stat().st_mode & 0o777) == 0o640
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.parametrize(
+    ("initial_mode", "expected_mode"),
+    [(0o666, 0o640), (0o644, 0o640), (0o606, 0o600), (0o640, 0o640), (0o600, 0o600)],
+)
+def test_write_key_tightens_permissive_symlink_target_mode(
+    tmp_path: Path, initial_mode: int, expected_mode: int
+) -> None:
+    """Writing through a symlink narrows world/group-writable target modes while keeping 0o640."""
+    shared_dir = tmp_path / "shared"
+    repo_dir = tmp_path / "repo"
+    shared_dir.mkdir()
+    repo_dir.mkdir()
+    shared_keys = shared_dir / "prod.keys"
+    shared_keys.write_text("# keys\n", encoding="utf-8")
+    shared_keys.chmod(initial_mode)
+    link_path = repo_dir / ".env.keys"
+    _symlink_or_skip(link_path, Path("..") / "shared" / "prod.keys")
+
+    EnvKeysFile(link_path).write_key(
+        "DOTENV_PRIVATE_KEY_PRODUCTION", "new", environment="production", expected=[]
+    )
+
+    assert link_path.is_symlink()
+    assert (shared_keys.stat().st_mode & 0o777) == expected_mode
+
+
 def test_write_key_compare_and_swap_tracks_symlink_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1358,7 +1358,7 @@ def test_push_gitignores_symlinked_key_file_so_git_add_dry_run_skips_it(
         check=True,
     )
     assert "config/.env.keys" not in dry_run.stdout, dry_run.stdout
-    assert "config/.env.production\n" not in dry_run.stdout, dry_run.stdout
+    assert "add 'config/.env.production'\n" not in dry_run.stdout, dry_run.stdout
 
 
 @pytest.mark.parametrize("which", ["keys", "combined"])
