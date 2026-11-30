@@ -273,8 +273,8 @@ done with the files, `lock` makes git ignore each keys file it wrote or used, as
 [`encrypt`](encrypt.md) does. With `--all` that includes the `.env.keys` next to each
 partial-encryption `.secret` file, where dotenvx writes the key it encrypts that file
 with. It also includes each keys file `--sync-keys` writes the vault key to, even when
-`lock` then stops before encrypting (a declined update, a key that failed to sync) or
-skips that mapping's file. For each keys file, `lock` adds it to the repository's
+`lock` then stops before encrypting (a declined update, a key that failed to sync, a
+Ctrl-C during the sync) or skips that mapping's file. For each keys file, `lock` adds it to the repository's
 `.gitignore` (saying so) and then asks git whether it ignores it. An entry has no effect on
 a file git already tracks, nor on one that a later `!` rule re-includes, so in those cases
 `lock` exits 1 and names the file, never saying the files are ready to commit. For a

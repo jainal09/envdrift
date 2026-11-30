@@ -101,6 +101,20 @@ def test_check_all_writes_no_gitignore(partial_repo: Path) -> None:
     assert not (partial_repo / ".gitignore").exists()
 
 
+class _InterruptedAt(dict):
+    """A vault's secrets by name, but reading the one named ``name`` is interrupted, as by
+    Ctrl-C while the vault answers."""
+
+    def __init__(self, name: str, stored: dict[str, str]) -> None:
+        super().__init__(stored)
+        self.name = name
+
+    def __getitem__(self, name: str) -> str:
+        if name == self.name:
+            raise KeyboardInterrupt
+        return super().__getitem__(name)
+
+
 @pytest.fixture
 def sync_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A git repo of mapped folders, each with a plaintext file and no keys file, that
@@ -184,6 +198,27 @@ class TestTheKeysFilesSyncKeysWrites:
         assert vault_key in (repo / "new" / ".env.keys").read_text(encoding="utf-8")
         assert "Added new/.env.keys to .gitignore" in out
         assert _git(repo, "check-ignore", "-q", "new/.env.keys").returncode == 0
+
+    def test_an_interrupted_sync_gitignores_the_keys_file_it_wrote(self, sync_repo) -> None:
+        """Ctrl-C while the sync fetches the second mapping's key, after it wrote the first.
+
+        lock read the keys files the sync wrote from the result the sync returns, which an
+        interrupted sync never does, so the first one was left for ``git add .`` to stage
+        (CodeRabbit, PR #1107). A keys file the sync did not write gets no entry.
+        """
+        vault_key = _new_key()
+        stored = _InterruptedAt("stop-key", {"new-key": f"{KEY_NAME}={vault_key}", "stop-key": ""})
+        repo = sync_repo(stored, ["new", "stop"])
+
+        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 130, result.output  # 128 + SIGINT, as for any Ctrl-C
+        assert vault_key in (repo / "new" / ".env.keys").read_text(encoding="utf-8")
+        assert "Added new/.env.keys to .gitignore" in out
+        assert _git(repo, "check-ignore", "-q", "new/.env.keys").returncode == 0
+        assert not (repo / "stop" / ".env.keys").exists()
+        assert "stop/" not in (repo / ".gitignore").read_text(encoding="utf-8")
 
     def test_a_skipped_partial_file_gitignores_the_keys_file_sync_wrote(self, sync_repo) -> None:
         """Without ``--all``, lock skips the mapping's file: it is a combined file."""

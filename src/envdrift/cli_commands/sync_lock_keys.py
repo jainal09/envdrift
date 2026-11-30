@@ -58,11 +58,14 @@ def _sync_lock_keys(
         request.force,
         verify_skipped_secrets=True,
     )
+    before = _keys_file_contents(context)
     try:
         sync_result = engine.sync_all()
     except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
         print_error(f"Key sync failed: {exc}")
         raise typer.Exit(code=1) from None
+    finally:
+        _note_changed_keys_files(before, state)
     _note_synced_keys_files(sync_result, context, state)
     for service_result in sync_result.services:
         print_service_sync_status(service_result)
@@ -96,6 +99,36 @@ def _note_synced_keys_files(
         keys_file = row.folder_path / name
         if keys_file not in state.keys_files:
             state.keys_files.append(keys_file)
+
+
+def _keys_file_contents(context: SyncCommandContext) -> dict[Path, bytes | str | None]:
+    """What each mapping's keys file holds before the key sync (``_file_state``), by path."""
+    name = context.sync_config.env_keys_filename or ".env.keys"
+    paths = dict.fromkeys(mapping.folder_path / name for mapping in context.sync_config.mappings)
+    return {path: _file_state(path) for path in paths}
+
+
+def _note_changed_keys_files(before: dict[Path, bytes | str | None], state: _LockState) -> None:
+    """Keep each keys file the sync created or changed, whether or not it finished.
+
+    ``_note_synced_keys_files`` reads them from the result the sync returns, which a sync
+    that stops early, at a Ctrl-C while the vault answers, never does: the keys files it
+    had written were left for ``git add .`` to stage (CodeRabbit, PR #1107). One whose
+    content is the same as before is not the sync's, and gets no ``.gitignore`` entry.
+    """
+    for path, content in before.items():
+        if _file_state(path) != content and path not in state.keys_files:
+            state.keys_files.append(path)
+
+
+def _file_state(path: Path) -> bytes | str | None:
+    """The bytes of the file ``path``; None when there is none, why when it cannot be read."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"unreadable: {exc}"
 
 
 def _ephemeral_vault_keys(sync_result: Any) -> dict[EphemeralKeyId, str]:
