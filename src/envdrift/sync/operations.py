@@ -131,17 +131,32 @@ class EnvKeysFile:
         read again right before that copy replaces it.
         """
         self.require_readable_value(key_name, value)
-        if self.path.exists():
-            self._rewrite_key(key_name, value, environment, expected)
+        target = self._target_path()
+        if target.exists():
+            self._rewrite_key(target, key_name, value, environment, expected)
         else:
-            self._create_with_key(key_name, value, environment, expected)
+            self._create_with_key(target, key_name, value, environment, expected)
+
+    def _target_path(self) -> Path:
+        """The file :meth:`write_key` writes: the link's target when ``self.path`` is a symlink."""
+        if not self.path.is_symlink():
+            return self.path
+        target = self.path.resolve()
+        if target.is_symlink():
+            target.stat()  # surface ELOOP on a symlink cycle
+        return target
 
     def _rewrite_key(
-        self, key_name: str, value: str, environment: str, expected: list[str] | None
+        self,
+        target: Path,
+        key_name: str,
+        value: str,
+        environment: str,
+        expected: list[str] | None,
     ) -> None:
         """:meth:`write_key` for a keys file that is there: rewrite its ``key_name``."""
         # UTF-8 like dotenvx itself, regardless of the platform locale (#474).
-        raw = self.path.read_bytes()
+        raw = target.read_bytes()
         content = raw.decode("utf-8")
         self._require_unchanged(key_name, content, expected)
         new_lines, key_found = _rewrite_key_lines(content.splitlines(), key_name, value)
@@ -158,11 +173,16 @@ class EnvKeysFile:
             new_content += "\n"
 
         self._require_only_value(key_name, value, content, new_content)
-        if not replace_if_unchanged(self.path, raw, new_content):
+        if not replace_if_unchanged(target, raw, new_content):
             raise self._changed_error(key_name)
 
     def _create_with_key(
-        self, key_name: str, value: str, environment: str, expected: list[str] | None
+        self,
+        target: Path,
+        key_name: str,
+        value: str,
+        environment: str,
+        expected: list[str] | None,
     ) -> None:
         """:meth:`write_key` for a keys file that is not there yet: create it."""
         self._require_unchanged(key_name, "", expected)
@@ -171,7 +191,7 @@ class EnvKeysFile:
         # reproduce its layout byte-for-byte (#474).
         content = f"{DOTENVX_HEADER}\n\n# .env.{environment}\n{key_name}={value}\n"
         try:
-            create_new_file(self.path, content)
+            create_new_file(target, content)
         except FileExistsError:
             raise self._changed_error(key_name) from None
 
