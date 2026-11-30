@@ -626,10 +626,10 @@ NEW_FEATURE_FLAG=enabled
     def test_without_a_stand_in_a_failing_default_still_says_the_checks_could_not_run(
         self, tmp_path
     ):
-        """When envdrift cannot derive the model, an optional encrypted value keeps its default.
+        """When envdrift cannot derive the model, an optional encrypted value is not checked.
 
-        That default fails ``min_length=1`` and stops the model's own checks, so its
-        error is kept, and says why, rather than passing ``PORT=0``.
+        Its default fails ``min_length=1`` and would stop the model's own checks: the
+        error says they could not run, rather than passing ``PORT=0``.
         """
 
         class Settings(BaseSettings):
@@ -653,8 +653,42 @@ NEW_FEATURE_FLAG=enabled
 
         assert result.valid is False
         message = result.type_errors["API_KEY"]
-        assert "its default stands in for the encrypted value" in message, message
-        assert "could not run" in message
+        assert "could not stand in" in message and "could not run" in message, message
+
+    def test_without_a_stand_in_a_valid_default_does_not_pass_the_model_checks(self, tmp_path):
+        """When envdrift cannot derive the model, an optional encrypted value fell back to its default.
+
+        ``API_KEY=""`` is valid, and the check that rejects ``PORT=0`` once a key is set saw no
+        key, so validate passed a file the app, given its key, rejects.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: int = 8080
+
+            def __init_subclass__(cls, **kwargs):
+                raise TypeError("Settings is final")
+
+            @model_validator(mode="after")
+            def port_positive_with_a_key(self):
+                if self.API_KEY:
+                    _port_must_be_positive(self)
+                return self
+
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors["API_KEY"]
+        assert "could not stand in" in message and "could not run" in message, message
 
     @pytest.mark.parametrize("check", ["after", "wrap", "post-init"])
     @pytest.mark.parametrize("port", ["0", "1"])
@@ -714,19 +748,24 @@ NEW_FEATURE_FLAG=enabled
             assert set(result.type_errors) == {MODEL_ERROR_KEY}, result.type_errors
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
-    def test_a_stand_in_never_replaces_a_value_another_field_reads(self, tmp_path):
+    @pytest.mark.parametrize("constrained", ["label", "payload"])
+    def test_a_stand_in_never_replaces_a_value_another_field_reads(self, tmp_path, constrained):
         """Two fields can read one model input: ``payload`` by name, ``label`` by alias.
 
         The stand-in for the encrypted ``APP_payload`` replaced the plaintext ``x`` that
         ``label`` reads, so ``min_length=5`` judged the ciphertext, and a file the app rejects
-        passed. pydantic-settings gives that input the value of the field declared last.
+        passed. pydantic-settings gives that input the value of the field declared last. Kept,
+        the ``x`` passed ``payload``'s own ``min_length=5``: the stand-in kept any value its
+        field rejected, not only the ciphertext.
         """
+        payload_field = Field(min_length=5) if constrained == "payload" else Field()
+        label_field = Field(alias="payload", min_length=5 if constrained == "label" else 0)
 
         class Settings(BaseSettings):
             model_config = SettingsConfigDict(env_prefix="APP_")
 
-            payload: str
-            label: str = Field(alias="payload", min_length=5)
+            payload: str = payload_field
+            label: str = label_field
 
             @model_validator(mode="after")
             def checks(self):
@@ -745,6 +784,39 @@ NEW_FEATURE_FLAG=enabled
 
         assert result.valid is False
         assert "at least 5 characters" in " ".join(result.type_errors.values()), result.type_errors
+
+    def test_an_encrypted_value_read_from_inside_json_does_not_pass_the_model_checks(
+        self, tmp_path
+    ):
+        """``AliasPath("PAYLOAD", "token")`` reads ``token`` from inside the JSON value of ``PAYLOAD``.
+
+        No stand-in reaches it there: the model reported ``token`` missing, validate dropped
+        that as a variable the file has, and the check that rejects ``PORT=0`` never ran.
+        """
+
+        class Settings(BaseSettings):
+            token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text('PAYLOAD={"token": "x"}\nPORT=0\n')
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text("PAYLOAD=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors["token"]
+        assert "inside the JSON value of PAYLOAD" in message and "could not run" in message
 
     def test_an_encrypted_secret_stands_in_as_the_type_its_field_reads(self, tmp_path):
         """The stand-in is what the field makes of the ciphertext: a ``SecretStr`` here."""

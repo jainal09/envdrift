@@ -521,6 +521,8 @@ def test_the_sops_advice_takes_a_path_with_a_space_as_one_argument():
         # A share root: the program reads a backslash before the closing quote as escaping it.
         ("\\\\server\\my share\\", '"\\\\server\\my share\\\\"'),
         ("\\\\server\\share\\", None),
+        # A git ref can hold a double quote: both shells read a doubled one inside double quotes.
+        ('release"blue', '"release""blue"'),
     ],
 )
 def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, word: str | None):

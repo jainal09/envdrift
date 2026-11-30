@@ -53,14 +53,16 @@ Type validation mirrors what the real app does at startup:
   stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
   and a check that `API_KEY` is set passes. A stand-in never replaces a plaintext value that
   another field reads under the same name, such as a field named `payload` and another field
-  whose alias is `payload`: that value is checked. A check that reads an encrypted value sees the
-  stand-in, so a `Model validation` error names the encrypted values the ciphertext stood
-  in for. When the validators raise anything other than a validation error with a stand-in
-  in place, validation fails and says the checks did not finish. When envdrift cannot build
-  the model the stand-ins need, an encrypted value is left out: a required one fails
-  validation and says the model's validators could not run, and so does an optional one
-  whose default fails its field. `validate` never reports `PASSED` for checks that did not
-  run.
+  whose alias is `payload`: that value is checked, against both fields. A check that reads an
+  encrypted value sees the stand-in, so a `Model validation` error names the encrypted values
+  the ciphertext stood in for. When the validators raise anything other than a validation
+  error with a stand-in in place, validation fails and says the checks did not finish. An
+  encrypted value that its field reads from inside a JSON value (an `AliasPath` with more
+  than one component) gets no stand-in, since none reaches the field there, and neither does
+  any encrypted value when envdrift cannot build the model the stand-ins need. Such a value
+  fails validation, saying the model's validators could not run: its default, even a valid
+  one, is not the value the app reads. `validate` never reports `PASSED` for checks that did
+  not run.
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
@@ -386,7 +388,7 @@ else:
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
 | Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
-| Model checks that could not run    | Error         | An encrypted value's stand-in stopped them, or none could be built |
+| Model checks that could not run    | Error         | An encrypted value's stand-in stopped them, none could be built, or none reaches its field |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

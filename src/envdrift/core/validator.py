@@ -381,9 +381,9 @@ def _stand_in_note(stand_ins: Collection[str]) -> str:
 
 
 def _stand_in_model(
-    model_class: type[BaseSettings], field_names: Collection[str]
+    model_class: type[BaseSettings], ciphertexts: Mapping[str, str]
 ) -> type[BaseSettings]:
-    """A subclass of the model in which ``field_names`` accept a stand-in for their value.
+    """A subclass of the model in which each field of ``ciphertexts`` accepts its ciphertext.
 
     The model runs its ``mode="after"`` and ``"wrap"`` validators and ``model_post_init``
     only once every field is valid. A field left out because its value is encrypted was
@@ -391,17 +391,21 @@ def _stand_in_model(
     (#1034). The subclass's wrap validator runs outside every other check of those
     fields: it keeps what the field's own validation makes of the ciphertext (a
     ``SecretStr``, say), or the ciphertext itself when that validation rejects it, so
-    those fields never fail. Raises whatever building the subclass raises.
+    those fields never fail on it. Any other value it judges as usual: another field's
+    plaintext, read by the same input key, passed a check it fails. Raises whatever
+    building the subclass raises.
     """
-    from pydantic import ValidatorFunctionWrapHandler, create_model, field_validator
+    from pydantic import ValidationInfo, ValidatorFunctionWrapHandler, create_model, field_validator
 
-    def stand_in(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+    def stand_in(value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> Any:
         try:
             return handler(value)
-        except Exception:  # a verdict on the ciphertext says nothing about the plaintext
-            return value
+        except Exception:
+            if value != ciphertexts.get(info.field_name or ""):
+                raise
+            return value  # a verdict on the ciphertext says nothing about the plaintext
 
-    first, *rest = sorted(field_names)
+    first, *rest = sorted(ciphertexts)
     return create_model(
         model_class.__name__,
         __base__=model_class,
@@ -423,24 +427,38 @@ def _model_with_stand_ins(
     one was judged by its default: a validator that requires the value failed a file
     whose value is only encrypted (#1032).
 
-    When the subclass cannot be built, the fields are left out as before. A required one
-    then stops those checks, and says so as an error rather than passing silently.
+    A field that reads its value from inside the JSON value of its variable (an
+    ``AliasPath`` with more components) gets none: no ciphertext reaches it there, so the
+    model reported it missing, which validate drops, and the checks never ran. When the
+    subclass cannot be built, no field gets one. Each such field is left out, and fails
+    validation, saying the model's own validators could not run: its default, even a valid
+    one, is not the value the app reads.
     """
     if not ciphertext_fields or not schema.has_model_checks:
         return model_class, set()
-    needed = set(ciphertext_fields)
+    nested = {
+        name: input_key
+        for name, (input_key, _) in ciphertext_fields.items()
+        if input_key in schema.fields[name].nested_binding_names
+    }
+    for field_name, input_key in nested.items():
+        result.type_errors.setdefault(
+            field_name,
+            f"encrypted, and the app reads it from inside the JSON value of {input_key}, "
+            "where envdrift cannot stand in for it, so the model's own validators could not run",
+        )
+    needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
+    if not needed:
+        return model_class, set()
     try:
-        return _stand_in_model(model_class, needed), needed
+        return _stand_in_model(model_class, needed), set(needed)
     except Exception as exc:
-        if schema.checks_after_fields:
-            for field_name in needed:
-                if not schema.fields[field_name].required:
-                    continue  # its default stands in, and _record_constraint_errors judges it
-                result.type_errors.setdefault(
-                    field_name,
-                    f"encrypted, and envdrift could not stand in for it "
-                    f"({type(exc).__name__}), so the model's own validators could not run",
-                )
+        for field_name in needed:
+            result.type_errors.setdefault(
+                field_name,
+                f"encrypted, and envdrift could not stand in for it "
+                f"({type(exc).__name__}), so the model's own validators could not run",
+            )
         return model_class, set()
 
 
@@ -456,10 +474,9 @@ def _record_constraint_errors(
     A field in ``ciphertext_fields`` was left out because its value is
     encrypted, so the model checked its default instead: an empty default
     failed ``min_length=1`` (or ``str_min_length=1``) and ``validate --ci``
-    failed a file whose real value it never saw. Errors there are dropped,
-    unless the model has checks that a failed field stops
-    (``SchemaMetadata.checks_after_fields``): those never ran, so the error
-    stays, and says so.
+    failed a file whose real value it never saw. Errors there are dropped. When
+    the model has its own checks, such a field already has its error, which says
+    they could not run on it (``_model_with_stand_ins``).
 
     A field in ``stand_ins`` was given its ciphertext as a stand-in. A model-level
     error may then be about that stand-in rather than the file, so it names them.
@@ -483,12 +500,6 @@ def _record_constraint_errors(
             result.type_errors.setdefault(field_name, f"{message} ({_stand_in_note(stand_ins)})")
         elif field_name not in ciphertext_fields:
             result.type_errors.setdefault(field_name, message)
-        elif schema.checks_after_fields:
-            result.type_errors.setdefault(
-                field_name,
-                f"its default stands in for the encrypted value and fails ({message}), "
-                "so the model's own validators could not run",
-            )
 
 
 class Validator:
