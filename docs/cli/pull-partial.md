@@ -240,7 +240,7 @@ in single quotes on Linux and macOS, and in double quotes on Windows. A name tha
 starts with `-` gets a leading `./` (`.\` on Windows), so neither git nor envdrift
 reads it as an option. Inside double quotes cmd.exe still expands `%NAME%` and
 PowerShell `$NAME`, and no quoting stops both. So on Windows, when a name holds `%`,
-`!`, `$`, a backtick, a double quote or a curly quote, the message adds a sentence that says to check
+`!`, `$`, a backtick or a curly quote, the message adds a sentence that says to check
 that your shell passes the name as it is before you run the commands.
 
 Leftover dotenvx ciphertext is reported the same way (`it still holds dotenvx

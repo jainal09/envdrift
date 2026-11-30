@@ -1,5 +1,7 @@
 """Tests for Validator."""
 
+import os
+import re
 from typing import Any
 
 import pytest
@@ -14,6 +16,17 @@ from envdrift.core.validator import MODEL_ERROR_KEY, Validator
 def _port_must_be_positive(model: Any) -> None:
     if model.PORT <= 0:
         raise ValueError("PORT must be positive")
+
+
+def _without_env(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """Keep the process environment out of a control that loads the settings from a file.
+
+    pydantic-settings reads the environment before the file, by any case: an exported
+    ``PORT`` replaced the file's ``PORT=0``, and the control did not raise.
+    """
+    wanted = {name.lower() for name in names}
+    for key in [key for key in os.environ if key.lower() in wanted]:
+        monkeypatch.delenv(key)
 
 
 class _PrefixedSensitiveSettings(BaseSettings):
@@ -544,7 +557,7 @@ NEW_FEATURE_FLAG=enabled
         assert result.valid is False
         message = result.type_errors[MODEL_ERROR_KEY]
         assert "MIN must not exceed MAX" in message
-        assert "ciphertext stood in for the encrypted API_KEY" in message, message
+        assert "stood in for the encrypted API_KEY" in message, message
 
     @pytest.mark.parametrize("check", ["after", "wrap", "post-init"])
     def test_an_encrypted_value_with_a_failing_default_does_not_stop_the_model_checks(
@@ -655,7 +668,9 @@ NEW_FEATURE_FLAG=enabled
         message = result.type_errors["API_KEY"]
         assert "could not stand in" in message and "could not run" in message, message
 
-    def test_without_a_stand_in_a_valid_default_does_not_pass_the_model_checks(self, tmp_path):
+    def test_without_a_stand_in_a_valid_default_does_not_pass_the_model_checks(
+        self, tmp_path, monkeypatch
+    ):
         """When envdrift cannot derive the model, an optional encrypted value fell back to its default.
 
         ``API_KEY=""`` is valid, and the check that rejects ``PORT=0`` once a key is set saw no
@@ -675,6 +690,7 @@ NEW_FEATURE_FLAG=enabled
                     _port_must_be_positive(self)
                 return self
 
+        _without_env(monkeypatch, "API_KEY", "PORT")
         decrypted = tmp_path / ".env.decrypted"
         decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
         with pytest.raises(ValidationError, match="PORT must be positive"):
@@ -749,7 +765,9 @@ NEW_FEATURE_FLAG=enabled
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
     @pytest.mark.parametrize("constrained", ["label", "payload"])
-    def test_a_stand_in_never_replaces_a_value_another_field_reads(self, tmp_path, constrained):
+    def test_a_stand_in_never_replaces_a_value_another_field_reads(
+        self, tmp_path, monkeypatch, constrained
+    ):
         """Two fields can read one model input: ``payload`` by name, ``label`` by alias.
 
         The stand-in for the encrypted ``APP_payload`` replaced the plaintext ``x`` that
@@ -771,6 +789,7 @@ NEW_FEATURE_FLAG=enabled
             def checks(self):
                 return self
 
+        _without_env(monkeypatch, "APP_payload", "payload")
         decrypted = tmp_path / ".env.decrypted"
         decrypted.write_text("APP_payload=a-long-secret\npayload=x\n")
         with pytest.raises(ValidationError, match="at least 5 characters"):
@@ -786,7 +805,7 @@ NEW_FEATURE_FLAG=enabled
         assert "at least 5 characters" in " ".join(result.type_errors.values()), result.type_errors
 
     def test_an_encrypted_value_read_from_inside_json_does_not_pass_the_model_checks(
-        self, tmp_path
+        self, tmp_path, monkeypatch
     ):
         """``AliasPath("PAYLOAD", "token")`` reads ``token`` from inside the JSON value of ``PAYLOAD``.
 
@@ -803,6 +822,7 @@ NEW_FEATURE_FLAG=enabled
                 _port_must_be_positive(self)
                 return self
 
+        _without_env(monkeypatch, "PAYLOAD", "PORT")
         decrypted = tmp_path / ".env.decrypted"
         decrypted.write_text('PAYLOAD={"token": "x"}\nPORT=0\n')
         with pytest.raises(ValidationError, match="PORT must be positive"):
@@ -843,8 +863,205 @@ NEW_FEATURE_FLAG=enabled
         assert result.valid is False
         assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
-    def test_a_model_check_the_stand_in_rejects_names_the_encrypted_value(self, tmp_path):
-        """A check on the encrypted value's content sees the ciphertext, and the error says so."""
+    @pytest.mark.parametrize("check", ["prefix", "compare"])
+    def test_a_model_check_that_reads_an_encrypted_value_fails_validation(self, tmp_path, check):
+        """A check that reads the value judges a plaintext envdrift does not have.
+
+        ``API_KEY.startswith("sk_")`` judged the ciphertext, and an encrypted ``PORT`` was
+        compared as its ciphertext text. Either way the verdict says nothing about the file.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def checks(self):
+                if check == "prefix" and not self.API_KEY.startswith("sk_"):
+                    raise ValueError("API_KEY must be a live key")
+                _port_must_be_positive(self)
+                return self
+
+        encrypted = "API_KEY" if check == "prefix" else "PORT"
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY=sk_live\nPORT=8080\n{encrypted}=encrypted:BAAAexample\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors[MODEL_ERROR_KEY]
+        assert f"read the encrypted {encrypted}" in message and "could not judge" in message
+
+    def test_a_model_check_that_branches_on_an_encrypted_value_does_not_pass(
+        self, tmp_path, monkeypatch
+    ):
+        """``PORT`` is checked only when ``POLICY`` is ``strict``, and ``POLICY`` is encrypted.
+
+        Its ciphertext stood in, did not equal ``strict``, and the check was skipped:
+        validate passed a file the app, given ``POLICY=strict``, rejects.
+        """
+
+        class Settings(BaseSettings):
+            POLICY: str = "strict"
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def strict_port(self):
+                if self.POLICY == "strict":
+                    _port_must_be_positive(self)
+                return self
+
+        _without_env(monkeypatch, "POLICY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("POLICY=strict\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text("POLICY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "read the encrypted POLICY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_a_before_validator_that_reads_an_encrypted_value_does_not_pass(self, tmp_path):
+        """It dropped ``API_KEY`` for want of an ``sk_`` prefix, which no ciphertext has.
+
+        pydantic then reported ``API_KEY`` missing, validate dropped that as a variable the
+        file has, and the check that rejects ``PORT=0`` never ran.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            @model_validator(mode="before")
+            @classmethod
+            def drop_a_test_key(cls, data):
+                if not str(data.get("API_KEY", "")).startswith("sk_"):
+                    data = {key: value for key, value in data.items() if key != "API_KEY"}
+                return data
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_a_validator_that_drops_a_stand_in_does_not_pass_the_file(self, tmp_path):
+        """Dropped without a read, the stand-in left ``API_KEY`` missing, which validate dropped."""
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            @model_validator(mode="before")
+            @classmethod
+            def drop_the_key(cls, data):
+                return {key: value for key, value in data.items() if key != "API_KEY"}
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=encrypted:BAAAexample\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        message = result.type_errors["API_KEY"]
+        assert "removed" in message and "could not run" in message, message
+
+    @pytest.mark.parametrize("port", ["0", "1"])
+    def test_encrypted_values_that_share_an_input_key_get_one_verdict(self, tmp_path, port):
+        """``payload`` (``APP_payload``) and ``label`` (alias ``payload``) read one model input.
+
+        Each stand-in went to that input unless one was there, in the order of a set: the
+        ``int`` field accepted only its own, so the verdict changed with the hash seed.
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            payload: int = 0
+            label: str = Field("", alias="payload")
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"APP_payload=encrypted:BAAAfirst\npayload=encrypted:BAAAsecond\nAPP_PORT={port}\n"
+        )
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        if port == "1":
+            assert result.valid is True, result.type_errors
+        else:
+            assert set(result.type_errors) == {MODEL_ERROR_KEY}, result.type_errors
+
+    @pytest.mark.parametrize(
+        ("choices", "valid"),
+        [
+            (AliasChoices("PAYLOAD", AliasPath("PAYLOAD", "token")), True),
+            (AliasChoices(AliasPath("PAYLOAD", "token"), "PAYLOAD"), False),
+        ],
+        ids=["plain-first", "nested-first"],
+    )
+    def test_an_encrypted_value_is_read_by_its_first_alias_choice(self, tmp_path, choices, valid):
+        """pydantic-settings reads ``PAYLOAD`` by the first choice that names it.
+
+        Plain first, the field holds the whole value, and a stand-in reaches it: validate
+        failed it, saying the checks could not run, as if the field read it from inside JSON.
+        """
+
+        class Settings(BaseSettings):
+            token: str = Field(validation_alias=choices)
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_positive(self):
+                _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("PAYLOAD=encrypted:BAAAexample\nPORT=1\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid, result.type_errors
+
+    def test_model_checks_that_cannot_finish_with_a_stand_in_fail_validation(self, tmp_path):
+        """``re.fullmatch`` reads the stand-in in C, where no read of it can be seen.
+
+        It raises TypeError: the checks did not finish, so they did not check the file,
+        and that is no PASS.
+        """
 
         class Settings(BaseSettings):
             API_KEY: str
@@ -852,7 +1069,7 @@ NEW_FEATURE_FLAG=enabled
 
             @model_validator(mode="after")
             def live_key(self):
-                if not self.API_KEY.startswith("sk_"):
+                if not re.fullmatch(r"sk_\w+", self.API_KEY):
                     raise ValueError("API_KEY must be a live key")
                 return self
 
@@ -865,34 +1082,8 @@ NEW_FEATURE_FLAG=enabled
 
         assert result.valid is False
         message = result.type_errors[MODEL_ERROR_KEY]
-        assert "API_KEY must be a live key" in message
-        assert "ciphertext stood in for the encrypted API_KEY" in message, message
-
-    def test_model_checks_that_cannot_finish_with_a_stand_in_fail_validation(self, tmp_path):
-        """An encrypted ``int`` stands in as its ciphertext text, and ``PORT <= 0`` raises TypeError.
-
-        The checks did not finish, so they did not check the file: that is no PASS.
-        """
-
-        class Settings(BaseSettings):
-            PORT: int
-
-            @model_validator(mode="after")
-            def port_positive(self):
-                _port_must_be_positive(self)
-                return self
-
-        env_file = tmp_path / ".env"
-        env_file.write_text("PORT=encrypted:BAAAexample\n")
-
-        env = EnvParser().parse(env_file)
-        schema = SchemaLoader().extract_metadata(Settings)
-        result = Validator().validate(env, schema, check_encryption=False)
-
-        assert result.valid is False
-        message = result.type_errors[MODEL_ERROR_KEY]
         assert "raised TypeError" in message and "did not finish" in message, message
-        assert "encrypted PORT" in message
+        assert "encrypted API_KEY" in message
         assert not result.warnings
 
     def test_a_model_envdrift_cannot_derive_from_fails_validation(self, tmp_path):

@@ -46,20 +46,24 @@ Type validation mirrors what the real app does at startup:
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
 - A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
-  encrypted value: its ciphertext, as the field reads it (a `SecretStr` field gets a
-  `SecretStr`), or as its raw text when the field rejects it. Left out, a required value
+  encrypted value, which no check can read, since envdrift does not have its plaintext (a
+  `SecretStr` field gets a `SecretStr` that holds the stand-in). Left out, a required value
   stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
   once every field is valid, and an optional value was judged by its default. With the
   stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
-  and a check that `API_KEY` is set passes. A stand-in never replaces a plaintext value that
-  another field reads under the same name, such as a field named `payload` and another field
-  whose alias is `payload`: that value is checked, against both fields. A check that reads an
-  encrypted value sees the stand-in, so a `Model validation` error names the encrypted values
-  the ciphertext stood in for. When the validators raise anything other than a validation
-  error with a stand-in in place, validation fails and says the checks did not finish. An
-  encrypted value that its field reads from inside a JSON value (an `AliasPath` with more
-  than one component) gets no stand-in, since none reaches the field there, and neither does
-  any encrypted value when envdrift cannot build the model the stand-ins need. Such a value
+  and a check that `API_KEY` is set (`is not None`, or true) passes. A check that reads an
+  encrypted value, by comparing it, calling one of its methods or using it any other way,
+  fails validation, saying it read that value: run on the ciphertext, a check that tests
+  `PORT` only when `POLICY == "strict"` skipped the test, and passed a file the app rejects.
+  A stand-in never replaces a plaintext value that another field reads under the same name,
+  such as a field named `payload` and another field whose alias is `payload`: that value is
+  checked, against both fields. Encrypted values that fields read under one name share one
+  stand-in. When the validators raise anything other than a validation error with a
+  stand-in in place, or remove a stand-in, validation fails and says the checks did not
+  finish or could not run. An encrypted value that its field reads from inside a JSON value
+  (an `AliasPath` with more than one component, as the first alias choice that names the
+  variable) gets no stand-in, since none reaches the field there, and neither does any
+  encrypted value when envdrift cannot build the model the stand-ins need. Such a value
   fails validation, saying the model's validators could not run: its default, even a valid
   one, is not the value the app reads. `validate` never reports `PASSED` for checks that did
   not run.
@@ -388,7 +392,7 @@ else:
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
 | Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
-| Model checks that could not run    | Error         | An encrypted value's stand-in stopped them, none could be built, or none reaches its field |
+| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

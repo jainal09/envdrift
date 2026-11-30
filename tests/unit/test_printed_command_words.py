@@ -161,6 +161,41 @@ def test_a_double_quote_in_a_windows_word_comes_with_the_note(windows: bool) -> 
     assert not shell.expansion_note(shell.shell_word("my dir/.env"))
 
 
+def test_the_double_quote_note_says_what_windows_powershell_5_1_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single quotes do not help there: 5.1 passes ``release"blue`` on as it is, and git
+    reads ``releaseblue``. The note says to write ``\\"`` there, not only to check."""
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+
+    note = " ".join(shell.expansion_note(shell.shell_word('release"blue')).split())
+
+    assert "Windows PowerShell 5.1" in note
+    assert 'write the name in single quotes with `\\"` for each double quote in it' in note
+    # The note for `%` and `$` (put the name in single quotes) does not apply to it.
+    assert not _noted(note)
+
+
+def test_a_command_with_a_dollar_and_a_double_quote_gets_both_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+
+    note = shell.expansion_note(
+        shell.shell_word("my $HOME app.env"), shell.shell_word('release"blue')
+    )
+
+    assert _noted(note)
+    assert "Windows PowerShell 5.1" in note
+
+
+def test_two_quoted_words_are_not_read_as_a_double_quote(windows: bool) -> None:
+    """Joined, the closing quote of ``git -C "my repo"`` met the opening one of the name."""
+    git = f"git -C {shell.path_word('my repo')}"
+
+    assert shell.expansion_note(git, shell.path_word("my file.env")) == ""
+
+
 @pytest.mark.skipif(
     os.name == "nt" or shutil.which("git") is None,
     reason="runs the printed git command; Windows names cannot hold a '*'",

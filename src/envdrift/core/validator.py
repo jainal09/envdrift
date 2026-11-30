@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
 from envdrift.core.env_semantics import coerce_env_value, field_complexity
@@ -376,34 +376,103 @@ def _constraint_error_entry(
 
 
 def _stand_in_note(stand_ins: Collection[str]) -> str:
-    """Say which encrypted values the model saw the ciphertext of."""
-    return f"ciphertext stood in for the encrypted {', '.join(sorted(stand_ins))}"
+    """Say which encrypted values the model's checks did not see."""
+    return f"envdrift stood in for the encrypted {', '.join(sorted(stand_ins))}"
+
+
+_DROPPED_STAND_IN = (
+    "encrypted, and a validator of the model removed envdrift's stand-in for it, so the "
+    "model's own validators could not run"
+)
+
+
+class _EncryptedValueReadError(Exception):
+    """A check of the model read an encrypted value, whose plaintext envdrift does not have."""
+
+
+class _StandIn:
+    """What the model's checks see in place of an encrypted value: reading it raises.
+
+    The ciphertext stood in before, and a check judged it: one that ran ``PORT`` only when
+    ``POLICY == "strict"`` skipped it, and validate passed a file the app, given the
+    decrypted ``strict``, rejects. No check can judge a value without its plaintext, so a
+    read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` and
+    truthiness are no read: an encrypted value is set. A read in C (``re.match``) raises
+    TypeError instead, as for any value that is not a string.
+    """
+
+    __slots__ = ("names",)
+
+    def __init__(self, names: str) -> None:
+        self.names = names
+
+    def __repr__(self) -> str:
+        return f"<encrypted {self.names}>"
+
+    def __bool__(self) -> bool:
+        return True
+
+    def _read(self, *_args: object, **_kwargs: object) -> NoReturn:
+        raise _EncryptedValueReadError(self.names)
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __hash__ = _read
+    __len__ = __iter__ = __contains__ = __getitem__ = __reversed__ = _read
+    __str__ = __format__ = __bytes__ = __fspath__ = _read
+    __int__ = __float__ = __index__ = __complex__ = __round__ = _read
+    __add__ = __radd__ = __mul__ = __rmul__ = __mod__ = __rmod__ = _read
+
+    def __getattr__(self, name: str) -> NoReturn:
+        if name.startswith("__"):  # what Python and libraries probe a value for
+            raise AttributeError(name)
+        raise _EncryptedValueReadError(self.names)  # a method of the value: startswith, ...
+
+
+def _add_stand_ins(
+    values: dict[str, Any],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    stand_ins: Collection[str],
+) -> None:
+    """Put one ``_StandIn`` under each input key the fields of ``stand_ins`` read.
+
+    Fields that read one key share its stand-in, which names them all: each stand-in went
+    there unless one was, in the order of a set, so the verdict changed from one run of
+    Python to the next. Never in place of a plaintext value another field reads by the same
+    key (one field's name, another's alias): the check then judged the stand-in, and passed
+    a file the app rejects.
+    """
+    readers: dict[str, list[str]] = {}
+    for field_name, (input_key, _) in ciphertext_fields.items():
+        if field_name in stand_ins:
+            readers.setdefault(input_key, []).append(field_name)
+    for input_key, names in readers.items():
+        values.setdefault(input_key, _StandIn(", ".join(names)))
 
 
 def _stand_in_model(
     model_class: type[BaseSettings], ciphertexts: Mapping[str, str]
 ) -> type[BaseSettings]:
-    """A subclass of the model in which each field of ``ciphertexts`` accepts its ciphertext.
+    """A subclass of the model in which each field of ``ciphertexts`` accepts a stand-in.
 
     The model runs its ``mode="after"`` and ``"wrap"`` validators and ``model_post_init``
     only once every field is valid. A field left out because its value is encrypted was
     reported missing, so they never ran, and ``validate --ci`` passed what they reject
     (#1034). The subclass's wrap validator runs outside every other check of those
-    fields: it keeps what the field's own validation makes of the ciphertext (a
-    ``SecretStr``, say), or the ciphertext itself when that validation rejects it, so
-    those fields never fail on it. Any other value it judges as usual: another field's
-    plaintext, read by the same input key, passed a check it fails. Raises whatever
-    building the subclass raises.
+    fields, so a ``_StandIn`` never fails one: the field's own checks run on its
+    ciphertext, and their verdict says nothing about the plaintext. Wrapped in a secret
+    (``SecretStr``) when the field makes one of the ciphertext, the field keeps the
+    stand-in. Any other value it judges as usual: another field's plaintext, read by the
+    same input key, passed a check it fails. Raises whatever building the subclass raises.
     """
     from pydantic import ValidationInfo, ValidatorFunctionWrapHandler, create_model, field_validator
 
     def stand_in(value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> Any:
-        try:
+        if not isinstance(value, _StandIn):
             return handler(value)
+        try:
+            made = handler(ciphertexts[info.field_name or ""])
         except Exception:
-            if value != ciphertexts.get(info.field_name or ""):
-                raise
-            return value  # a verdict on the ciphertext says nothing about the plaintext
+            return value
+        return type(made)(value) if hasattr(made, "get_secret_value") else value
 
     first, *rest = sorted(ciphertexts)
     return create_model(
@@ -491,8 +560,10 @@ def _record_constraint_errors(
     the model has its own checks, such a field already has its error, which says
     they could not run on it (``_model_with_stand_ins``).
 
-    A field in ``stand_ins`` was given its ciphertext as a stand-in. A model-level
-    error may then be about that stand-in rather than the file, so it names them.
+    A field in ``stand_ins`` was given a stand-in. A model-level error may then be about
+    that stand-in rather than the file, so it names them. Reported missing, such a field
+    lost its stand-in to a validator, which the file's value is no answer to: the checks
+    that run once every field is valid did not run.
     """
     alias_to_field = {
         binding_name: name
@@ -501,15 +572,19 @@ def _record_constraint_errors(
         for binding_name in _field_binding_names(fm)
     }
     for err in exc.errors():
-        # missing/extra are reported via missing_required / extra_vars;
-        # don't override a base-type message the heuristic already set.
-        if err.get("type") in ("missing", "extra_forbidden"):
-            continue
         entry = _constraint_error_entry(schema, alias_to_field, err)
         if entry is None:
             continue
         field_name, message = entry
-        if field_name == MODEL_ERROR_KEY and stand_ins:
+        kind = err.get("type")
+        # missing/extra are reported via missing_required / extra_vars, but the file has the
+        # value of a field with a stand-in; don't override a base-type message already set.
+        if kind == "missing":
+            if field_name in stand_ins:
+                result.type_errors.setdefault(field_name, _DROPPED_STAND_IN)
+        elif kind == "extra_forbidden":
+            continue
+        elif field_name == MODEL_ERROR_KEY and stand_ins:
             result.type_errors.setdefault(field_name, f"{message} ({_stand_in_note(stand_ins)})")
         elif field_name not in ciphertext_fields:
             result.type_errors.setdefault(field_name, message)
@@ -732,17 +807,18 @@ class Validator:
 
         values, ciphertext_fields = _collect_constraint_values(schema, env_by_name)
         model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
-        for field_name in stand_ins:
-            input_key, ciphertext = ciphertext_fields[field_name]
-            # Never in place of a plaintext value another field reads by the same input key
-            # (one field's name, another's alias): the check then judged the ciphertext, and
-            # passed a file the app rejects.
-            values.setdefault(input_key, ciphertext)
+        _add_stand_ins(values, ciphertext_fields, stand_ins)
         left_out = ciphertext_fields.keys() - stand_ins
         try:
             model.model_validate(values)
         except ValidationError as exc:
             _record_constraint_errors(schema, exc, result, left_out, stand_ins)
+        except _EncryptedValueReadError as exc:
+            result.type_errors.setdefault(
+                MODEL_ERROR_KEY,
+                f"a check read the encrypted {exc}, which envdrift cannot decrypt, so the "
+                "model's own validators could not judge this file",
+            )
         except Exception as exc:
             # A model-level @model_validator / model_post_init can raise a
             # non-ValidationError; the base-type check already ran, so a

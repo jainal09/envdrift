@@ -62,19 +62,24 @@ def _nested_binding_names(field_info: FieldInfo) -> tuple[str, ...]:
 
     Each is the first name of an ``AliasPath`` with more components after it:
     ``AliasPath("PAYLOAD", "token")`` reads the field from ``{"token": ...}`` in ``PAYLOAD``,
-    and pydantic-settings fails to load a plain ``PAYLOAD=value`` (``SettingsError``).
+    and pydantic-settings fails to load a plain ``PAYLOAD=value`` (``SettingsError``). It
+    reads a name by the first choice that names it, so after a plain ``"PAYLOAD"`` the
+    field holds the whole value, and the name is not one of these.
     """
     alias_candidate = field_info.validation_alias or field_info.alias
     if isinstance(alias_candidate, AliasChoices):
         choices = list(alias_candidate.choices)
     else:
         choices = [alias_candidate]
+    first_choices: dict[str, Any] = {}
+    for choice in choices:
+        name = _alias_binding_name(choice)
+        if name is not None:
+            first_choices.setdefault(name, choice)
     return tuple(
         name
-        for choice in choices
-        if isinstance(choice, AliasPath)
-        and len(choice.path) > 1
-        and (name := _alias_binding_name(choice)) is not None
+        for name, choice in first_choices.items()
+        if isinstance(choice, AliasPath) and len(choice.path) > 1
     )
 
 
