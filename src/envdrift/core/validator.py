@@ -399,8 +399,11 @@ class _StandIn:
     read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` is
     no read. Whether the value is true is: ``FLAG=false`` decrypts as false, dotenvx
     encrypts an empty ``API_KEY=`` too, and ``str_strip_whitespace`` makes ``""`` of
-    spaces. A read in C (``re.match``) raises TypeError instead, as for any value that is
-    not a string.
+    spaces. So is its type: ``isinstance(API_KEY, str)`` was false of the stand-in, which
+    skipped a check run only for a key that is text. For a value of another type,
+    ``isinstance`` and ``case str():`` ask its ``__class__``, which raises; ``type(API_KEY)``
+    asks the value nothing, so it is not caught (#1126). A read in C (``re.match``) raises
+    TypeError instead, as for any value that is not a string.
     """
 
     __slots__ = ("names",)
@@ -412,6 +415,10 @@ class _StandIn:
         return f"<encrypted {self.names}>"
 
     def _read(self, *_args: object, **_kwargs: object) -> NoReturn:
+        raise _EncryptedValueReadError(self.names)
+
+    @property
+    def __class__(self) -> NoReturn:
         raise _EncryptedValueReadError(self.names)
 
     __bool__ = __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __hash__ = _read

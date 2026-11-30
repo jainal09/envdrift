@@ -1016,6 +1016,111 @@ NEW_FEATURE_FLAG=enabled
         assert result.valid is False
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
+    @pytest.mark.parametrize("spelling", ["isinstance", "match"])
+    def test_a_check_of_the_type_of_an_encrypted_value_does_not_pass(
+        self, tmp_path, monkeypatch, spelling
+    ):
+        """``PORT`` is checked once ``API_KEY`` is text, and ``API_KEY: str | None`` is encrypted.
+
+        ``isinstance(API_KEY, str)`` was false of the stand-in, and so was ``case str():``,
+        so the check was skipped, though the decrypted key is text and the app rejects
+        ``PORT=0``: the type of a value is a read of it.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_with_a_text_key(self):
+                if spelling == "isinstance":
+                    text = isinstance(self.API_KEY, str)
+                else:
+                    match self.API_KEY:
+                        case str():
+                            text = True
+                        case _:
+                            text = False
+                if text:
+                    _port_must_be_positive(self)
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    @pytest.mark.parametrize(("port", "valid"), [("0", False), ("8080", True)])
+    def test_a_type_check_of_a_plaintext_value_runs_beside_an_encrypted_one(
+        self, tmp_path, port, valid
+    ):
+        """Only the stand-in raises when its type is asked: ``isinstance(PORT, int)`` runs."""
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def int_port_positive(self):
+                if isinstance(self.PORT, int):
+                    _port_must_be_positive(self)
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT={port}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid
+        if valid:
+            assert MODEL_ERROR_KEY not in result.type_errors
+        else:
+            assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
+
+    @pytest.mark.xfail(
+        strict=False, reason="type() asks the stand-in nothing, so it can't raise (see #1126)"
+    )
+    def test_a_check_of_the_exact_type_of_an_encrypted_value_does_not_pass(
+        self, tmp_path, monkeypatch
+    ):
+        """``type(API_KEY) is str`` is false of the stand-in, and asks it nothing to raise on."""
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_with_a_text_key(self):
+                if type(self.API_KEY) is str:
+                    _port_must_be_positive(self)
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+
     @pytest.mark.parametrize("name", ["PORT", "port", "Port"])
     def test_a_control_is_kept_from_an_exported_variable_of_any_case(
         self, tmp_path, monkeypatch, name
@@ -1083,7 +1188,8 @@ NEW_FEATURE_FLAG=enabled
 
         ``API_KEY`` then took its default, ``""``, no error said it was missing, and the
         check of ``PORT``, which runs once a key is set, was skipped: validate passed a file
-        the app, given the decrypted key, rejects.
+        the app, given the decrypted key, rejects. ``type(value) is str`` asks the value
+        nothing (#1126), so only the stand-in's absence from the model shows the drop.
         """
 
         class Settings(BaseSettings):
@@ -1093,7 +1199,7 @@ NEW_FEATURE_FLAG=enabled
             @model_validator(mode="before")
             @classmethod
             def text_only(cls, data):
-                return {key: value for key, value in data.items() if isinstance(value, str)}
+                return {key: value for key, value in data.items() if type(value) is str}
 
             @model_validator(mode="after")
             def port_with_a_key(self):
