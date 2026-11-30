@@ -573,3 +573,70 @@ class TestBadSecretsOnlyConfigIsReportedPerEnvironment:
         assert "Traceback" not in out, out
         assert f"• {error}" in out, out
         assert "secrets (all 1 file(s) already decrypted)" in out, out
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("symlinks on Windows")
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+def test_push_gitignores_symlinked_key_file_to_external_target(
+    git_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    integration_pythonpath: str,
+    envdrift_cmd: list[str],
+) -> None:
+    """#1114: after envdrift push with a symlinked config/.env.keys, git add -A --dry-run omits it."""
+    shared = tmp_path_factory.mktemp("shared-keys")
+    target_keys = shared / "prod.keys"
+    target_keys.write_text("", encoding="utf-8")
+    _write_combine_config(git_repo)
+    link_keys = git_repo / "config" / ".env.keys"
+    _symlink_or_skip(link_keys, target_keys)
+
+    result = _run_envdrift(
+        ["push"],
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    out = _flat(result)
+    assert result.returncode == 0, out
+    assert link_keys.is_symlink()
+    assert "DOTENV_PRIVATE_KEY_PRODUCTION_SECRET=" in target_keys.read_text(encoding="utf-8")
+    dry_run = _git(git_repo, "-c", "core.excludesfile=/dev/null", "add", "-A", "--dry-run")
+    assert "config/.env.keys" not in dry_run.stdout, dry_run.stdout
+
+
+@_EACH_COMMAND
+def test_reincluded_symlinked_key_file_stops_the_command(
+    git_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    integration_pythonpath: str,
+    envdrift_cmd: list[str],
+    args: list[str],
+) -> None:
+    """#1114: a ! rule on a symlinked config/.env.keys stops push, pull-partial and pull --merge."""
+    shared = tmp_path_factory.mktemp("shared-keys")
+    target_keys = shared / "prod.keys"
+    target_keys.write_text("", encoding="utf-8")
+    _write_command_config(git_repo, args)
+    _symlink_or_skip(git_repo / "config" / ".env.keys", target_keys)
+    (git_repo / "config" / ".gitignore").write_text("!.env.keys\n", encoding="utf-8")
+
+    result = _run_envdrift(
+        args,
+        cwd=git_repo,
+        integration_pythonpath=integration_pythonpath,
+        envdrift_cmd=envdrift_cmd,
+    )
+
+    out = _flat(result)
+    assert result.returncode == 1, out
+    assert "git does not ignore config/.env.keys" in out, out
+    assert target_keys.read_text(encoding="utf-8") == ""

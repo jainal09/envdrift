@@ -62,6 +62,34 @@ def _partial_enabled_or_exit(config: EnvdriftConfig) -> bool:
         raise typer.Exit(code=1) from None
 
 
+def _gitignore_with_links(paths: list[Path]) -> list[str]:
+    """Ensure ``paths`` and, for symlinks, the links themselves are gitignored (#1114)."""
+    added = ensure_gitignore_entries(paths)
+    links = [path for path in paths if path.is_symlink()]
+    if links:
+        added = list(
+            dict.fromkeys([*added, *ensure_gitignore_entries(links, follow_symlinks=False)])
+        )
+    return added
+
+
+def _unignored_with_links(paths: list[Path]) -> list[tuple[str, str | None]]:
+    """Paths in ``paths`` (and any symlink's own path) that git does not confirm it ignores."""
+    exposed = unignored_paths(paths)
+    links = [path for path in paths if path.is_symlink()]
+    if links:
+        seen = {shown for shown, _ in exposed}
+        exposed = [
+            *exposed,
+            *(
+                item
+                for item in unignored_paths(links, follow_symlinks=False)
+                if item[0] not in seen
+            ),
+        ]
+    return exposed
+
+
 def _ensure_combined_gitignore(envs_to_process) -> None:
     paths = [
         Path(e.combined_file) for e in envs_to_process if not e.secrets_only and e.combined_file
@@ -73,7 +101,7 @@ def _ensure_combined_gitignore(envs_to_process) -> None:
     # stay anchored wherever push runs, each in the .gitignore of the file's own
     # repository (a submodule's, for a file in one).
     key_files = [key for env_config in envs_to_process for key in dotenvx_key_files(env_config)]
-    added_entries = ensure_gitignore_entries([*paths, *key_files])
+    added_entries = _gitignore_with_links([*paths, *key_files])
     if added_entries:
         # Text, not markup: the entries are printed exactly as written to .gitignore,
         # never parsed as tags (a [/x] folder raised MarkupError) or emoji codes.
@@ -116,7 +144,7 @@ def _report_unignored(paths: list[Path], what: str, if_tracked: str) -> bool:
     ``what`` says what the files are, and ``if_tracked`` what to do when git tracks one.
     Returns whether any was named.
     """
-    exposed = unignored_paths(paths)
+    exposed = _unignored_with_links(paths)
     re_included = [shown for shown, reason in exposed if reason is None]
     unconfirmed = [f"{shown} ({reason})" for shown, reason in exposed if reason is not None]
     if re_included:

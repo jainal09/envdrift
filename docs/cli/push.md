@@ -64,6 +64,10 @@ decrypted secrets into, ... `` (or `git could not say ...`), and nothing is encr
 `pull-partial` and `pull --merge` make the same checks. `push --check` changes nothing, so it
 writes no entries and makes no such check.
 
+When a key file or combined file is a symlink (for example to a shared keys file outside
+the repository), both the link itself and the file it points to are added to `.gitignore`
+and checked in their own repositories, so `git add` never stages the link either.
+
 This command requires partial encryption to be configured in `envdrift.toml`.
 
 ## Safety guarantees
