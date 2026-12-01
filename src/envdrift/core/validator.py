@@ -697,6 +697,31 @@ def _record_unfinished_checks(
         )
 
 
+_OWN_CHECKS_WITH_INFO = (
+    "encrypted, and a validator of its own takes info, through which it can read the fields "
+    "declared before it, while envdrift can give it only the ciphertext, so the model's own "
+    "validators could not judge this file"
+)
+
+
+def _report_own_checks_with_info(
+    schema: SchemaMetadata,
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    result: ValidationResult,
+) -> None:
+    """Fail each encrypted field whose own validators take ``info`` (#1127).
+
+    They run on the field's ciphertext, as its constraints do, and a validation error from
+    them is no verdict on the plaintext, so it is dropped. One that takes ``info`` can read
+    the fields declared before its own, and its verdict on them can turn on the plaintext:
+    a check of ``PORT`` run only when the encrypted ``POLICY`` is ``strict`` was skipped,
+    and a file the app rejects passed. Its verdict is unknown, which is no PASS.
+    """
+    for field_name in ciphertext_fields:
+        if schema.reads_other_fields(field_name):
+            result.type_errors.setdefault(field_name, _OWN_CHECKS_WITH_INFO)
+
+
 def _report_nested_stand_ins(
     schema: SchemaMetadata,
     ciphertext_fields: Mapping[str, tuple[str, str]],
@@ -742,10 +767,12 @@ def _model_with_stand_ins(
     model reported it missing, which validate drops, and the checks never ran. When the
     subclass cannot be built, no field gets one. Each such field is left out, and fails
     validation, saying the model's own validators could not run: its default, even a valid
-    one, is not the value the app reads.
+    one, is not the value the app reads. A field whose own validators take ``info`` fails
+    too (``_report_own_checks_with_info``).
     """
     if not ciphertext_fields or not schema.has_own_checks:
         return model_class, set()
+    _report_own_checks_with_info(schema, ciphertext_fields, result)
     nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
     needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
     if not needed:

@@ -330,6 +330,35 @@ def test_none_sources_name_the_fields_the_app_can_find_none():
     assert none_text.has_field_checks is False
 
 
+def test_a_field_whose_own_validator_takes_info_reads_other_fields():
+    """A validator that takes ``info`` can read the fields declared before its own (#1127)."""
+
+    class Settings(BaseSettings):
+        PORT: int = 8080
+        WITH_INFO: str = ""
+        NO_INFO: str = ""
+        ANNOTATED: Annotated[str, AfterValidator(lambda value, info: value)] = ""
+        PLAIN: str = ""
+
+        @field_validator("WITH_INFO")
+        @classmethod
+        def with_info(cls, value, info):
+            return value
+
+        @field_validator("NO_INFO")
+        @classmethod
+        def no_info(cls, value):
+            return value
+
+    schema = SchemaLoader().extract_metadata(Settings)
+
+    assert [name for name in schema.fields if schema.reads_other_fields(name)] == [
+        "WITH_INFO",
+        "ANNOTATED",
+    ]
+    assert SchemaMetadata(class_name="S", module_path="m").reads_other_fields("X") is True
+
+
 def test_none_sources_without_a_readable_schema():
     """What cannot be read is taken as possible: the checks then run with the value None too."""
     schema = SchemaMetadata(class_name="S", module_path="m")

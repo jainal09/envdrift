@@ -234,6 +234,19 @@ def _runs_a_user_function(node: Mapping[str, Any]) -> bool:
     return module.partition(".")[0] not in _PYDANTIC_PACKAGES
 
 
+def _runs_a_user_function_with_info(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` validates with a function of the model's that takes ``info``.
+
+    Through ``info.data`` such a function can read the fields declared before its own.
+    """
+    holder = node.get("function")
+    return (
+        _runs_a_user_function(node)
+        and isinstance(holder, Mapping)
+        and holder.get("type") == "with-info"
+    )
+
+
 @dataclass
 class SchemaMetadata:
     """Complete schema metadata."""
@@ -362,6 +375,17 @@ class SchemaMetadata:
         """
         config = getattr(self.model_class, "model_config", None) or {}
         return config.get("env_parse_none_str") is not None
+
+    def reads_other_fields(self, field_name: str) -> bool:
+        """Whether a validator of ``field_name``'s own takes ``info``, which can read other fields.
+
+        Its verdict can then turn on the fields declared before its own, so run on an
+        encrypted field's ciphertext it is no verdict on the file: a check of ``PORT`` run
+        only when the encrypted ``POLICY`` is ``strict`` passed a file the app rejects
+        (#1127). True when the field's schema cannot be read.
+        """
+        entry = self._field_core_schema(field_name)
+        return entry is None or _schema_has(entry, _runs_a_user_function_with_info)
 
     def _field_core_schema(self, field_name: str) -> Mapping[str, Any] | None:
         """The ``model-field`` node of ``field_name`` in the model's core schema, or None."""

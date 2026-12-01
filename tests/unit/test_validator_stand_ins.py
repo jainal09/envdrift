@@ -8,9 +8,17 @@ find one, and the ciphertext for the field's own checks (#1032, #1034, #1127).
 from __future__ import annotations
 
 import re
+from typing import Annotated
 
 import pytest
-from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
@@ -217,30 +225,35 @@ class TestStandIns:
         assert result.valid is False
         assert "TypeError" in result.type_errors[MODEL_ERROR_KEY]
 
-    @pytest.mark.xfail(
-        raises=AssertionError,
-        strict=False,
-        reason="an encrypted field's own validators run on its ciphertext (see #1127)",
-    )
+    @pytest.mark.parametrize("form", ["field_validator", "Annotated"])
     def test_a_validator_that_branches_on_its_own_encrypted_value_does_not_pass(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, form
     ):
-        """``POLICY``'s own validator checks ``PORT`` only when ``POLICY`` is ``strict``.
+        """``POLICY``'s own validator checks ``PORT`` only when ``POLICY`` is ``strict`` (#1127).
 
         It ran on the ciphertext, which is not ``strict``, so the check of ``PORT=0`` never
-        ran, and validate passed a file the app, given the decrypted ``strict``, rejects.
+        ran, and validate passed a file the app, given the decrypted ``strict``, rejects. A
+        validator that takes ``info`` can read other fields, so its verdict is unknown.
         """
 
-        class Settings(BaseSettings):
-            PORT: int = 8080
-            POLICY: str = "relaxed"
+        def strict_needs_a_port(value, info):
+            if value == "strict" and info.data.get("PORT", 1) <= 0:
+                raise ValueError("PORT must be positive under the strict policy")
+            return value
 
-            @field_validator("POLICY")
-            @classmethod
-            def strict_needs_a_port(cls, value, info):
-                if value == "strict" and info.data.get("PORT", 1) <= 0:
-                    raise ValueError("PORT must be positive under the strict policy")
-                return value
+        if form == "field_validator":
+
+            class Settings(BaseSettings):
+                PORT: int = 8080
+                POLICY: str = "relaxed"
+
+                checked = field_validator("POLICY")(strict_needs_a_port)
+
+        else:
+
+            class Settings(BaseSettings):
+                PORT: int = 8080
+                POLICY: Annotated[str, AfterValidator(strict_needs_a_port)] = "relaxed"
 
         _without_env(monkeypatch, "POLICY", "PORT")
         decrypted = tmp_path / ".env.decrypted"
@@ -253,3 +266,36 @@ class TestStandIns:
         result = _validate(env_file, Settings)
 
         assert result.valid is False
+        assert "takes info" in result.type_errors["POLICY"], result.type_errors
+
+    def test_a_validator_of_its_own_value_alone_still_passes_an_encrypted_value(self, tmp_path):
+        """Without ``info`` a validator judges only the field's own value, which is unknown.
+
+        Its verdict on the ciphertext is dropped, as for the field's constraints, so a key
+        whose plaintext envdrift cannot see passes, and the plaintext ``PORT`` is still checked.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            @field_validator("API_KEY")
+            @classmethod
+            def looks_like_a_key(cls, value):
+                if not value.startswith("sk_"):
+                    raise ValueError("API_KEY must start with sk_")
+                return value
+
+            @model_validator(mode="after")
+            def positive_port(self):
+                if self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(12)}\nPORT=8080\n")
+
+        result = _validate(env_file, Settings)
+
+        assert result.valid is True, result.type_errors
+        assert result.type_errors == {}

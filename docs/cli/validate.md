@@ -49,11 +49,14 @@ Type validation mirrors what the real app does at startup:
   encrypted value, and a field validator sees one for each encrypted field declared before
   its own, the fields `info.data` holds. No check can read a stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
-  encrypted field's own validators run on its ciphertext instead,
-  as its constraints do, and a validation error from them is not used: a validator of an
-  encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skips that check, and
-  the file passes ([#1127](https://github.com/jainal09/envdrift/issues/1127)). Validate the
-  decrypted file to check it. Left out, a required value stopped the `mode="after"` validators,
+  encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
+  validation error from them is not used. One that takes `info` can read the fields declared
+  before its own, and its verdict on them can turn on the plaintext: a validator of an
+  encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skipped that check, and
+  passed a file the app rejects ([#1127](https://github.com/jainal09/envdrift/issues/1127)).
+  So an encrypted field whose own validator takes `info` fails validation, saying its
+  validators could not judge the file: validate the decrypted file to check it. Left out, a
+  required value stopped the `mode="after"` validators,
   `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
   only once every field is valid, and an optional value was judged by its default, also
   where a field validator read it through `info.data`. With the stand-in they run on every
