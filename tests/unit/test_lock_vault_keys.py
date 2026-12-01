@@ -138,61 +138,74 @@ class TestDeclinedKeyUpdate:
 
 
 class TestEphemeralDecryptionCheck:
-    """#967: lock decrypts an ephemeral mapping's encrypted values with the vault key alone.
+    """#967, #1116: lock decrypts encrypted values with the expected key alone.
 
     ``DotenvxStandIn`` runs in place of the dotenvx binary, so these need none; the classes
     in ``tests/integration/test_lock_ephemeral_keys_e2e.py`` run the real one.
     """
 
-    def _locked_file(self, lock_project, vault_key: str, extra: str = "") -> Path:
-        """An ephemeral mapping's file, whose header and one encrypted value are the vault key's."""
-        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}), ephemeral=True)
+    @staticmethod
+    def _locked_case(
+        lock_project, key: str, *, ephemeral: bool, extra: str = ""
+    ) -> tuple[Path, list[str], str]:
+        vault = _Vault({"svc-key": f"{KEY_NAME}={key}"} if ephemeral else {})
+        svc = lock_project(vault, ephemeral=ephemeral)
         env_file = svc / ".env.production"
         env_file.write_text(
-            f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(vault_key)}"\n'
+            f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(key)}"\n'
             f"API_TOKEN=encrypted:abc\n{extra}",
             encoding="utf-8",
         )
-        return env_file
+        if not ephemeral:
+            (svc / ".env.keys").write_text(f"{KEY_NAME}={key}\n", encoding="utf-8")
+        args = ["lock", "--sync-keys", "--force"] if ephemeral else ["lock", "--force"]
+        holder = VAULT_KEY if ephemeral else f"{KEY_NAME} in {svc / '.env.keys'}"
+        return env_file, args, holder
 
-    def test_dotenvx_gets_the_vault_key_and_no_other(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("ephemeral", [True, False], ids=["ephemeral", "held-key"])
+    def test_dotenvx_gets_the_expected_key_and_no_other(
+        self, lock_project, monkeypatch: pytest.MonkeyPatch, ephemeral: bool
     ) -> None:
         """dotenvx 2.x decrypts with any key it finds: an exported one, or a keys file's."""
-        vault_key = _new_key()
-        env_file = self._locked_file(lock_project, vault_key)
-        (env_file.parent / ".env.keys").write_text(f"{KEY_NAME}={_new_key()}\n", encoding="utf-8")
-        monkeypatch.setenv("DOTENV_PRIVATE_KEY_STAGING", _new_key())
+        key, decoy = _new_key(), _new_key()
+        env_file, args, _ = self._locked_case(lock_project, key, ephemeral=ephemeral)
+        first_line = f"{KEY_NAME}={decoy}\n" if ephemeral else f"{KEY_NAME}={key}\n"
+        (env_file.parent / ".env.keys").write_text(
+            f"{first_line}DOTENV_PRIVATE_KEY_STAGING={decoy}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("DOTENV_PRIVATE_KEY_STAGING", decoy)
         monkeypatch.setenv("DOTENV_KEY", "dotenv://:key_0123@dotenvx.com/vault/.env.vault")
         dotenvx = DotenvxStandIn().install(monkeypatch)
 
-        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+        result = runner.invoke(app, args)
 
         assert result.exit_code == 0, result.output
         assert "skipped (already encrypted)" in _flat(result.output)
         assert len(dotenvx.runs) == 1
         run = dotenvx.runs[0]
         assert [name for name in run.env if name.startswith("DOTENV_PRIVATE_KEY")] == [KEY_NAME]
-        assert run.env[KEY_NAME] == vault_key
+        assert run.env[KEY_NAME] == key
         assert "DOTENV_KEY" not in run.env
         assert run.keys is None  # the keys file dotenvx was pointed at does not exist
         assert run.cwd is not None
         assert env_file.parent not in (run.cwd, *run.cwd.parents)
         assert "encrypted:abc" in run.copy
 
-    def test_a_value_the_vault_key_does_not_decrypt_is_an_error(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("ephemeral", [True, False], ids=["ephemeral", "held-key"])
+    def test_a_value_the_key_does_not_decrypt_is_an_error(
+        self, lock_project, monkeypatch: pytest.MonkeyPatch, ephemeral: bool
     ) -> None:
-        env_file = self._locked_file(lock_project, _new_key())
+        env_file, args, holder = self._locked_case(lock_project, _new_key(), ephemeral=ephemeral)
         before = env_file.read_bytes()
         failed = "[DECRYPTION_FAILED] could not decrypt API_TOKEN"
         DotenvxStandIn(returncode=1, stderr=failed).install(monkeypatch)
 
-        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+        result = runner.invoke(app, args)
 
         out = _flat(result.output)
         assert result.exit_code == 1, result.output
-        assert _squeezed(f"{env_file} - error: {VAULT_KEY} cannot decrypt every value in it") in (
+        assert _squeezed(f"{env_file} - error: {holder} cannot decrypt every value in it") in (
             _squeezed(result.output)
         )
         assert "could not decrypt API_TOKEN" in out
@@ -201,11 +214,12 @@ class TestEphemeralDecryptionCheck:
         assert "Lock complete" not in out
         assert env_file.read_bytes() == before
 
+    @pytest.mark.parametrize("ephemeral", [True, False], ids=["ephemeral", "held-key"])
     def test_a_check_dotenvx_cannot_make_fails_the_file(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
+        self, lock_project, monkeypatch: pytest.MonkeyPatch, ephemeral: bool
     ) -> None:
-        """Fail closed: values nothing decrypted are not reported as the vault key's."""
-        env_file = self._locked_file(lock_project, _new_key())
+        """Fail closed: values nothing decrypted are not reported as the held key's."""
+        env_file, args, holder = self._locked_case(lock_project, _new_key(), ephemeral=ephemeral)
         DotenvxStandIn().install(monkeypatch)
 
         def vanished(_self: DotenvxWrapper, *_args: object, **_kwargs: object) -> None:
@@ -213,30 +227,33 @@ class TestEphemeralDecryptionCheck:
 
         monkeypatch.setattr(DotenvxWrapper, "_run_raw", vanished)
 
-        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+        result = runner.invoke(app, args)
 
         out = _flat(result.output)
         assert result.exit_code == 1, result.output
-        assert _squeezed(f"{env_file} - error: could not check that {VAULT_KEY}") in (
+        assert _squeezed(f"{env_file} - error: could not check that {holder}") in (
             _squeezed(result.output)
         )
         assert "decrypts every value in it: dotenvx binary not found" in out
         assert "already encrypted)" not in out
         assert "Lock complete" not in out
 
+    @pytest.mark.parametrize("ephemeral", [True, False], ids=["ephemeral", "held-key"])
     def test_a_partially_encrypted_file_is_not_re_encrypted_around_such_a_value(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
+        self, lock_project, monkeypatch: pytest.MonkeyPatch, ephemeral: bool
     ) -> None:
-        env_file = self._locked_file(lock_project, _new_key(), extra="LEFT=plain\n")
+        env_file, args, holder = self._locked_case(
+            lock_project, _new_key(), ephemeral=ephemeral, extra="LEFT=plain\n"
+        )
         before = env_file.read_bytes()
         failed = "[DECRYPTION_FAILED] could not decrypt API_TOKEN"
         DotenvxStandIn(returncode=1, stderr=failed).install(monkeypatch)
 
-        result = runner.invoke(app, ["lock", "--sync-keys", "--force"])
+        result = runner.invoke(app, args)
 
         out = _flat(result.output)
         assert result.exit_code == 1, result.output
-        assert f"{VAULT_KEY} cannot decrypt every value in it" in out
+        assert _squeezed(f"{holder} cannot decrypt every value in it") in _squeezed(result.output)
         assert "re-encrypting" not in out
         assert env_file.read_bytes() == before
 
@@ -259,108 +276,168 @@ class TestEphemeralDecryptionCheck:
         assert dotenvx.runs == []
 
 
-class TestHeldKeyDecryptionCheck:
-    """#1116: lock decrypts a non-ephemeral mapping's encrypted values with its held key alone."""
+class TestHeldKeyEncryptedFile:
+    """Held-key checks and custom-filename header preservation across lock modes."""
 
-    def _locked_file(self, lock_project, held_key: str, extra: str = "") -> Path:
-        svc = lock_project(_Vault({}))
-        env_file = svc / ".env.production"
+    @staticmethod
+    def _setup_held_key_service(
+        lock_project,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        header_key: str,
+        keys_body: str,
+        env_filename: str = "custom.env",
+        public_key_name: str = "DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT",
+        extra: str = "",
+        decrypt_fails: bool = False,
+    ) -> tuple[Path, Path, DotenvxStandIn]:
+        custom = env_filename if env_filename != ".env.production" else None
+        svc = lock_project(_Vault({}), env_file=custom)
+        env_file = svc / env_filename
         env_file.write_text(
-            f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(held_key)}"\n'
+            "#/-------------------[DOTENV_PUBLIC_KEY]--------------------/\n"
+            "#/            public-key encryption for .env files          /\n"
+            "#/       [how it works](https://dotenvx.com/encryption)     /\n"
+            "#/----------------------------------------------------------/\n"
+            f'{public_key_name}="{public_key_for(header_key)}"\n\n'
+            f"# {env_filename}\n"
             f"API_TOKEN=encrypted:abc\n{extra}",
             encoding="utf-8",
         )
-        (svc / ".env.keys").write_text(f"{KEY_NAME}={held_key}\n", encoding="utf-8")
-        return env_file
+        keys_file = svc / ".env.keys"
+        keys_file.write_text(keys_body, encoding="utf-8")
+        stand_in = (
+            DotenvxStandIn(returncode=1, stderr="[DECRYPTION_FAILED] could not decrypt API_TOKEN")
+            if decrypt_fails
+            else DotenvxStandIn()
+        )
+        return env_file, keys_file, stand_in.install(monkeypatch)
 
-    def test_dotenvx_gets_the_held_key_and_no_other(
+    @pytest.mark.parametrize(
+        ("args", "stdin", "expected_snippets"),
+        [
+            (["lock"], "n\n", ("skipped (user declined)",)),
+            (
+                ["lock", "--force"],
+                None,
+                ("encrypted with another public key", "Nothing was changed."),
+            ),
+        ],
+        ids=["decline", "force"],
+    )
+    def test_partial_custom_file_with_another_header_preserves_header(
+        self,
+        lock_project,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        stdin: str | None,
+        expected_snippets: tuple[str, ...],
+    ) -> None:
+        env_file, keys_file, dotenvx = self._setup_held_key_service(
+            lock_project,
+            monkeypatch,
+            header_key=_new_key(),
+            keys_body=f"{KEY_NAME}={_new_key()}\n",
+            extra="NEW_TOKEN=plain-new\n",
+            decrypt_fails=True,
+        )
+        before = (env_file.read_bytes(), keys_file.read_bytes())
+
+        result = runner.invoke(app, args, input=stdin)
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        for snippet in expected_snippets:
+            assert snippet in out
+        assert (env_file.read_bytes(), keys_file.read_bytes()) == before
+        assert b"DOTENV_PUBLIC_KEY_CUSTOMDEVELOPMENT" in env_file.read_bytes()
+        assert dotenvx.runs == []
+
+    @pytest.mark.parametrize("mode_flag", ["--check", "--force"], ids=["check", "force"])
+    @pytest.mark.parametrize(
+        ("bad_keys", "expected_problem"),
+        [
+            ("two", f"holds 2 different keys under {KEY_NAME}"),
+            ("invalid", "is not a valid dotenvx key"),
+        ],
+        ids=["two-keys", "invalid-key"],
+    )
+    def test_partial_file_with_unusable_key_store_fails_closed(
+        self,
+        lock_project,
+        monkeypatch: pytest.MonkeyPatch,
+        mode_flag: str,
+        bad_keys: str,
+        expected_problem: str,
+    ) -> None:
+        header_key = _new_key()
+        keys_body = (
+            f"{KEY_NAME}={header_key}\n{KEY_NAME}={_new_key()}\n"
+            if bad_keys == "two"
+            else f"{KEY_NAME}=not-a-valid-hex-key\n"
+        )
+        env_file, keys_file, dotenvx = self._setup_held_key_service(
+            lock_project,
+            monkeypatch,
+            header_key=header_key,
+            keys_body=keys_body,
+            env_filename=".env.production",
+            public_key_name="DOTENV_PUBLIC_KEY_PRODUCTION",
+            extra="LEFT=plain\n",
+        )
+        before = (env_file.read_bytes(), keys_file.read_bytes())
+
+        result = runner.invoke(app, ["lock", mode_flag])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert KEY_NAME in out
+        assert expected_problem in out
+        assert "would re-encrypt" not in out
+        assert (env_file.read_bytes(), keys_file.read_bytes()) == before
+        assert dotenvx.runs == []
+
+    def test_lock_check_succeeds_for_mapped_custom_filename(
         self, lock_project, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        held_key, other_key = _new_key(), _new_key()
-        env_file = self._locked_file(lock_project, held_key)
-        (env_file.parent / ".env.keys").write_text(
-            f"{KEY_NAME}={held_key}\nDOTENV_PRIVATE_KEY_STAGING={other_key}\n",
-            encoding="utf-8",
+        held_key = _new_key()
+        env_file, keys_file, dotenvx = self._setup_held_key_service(
+            lock_project,
+            monkeypatch,
+            header_key=held_key,
+            keys_body=f"{KEY_NAME}={held_key}\n",
         )
-        monkeypatch.setenv("DOTENV_PRIVATE_KEY_STAGING", other_key)
-        monkeypatch.setenv("DOTENV_KEY", "dotenv://:key_0123@dotenvx.com/vault/.env.vault")
-        dotenvx = DotenvxStandIn().install(monkeypatch)
+        before = (env_file.read_bytes(), keys_file.read_bytes())
+        custom_key_name = "DOTENV_PRIVATE_KEY_CUSTOMDEVELOPMENT"
 
-        result = runner.invoke(app, ["lock", "--force"])
+        def check_custom_key(
+            _self: DotenvxWrapper,
+            args: list[str],
+            env: dict[str, str] | None,
+            cwd: Path | str | None,
+        ):
+            if not env or env.get(custom_key_name) != held_key:
+                dotenvx.returncode = 1
+                dotenvx.stderr = (
+                    f"[MISSING_PRIVATE_KEY] could not decrypt API_TOKEN using '{custom_key_name}='"
+                )
+            return dotenvx(args, env, cwd)
 
+        monkeypatch.setattr(DotenvxWrapper, "_run_raw", check_custom_key)
+
+        result = runner.invoke(app, ["lock", "--check"])
+
+        out = _flat(result.output)
         assert result.exit_code == 0, result.output
-        assert "skipped (already encrypted)" in _flat(result.output)
+        assert "Check complete! All files are already encrypted." in out
         assert len(dotenvx.runs) == 1
-        run = dotenvx.runs[0]
-        assert [name for name in run.env if name.startswith("DOTENV_PRIVATE_KEY")] == [KEY_NAME]
-        assert run.env[KEY_NAME] == held_key
-        assert "DOTENV_KEY" not in run.env
-        assert run.keys is None
-        assert run.cwd is not None
-        assert env_file.parent not in (run.cwd, *run.cwd.parents)
-
-    def test_a_value_the_held_key_does_not_decrypt_is_an_error(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        env_file = self._locked_file(lock_project, _new_key())
-        keys_file = env_file.parent / ".env.keys"
-        before = env_file.read_bytes()
-        failed = "[DECRYPTION_FAILED] could not decrypt API_TOKEN"
-        DotenvxStandIn(returncode=1, stderr=failed).install(monkeypatch)
-
-        result = runner.invoke(app, ["lock", "--force"])
-
-        out = _flat(result.output)
-        assert result.exit_code == 1, result.output
-        assert _squeezed(
-            f"{env_file} - error: {KEY_NAME} in {keys_file} cannot decrypt every value in it"
-        ) in _squeezed(result.output)
-        assert "could not decrypt API_TOKEN" in out
-        assert "Replace each value it cannot decrypt with its plaintext, then lock again" in out
-        assert "already encrypted)" not in out
-        assert "Lock complete" not in out
-        assert env_file.read_bytes() == before
-
-    def test_a_check_dotenvx_cannot_make_fails_the_file(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        env_file = self._locked_file(lock_project, _new_key())
-        keys_file = env_file.parent / ".env.keys"
-        DotenvxStandIn().install(monkeypatch)
-
-        def vanished(_self: DotenvxWrapper, *_args: object, **_kwargs: object) -> None:
-            raise DotenvxNotFoundError("dotenvx binary not found: [Errno 2] No such file")
-
-        monkeypatch.setattr(DotenvxWrapper, "_run_raw", vanished)
-
-        result = runner.invoke(app, ["lock", "--force"])
-
-        out = _flat(result.output)
-        assert result.exit_code == 1, result.output
-        assert _squeezed(f"{env_file} - error: could not check that {KEY_NAME} in {keys_file}") in (
-            _squeezed(result.output)
-        )
-        assert "decrypts every value in it: dotenvx binary not found" in out
-        assert "already encrypted)" not in out
-
-    def test_a_partially_encrypted_file_is_not_re_encrypted_around_such_a_value(
-        self, lock_project, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        env_file = self._locked_file(lock_project, _new_key(), extra="LEFT=plain\n")
-        keys_file = env_file.parent / ".env.keys"
-        before = env_file.read_bytes()
-        failed = "[DECRYPTION_FAILED] could not decrypt API_TOKEN"
-        DotenvxStandIn(returncode=1, stderr=failed).install(monkeypatch)
-
-        result = runner.invoke(app, ["lock", "--force"])
-
-        out = _flat(result.output)
-        assert result.exit_code == 1, result.output
-        assert _squeezed(f"{KEY_NAME} in {keys_file} cannot decrypt every value in it") in (
-            _squeezed(result.output)
-        )
-        assert "re-encrypting" not in out
-        assert env_file.read_bytes() == before
+        private_env = {
+            name: value
+            for name, value in dotenvx.runs[0].env.items()
+            if name.startswith("DOTENV_PRIVATE_KEY")
+        }
+        assert private_env == {KEY_NAME: held_key, custom_key_name: held_key}
+        assert (env_file.read_bytes(), keys_file.read_bytes()) == before
 
 
 class TestLockCheckSyncKeysDryRun:

@@ -27,15 +27,27 @@ from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, Json, RootModel, TypeAdapter, ValidationError
-from pydantic_settings import ForceDecode, NoDecode
 from typing_inspection import typing_objects
+
+ForceDecode: Any
+NoDecode: Any
+try:
+    from pydantic_settings import ForceDecode, NoDecode
+except ImportError:  # pragma: no cover - pydantic-settings < 2.4
+    ForceDecode = None
+    NoDecode = None
 
 #: Coercion verdicts. ``ok``: the real app accepts the value (``value`` holds
 #: the parsed result). ``fail``: the real app rejects it at startup (``error``
-#: holds a message). ``skip``: the type carries no checkable semantics
-#: (``Any`` / ``None`` / un-adaptable annotations) — callers must not draw a
-#: verdict from it.
+#: holds a message). ``skip``: no type verdict is drawn — either the annotation
+#: carries no checkable semantics (``Any`` / ``None`` / un-adaptable) or
+#: ``EnvDecodeOptions.skip_post_decode`` deferred post-decode validation
+#: (``value`` then holds the env-decoded Python value).
 CoercionStatus = Literal["ok", "fail", "skip"]
+
+_SIMPLE_SCALARS = (str, int, float, bool, bytes)
+_UNCHECKABLE_TYPES = (None, Any, type(None))
+_COMPLEX_CONTAINERS = (BaseModel, Mapping, Sequence, tuple, set, frozenset, deque)
 
 
 @dataclass(frozen=True)
@@ -45,6 +57,18 @@ class CoercionResult:
     status: CoercionStatus
     value: Any = None
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class EnvDecodeOptions:
+    """Settings-level options controlling raw .env decoding and validation."""
+
+    enable_decoding: bool = True
+    parse_none_str: str | None = None
+    skip_post_decode: bool = False
+
+
+DEFAULT_DECODE_OPTIONS = EnvDecodeOptions()
 
 
 _adapter_cache: dict[Any, TypeAdapter[Any] | None] = {}
@@ -74,12 +98,11 @@ def _annotation_is_complex_inner(tp: Any) -> bool:
     """Mirror of pydantic-settings' ``_annotation_is_complex_inner``."""
     if tp is None:
         return False
-    if isinstance(tp, type):
-        if issubclass(tp, (str, bytes)):
-            return False
-        if issubclass(tp, (BaseModel, Mapping, Sequence, tuple, set, frozenset, deque)):
-            return True
-    return is_dataclass(tp)
+    if not isinstance(tp, type):
+        return is_dataclass(tp)
+    if issubclass(tp, (str, bytes)):
+        return False
+    return issubclass(tp, _COMPLEX_CONTAINERS) or is_dataclass(tp)
 
 
 def _resolve_type_alias(tp: Any) -> Any:
@@ -95,7 +118,44 @@ def _resolve_type_alias(tp: Any) -> Any:
     origin = get_origin(tp)
     if typing_objects.is_typealiastype(origin):
         return origin.__value__
+    if not isinstance(tp, type) and hasattr(tp, "__value__"):
+        return tp.__value__
     return tp
+
+
+def _peel_annotation_step(tp: Any) -> tuple[Any, tuple[Any, ...]] | None:
+    """Peel a single outer ``Annotated`` or ``TypeAliasType`` layer, or return None."""
+    if get_origin(tp) is Annotated:
+        inner, *meta = get_args(tp)
+        return inner, tuple(meta)
+    resolved = _resolve_type_alias(tp)
+    return (resolved, ()) if resolved is not tp else None
+
+
+def _unwrap_annotation(tp: Any) -> tuple[Any, tuple[Any, ...]]:
+    """Peel outer ``TypeAliasType`` and ``Annotated`` wrappers, collecting metadata."""
+    if isinstance(tp, type):
+        return tp, ()
+    markers: list[Any] = []
+    seen: set[int] = set()
+    while id(tp) not in seen and (step := _peel_annotation_step(tp)) is not None:
+        seen.add(id(tp))
+        tp, meta = step
+        markers.extend(meta)
+    return tp, tuple(markers)
+
+
+def _unwrap_with_metadata(tp: Any, metadata: Sequence[Any]) -> tuple[Any, Sequence[Any]]:
+    """Peel outer aliases/``Annotated`` from ``tp`` and merge markers with ``metadata``."""
+    inner, own_meta = _unwrap_annotation(tp)
+    return inner, (*own_meta, *metadata) if own_meta else metadata
+
+
+def _root_model_field(tp: Any) -> Any:
+    """Return ``tp``'s ``root`` field if ``tp`` is a concrete ``RootModel``, else None."""
+    if not isinstance(tp, type) or not issubclass(tp, RootModel):
+        return None
+    return tp.model_fields["root"] if tp is not RootModel else None
 
 
 def _annotation_is_complex(tp: Any, metadata: Sequence[Any] = ()) -> bool:
@@ -109,18 +169,13 @@ def _annotation_is_complex(tp: Any, metadata: Sequence[Any] = ()) -> bool:
     deliberately *not* complex here — pydantic-settings treats them separately
     (see :func:`field_complexity`).
     """
-    tp = _resolve_type_alias(tp)
-    if isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
-        root_annotation = tp.model_fields["root"].annotation
-        if root_annotation is not None:
-            tp = root_annotation
-    if any(isinstance(md, Json) for md in metadata):  # type: ignore[misc]
+    tp, all_meta = _unwrap_with_metadata(tp, metadata)
+    root_field = _root_model_field(tp)
+    if root_field is not None and root_field.annotation is not None:
+        return _annotation_is_complex(root_field.annotation, (*root_field.metadata, *all_meta))
+    if any(isinstance(md, Json) for md in all_meta):  # type: ignore[misc]
         return False
-    origin = get_origin(tp)
-    if origin is Annotated:
-        inner, *meta = get_args(tp)
-        return _annotation_is_complex(inner, meta)
-    return _annotation_is_complex_inner(tp) or _annotation_is_complex_inner(origin)
+    return _annotation_is_complex_inner(tp) or _annotation_is_complex_inner(get_origin(tp))
 
 
 def field_complexity(tp: Any, metadata: Sequence[Any] = ()) -> tuple[bool, bool]:
@@ -133,34 +188,46 @@ def field_complexity(tp: Any, metadata: Sequence[Any] = ()) -> tuple[bool, bool]
 
     ``metadata`` is the field's ``FieldInfo.metadata`` — pydantic strips
     ``Annotated[...]`` extras (constraint markers, ``Json``, ...) into it
-    before the real check ever sees the annotation. An ``Annotated`` passed
-    directly here is peeled the same way so both call shapes agree.
+    before the real check ever sees the annotation. ``TypeAliasType`` and
+    ``Annotated`` wrappers passed directly here are peeled the same way so both
+    call shapes agree.
     """
-    if get_origin(tp) is Annotated:
-        inner, *meta = get_args(tp)
-        return field_complexity(inner, [*meta, *metadata])
-    if _annotation_is_complex(tp, metadata):
+    if not metadata and tp in _SIMPLE_SCALARS:
+        return False, False
+    tp, all_meta = _unwrap_with_metadata(tp, metadata)
+    if _annotation_is_complex(tp, all_meta):
         return True, False
-    origin = get_origin(tp)
-    if origin is Union or origin is UnionType:
-        if any(_annotation_is_complex(arg, metadata) for arg in get_args(tp)):
-            return True, True
+    if get_origin(tp) in (Union, UnionType):
+        has_complex_member = any(_annotation_is_complex(arg, all_meta) for arg in get_args(tp))
+        return has_complex_member, has_complex_member
     return False, False
 
 
 def _first_error_msg(exc: ValidationError) -> str:
     """The first pydantic error message, as validate's type-error text."""
     errors = exc.errors()
-    return str(errors[0].get("msg", "invalid value")) if errors else "invalid value"
+    return errors[0].get("msg", "invalid value") if errors else "invalid value"
 
 
-def decoding_disabled(metadata: Sequence[Any] = (), enable_decoding: bool = True) -> bool:
+def _marker_is(md: Any, marker: Any) -> bool:
+    """Whether ``md`` is ``marker`` or an instance of ``marker``."""
+    if marker is None:
+        return False
+    return md is marker or isinstance(md, marker)
+
+
+def decoding_disabled(
+    metadata: Sequence[Any] = (),
+    enable_decoding: bool = True,
+    tp: Any = None,
+) -> bool:
     """Whether pydantic-settings skips JSON decoding for a complex field."""
-    if any(md is NoDecode or isinstance(md, NoDecode) for md in metadata):
+    _, all_meta = _unwrap_with_metadata(tp, metadata)
+    if any(_marker_is(md, NoDecode) for md in all_meta):
         return True
-    if not enable_decoding:
-        return not any(md is ForceDecode or isinstance(md, ForceDecode) for md in metadata)
-    return False
+    if enable_decoding:
+        return False
+    return not any(_marker_is(md, ForceDecode) for md in all_meta)
 
 
 def _validate_python_value(adapter: TypeAdapter[Any], parsed: Any) -> CoercionResult:
@@ -172,6 +239,46 @@ def _validate_python_value(adapter: TypeAdapter[Any], parsed: Any) -> CoercionRe
     except Exception:
         # A custom type's validation can raise arbitrarily; no verdict.
         return CoercionResult("skip")
+
+
+def _validate_or_skip(
+    adapter: TypeAdapter[Any], parsed: Any, *, skip_post_decode: bool
+) -> CoercionResult:
+    """Defer post-decode validation with status ``skip``, or validate ``parsed``."""
+    if skip_post_decode:
+        return CoercionResult("skip", value=parsed)
+    return _validate_python_value(adapter, parsed)
+
+
+def _extra_json_markers(tp: Any, metadata: Sequence[Any]) -> list[Any]:
+    """``Json`` markers in ``metadata`` not already carried inside ``tp``."""
+    _, own_markers = _unwrap_annotation(tp)
+    own_ids = {id(md) for md in own_markers}
+    return [md for md in metadata if isinstance(md, Json) and id(md) not in own_ids]  # type: ignore[misc]
+
+
+def _adapter_type(tp: Any, metadata: Sequence[Any]) -> Any:
+    """Re-attach stripped ``pydantic.Json`` markers unless ``tp`` still holds them."""
+    if not metadata or not any(isinstance(md, Json) for md in metadata):  # type: ignore[misc]
+        return tp
+    extra = _extra_json_markers(tp, metadata)
+    return Annotated[(tp, *extra)] if extra else tp
+
+
+def _resolve_adapter(tp: Any, metadata: Sequence[Any]) -> TypeAdapter[Any] | None:
+    """Return a cached TypeAdapter for ``tp`` + ``metadata``, or None if uncheckable."""
+    if any(tp is sentinel for sentinel in _UNCHECKABLE_TYPES):
+        return None
+    return _adapter_for(_adapter_type(tp, metadata))
+
+
+def _resolve_none_str(
+    adapter: TypeAdapter[Any], raw: str, options: EnvDecodeOptions
+) -> CoercionResult | None:
+    """Coerce ``raw`` as ``None`` when it matches ``options.parse_none_str``."""
+    if options.parse_none_str is None or raw != options.parse_none_str:
+        return None
+    return _validate_or_skip(adapter, None, skip_post_decode=options.skip_post_decode)
 
 
 def _coerce_complex(
@@ -195,56 +302,69 @@ def _coerce_complex(
                 "fail", error=f"Expected valid JSON for complex type, got '{raw}'"
             )
         parsed = raw
-    if skip_post_decode:
-        return CoercionResult("ok", value=parsed)
-    return _validate_python_value(adapter, parsed)
+    return _validate_or_skip(adapter, parsed, skip_post_decode=skip_post_decode)
 
 
-def coerce_env_value(
-    tp: Any,
-    raw: str,
-    metadata: Sequence[Any] = (),
-    *,
-    enable_decoding: bool = True,
-    parse_none_str: str | None = None,
-    skip_post_decode: bool = False,
+def _coerce_scalar(
+    adapter: TypeAdapter[Any], raw: str, *, skip_post_decode: bool
 ) -> CoercionResult:
-    """Coerce a raw .env string exactly the way pydantic-settings would.
-
-    ``metadata`` is the field's ``FieldInfo.metadata``; a ``pydantic.Json``
-    marker there routes the raw string through the ``Json`` decoder the way
-    model validation does. Returns ``ok`` with the parsed value when the real
-    app would accept the string, ``fail`` with a message when it would crash
-    at startup, and ``skip`` when the annotation carries no checkable
-    semantics.
-    """
-    if tp is None or tp is Any or tp is type(None):
-        return CoercionResult("skip")
-    json_markers = [md for md in metadata if isinstance(md, Json)]  # type: ignore[misc]
-    adapter_tp = Annotated[(tp, *json_markers)] if json_markers else tp
-    adapter = _adapter_for(adapter_tp)
-    if adapter is None:
-        return CoercionResult("skip")
-
-    if parse_none_str is not None and raw == parse_none_str:
-        if skip_post_decode:
-            return CoercionResult("ok", value=None)
-        return _validate_python_value(adapter, None)
-
-    is_complex, allow_parse_failure = field_complexity(tp, metadata)
-    if is_complex:
-        if decoding_disabled(metadata, enable_decoding):
-            if skip_post_decode:
-                return CoercionResult("ok", value=raw)
-            return _validate_python_value(adapter, raw)
-        return _coerce_complex(adapter, raw, allow_parse_failure, skip_post_decode=skip_post_decode)
-
+    """Scalar-field path: defer when ``skip_post_decode`` is set, else lax string parse."""
     if skip_post_decode:
-        return CoercionResult("ok", value=raw)
-
+        return CoercionResult("skip", value=raw)
     try:
         return CoercionResult("ok", value=adapter.validate_strings(raw))
     except ValidationError as exc:
         return CoercionResult("fail", error=_first_error_msg(exc))
     except Exception:
         return CoercionResult("skip")
+
+
+def _coerce_decoded_field(
+    adapter: TypeAdapter[Any],
+    tp: Any,
+    raw: str,
+    ctx: tuple[Sequence[Any], EnvDecodeOptions],
+) -> CoercionResult:
+    """Run complex or scalar coercion once ``adapter`` and ``parse_none_str`` are handled."""
+    metadata, options = ctx
+    is_complex, allow_parse_failure = field_complexity(tp, metadata)
+    if not is_complex:
+        return _coerce_scalar(adapter, raw, skip_post_decode=options.skip_post_decode)
+    if decoding_disabled(metadata, options.enable_decoding, tp):
+        return _validate_or_skip(adapter, raw, skip_post_decode=options.skip_post_decode)
+    return _coerce_complex(
+        adapter, raw, allow_parse_failure, skip_post_decode=options.skip_post_decode
+    )
+
+
+def coerce_env_value(
+    tp: Any,
+    raw: str,
+    metadata: Sequence[Any] = (),
+    options: EnvDecodeOptions = DEFAULT_DECODE_OPTIONS,
+) -> CoercionResult:
+    """Coerce a raw .env string exactly the way pydantic-settings would.
+
+    Parameters:
+        tp: Field annotation (may include ``Annotated`` or ``TypeAliasType``).
+        raw: Raw string value read from the ``.env`` file.
+        metadata: The field's ``FieldInfo.metadata``; a ``pydantic.Json`` marker
+            routes the raw string through the ``Json`` decoder.
+        options: ``EnvDecodeOptions`` controlling ``enable_decoding`` (whether
+            complex fields are JSON-decoded unless ``NoDecode``/``ForceDecode``
+            overrides it), ``parse_none_str`` (raw literal mapped to ``None``
+            before validation), and ``skip_post_decode`` (when ``True``, stops
+            after env-source decoding and returns ``CoercionResult("skip",
+            value=...)`` so pre-type model/field validators can run first).
+
+    Returns:
+        ``CoercionResult`` with status ``"ok"`` when accepted by ``tp``,
+        ``"fail"`` when rejected at startup, or ``"skip"`` when uncheckable or
+        deferred via ``options.skip_post_decode``.
+    """
+    adapter = _resolve_adapter(tp, metadata)
+    if adapter is None:
+        return CoercionResult("skip")
+    if (none_result := _resolve_none_str(adapter, raw, options)) is not None:
+        return none_result
+    return _coerce_decoded_field(adapter, tp, raw, (metadata, options))

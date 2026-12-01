@@ -42,12 +42,14 @@ This is useful for:
 
 Schema for sensitive field detection. When provided, sensitive fields are masked in output.
 A variable is matched to its field as pydantic-settings matches it: by the field's alias
-or by its field name, with `env_prefix` applied according to `env_prefix_target`
-(`"variable"`, `"alias"`, or `"all"`), in the schema's case policy. So `X-API-KEY` (or
-`MYAPP_X-API-KEY` under `env_prefix_target="all"`) is masked when it is the alias of a
-sensitive field, and compared through that field's type. A name that several fields share
-is masked when any one of them is sensitive, and its values differ when any one of those
-fields reads them differently.
+(when `validate_by_alias` is enabled) or by its field name (when the field has no alias,
+`validate_by_name`/`populate_by_name` is enabled, or `validate_by_alias=False`), with
+`env_prefix` applied according to `env_prefix_target` (`"variable"`, `"alias"`, or
+`"all"`), in the schema's case policy. So `X-API-KEY` (or `MYAPP_X-API-KEY` under
+`env_prefix_target="all"`) is masked when it is the alias of a sensitive field, and
+compared through that field's type. A name that several fields share is masked when any
+one of them is sensitive, and its values differ when any one of those fields reads them
+differently.
 
 A schema that cannot be imported fails the command with exit code 1 and
 `Could not load schema: …`, and no value is printed: without the schema, diff cannot
@@ -155,9 +157,11 @@ the real env source. Schema coercion is definitive in exactly two cases:
 Everything else — variables not in the schema, values that coerce on both sides
 but to *different* values, or values failing coercion on both sides — falls
 back to the universal rules above (minus the bool rule when a typed field
-failed coercion on both sides). Note the wider bool spellings Pydantic accepts
-(`t`/`f`/`y`/`n`, ...) only compare equal through this schema path; the
-universal bool rule recognizes just `true|false|yes|no|on|off|1|0`.
+failed coercion on both sides, and minus the JSON rule when JSON decoding is
+disabled for the field via `NoDecode` or `enable_decoding=False`). Note the
+wider bool spellings Pydantic accepts (`t`/`f`/`y`/`n`, ...) only compare equal
+through this schema path; the universal bool rule recognizes just
+`true|false|yes|no|on|off|1|0`.
 
 ```bash
 # Default — normalization on

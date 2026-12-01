@@ -1,0 +1,530 @@
+"""Regression tests for #953 and #1128: pydantic-settings env-source option parity."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import pytest
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, ForceDecode, NoDecode, SettingsConfigDict
+from typing_extensions import TypeAliasType
+
+from envdrift.core.diff import DiffEngine
+from envdrift.core.parser import EnvParser
+from envdrift.core.schema import SchemaLoader
+from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
+from tests.validator_helpers import _dotenvx_ciphertext
+
+CsvInts = TypeAliasType("CsvInts", Annotated[list[int], NoDecode])
+
+
+def _real_app_starts(settings_cls: type[BaseSettings], env_path: Path) -> bool:
+    try:
+        settings_cls(_env_file=str(env_path))
+    except Exception:
+        return False
+    return True
+
+
+def _validate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    env_content: str,
+) -> tuple[ValidationResult, bool]:
+    for name in settings_cls.model_fields:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_content, encoding="utf-8")
+
+    env = EnvParser().parse(env_file)
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    result = Validator().validate(env, schema, check_encryption=False)
+    return result, _real_app_starts(settings_cls, env_file)
+
+
+def _diff(tmp_path: Path, env1_text: str, env2_text: str, settings_cls: type[BaseSettings]):
+    env1 = tmp_path / ".env.one"
+    env2 = tmp_path / ".env.two"
+    env1.write_text(env1_text, encoding="utf-8")
+    env2.write_text(env2_text, encoding="utf-8")
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    return DiffEngine().diff(EnvParser().parse(env1), EnvParser().parse(env2), schema=schema)
+
+
+class _DbNoCustomValidators(BaseModel):
+    PASSWORD: str = Field(default="", min_length=8)
+    POOL_SIZE: Annotated[int, Field(ge=1)] = 5
+
+
+class _PlainNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="forbid")
+
+    DATABASE: _DbNoCustomValidators
+
+
+class TestNestedDelimiterParity:
+    """#953: env_nested_delimiter, env_nested_max_split, overrides, and encrypted leaves."""
+
+    def test_required_submodel_and_lookalike_extras(self, monkeypatch, tmp_path):
+        class DatabaseSettings(BaseSettings):
+            URL: str
+            POOL_SIZE: int = 5
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__", extra="forbid")
+
+            DATABASE: DatabaseSettings
+
+        for var in ("DATABASE", "DATABASE__URL", "DATABASE__POOL_SIZE", "DATABASEX_URL"):
+            monkeypatch.delenv(var, raising=False)
+
+        result, real_ok = _validate(
+            monkeypatch,
+            tmp_path,
+            Settings,
+            "DATABASE__URL=postgres://localhost/app\nDATABASE__POOL_SIZE=10\n",
+        )
+        assert real_ok is True
+        assert result.valid is True
+        assert result.missing_required == set()
+        assert result.extra_vars == set()
+
+        lookalike, lookalike_ok = _validate(
+            monkeypatch,
+            tmp_path,
+            Settings,
+            "DATABASE__URL=postgres://localhost/app\nDATABASEX_URL=extra\n",
+        )
+        assert lookalike_ok is False
+        assert lookalike.valid is False
+        assert lookalike.extra_vars == {"DATABASEX_URL"}
+
+    def test_case_insensitive_lowercase_nested_model(self, monkeypatch, tmp_path):
+        class LowerDb(BaseModel):
+            url: str
+            pool_size: int = 5
+
+        class LowerSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__", extra="forbid")
+
+            database: LowerDb
+
+        for var in ("DATABASE", "DATABASE__URL", "DATABASE__POOL_SIZE"):
+            monkeypatch.delenv(var, raising=False)
+
+        lower_res, lower_ok = _validate(
+            monkeypatch,
+            tmp_path,
+            LowerSettings,
+            "DATABASE__URL=postgres://localhost/app\nDATABASE__POOL_SIZE=10\n",
+        )
+        assert lower_ok is True
+        assert lower_res.valid is True, lower_res.type_errors
+
+    def test_invalid_or_missing_nested_leaf_fails(self, monkeypatch, tmp_path):
+        class Database(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+
+            URL: str = "sqlite:///local.db"
+            POOL_SIZE: int = 5
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+            DATABASE: Database = Database()
+
+        for var in ("DATABASE", "DATABASE__URL", "DATABASE__POOL_SIZE", "DATABASE__UNKNOWN"):
+            monkeypatch.delenv(var, raising=False)
+
+        bad_int, real_ok = _validate(monkeypatch, tmp_path, Settings, "DATABASE__POOL_SIZE=ten\n")
+        assert real_ok is False
+        assert bad_int.valid is False
+        assert "POOL_SIZE" in bad_int.type_errors["DATABASE"]
+
+        bad_extra, extra_ok = _validate(
+            monkeypatch, tmp_path, Settings, "DATABASE__UNKNOWN=surprise\n"
+        )
+        assert extra_ok is False
+        assert bad_extra.valid is False
+        assert "unknown" in bad_extra.type_errors["DATABASE"].lower()
+
+        class RequiredUrlDb(BaseModel):
+            URL: str
+            POOL_SIZE: int = 5
+
+        class RequiredLeafSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+            DATABASE: RequiredUrlDb
+
+        missing_leaf, leaf_ok = _validate(
+            monkeypatch, tmp_path, RequiredLeafSettings, "DATABASE__POOL_SIZE=10\n"
+        )
+        assert leaf_ok is False
+        assert missing_leaf.valid is False
+        assert "URL" in missing_leaf.type_errors["DATABASE"]
+
+    def test_env_nested_max_split_and_valid_override_of_parent_json(self, monkeypatch, tmp_path):
+        class MaxSplitSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__", env_nested_max_split=1)
+
+            LABELS: dict[str, str]
+
+        monkeypatch.delenv("LABELS__A__B", raising=False)
+        split_res, split_ok = _validate(monkeypatch, tmp_path, MaxSplitSettings, "LABELS__A__B=v\n")
+        assert split_ok is True
+        assert split_res.valid is True
+
+        # Greptile [31]: valid nested override replaces an invalid leaf in parent JSON.
+        class PortDb(BaseModel):
+            PORT: int
+
+        class OverrideSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+            DB: PortDb
+
+        for var in ("DB", "DB__PORT"):
+            monkeypatch.delenv(var, raising=False)
+
+        overridden, real_override = _validate(
+            monkeypatch,
+            tmp_path,
+            OverrideSettings,
+            'DB={"PORT":"bad"}\nDB__PORT=5432\n',
+        )
+        assert real_override is True
+        assert overridden.valid is True, overridden.type_errors
+
+    def test_encrypted_nested_leaves_and_missing_required_sibling(self, tmp_path):
+        cipher = _dotenvx_ciphertext(12)
+        schema = SchemaLoader().extract_metadata(_PlainNestedSettings)
+
+        env_ok = tmp_path / ".env.enc_ok"
+        env_ok.write_text(
+            f"DATABASE__PASSWORD={cipher}\nDATABASE__POOL_SIZE=10\n", encoding="utf-8"
+        )
+        res_ok = Validator().validate(EnvParser().parse(env_ok), schema, check_encryption=False)
+        assert res_ok.valid is True, res_ok.type_errors
+
+        env_bad_sibling = tmp_path / ".env.enc_bad"
+        env_bad_sibling.write_text(
+            f"DATABASE__PASSWORD={cipher}\nDATABASE__POOL_SIZE=0\n", encoding="utf-8"
+        )
+        res_bad = Validator().validate(
+            EnvParser().parse(env_bad_sibling), schema, check_encryption=False
+        )
+        assert res_bad.valid is False
+        assert "POOL_SIZE" in res_bad.type_errors["DATABASE"]
+
+        # Greptile [30]: when all supplied nested leaves are encrypted, missing required
+        # sibling fields (HOST) must still fail validation.
+        class RequiredSiblingDb(BaseModel):
+            PASSWORD: str
+            HOST: str
+
+        class RequiredSiblingSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+            DB: RequiredSiblingDb
+
+        env_missing_host = tmp_path / ".env.missing_host"
+        env_missing_host.write_text(f"DB__PASSWORD={cipher}\n", encoding="utf-8")
+        res_missing = Validator().validate(
+            EnvParser().parse(env_missing_host),
+            SchemaLoader().extract_metadata(RequiredSiblingSettings),
+            check_encryption=False,
+        )
+        assert res_missing.valid is False
+        assert "HOST" in res_missing.type_errors["DB"]
+
+    def test_encrypted_nested_leaves_fail_closed_with_model_or_nested_validators(self, tmp_path):
+        cipher = _dotenvx_ciphertext(12)
+        env_ok = tmp_path / ".env.enc_ok"
+        env_ok.write_text(
+            f"DATABASE__PASSWORD={cipher}\nDATABASE__POOL_SIZE=10\n", encoding="utf-8"
+        )
+
+        class CheckedNestedSettings(_PlainNestedSettings):
+            @model_validator(mode="after")
+            def check_model(self):
+                return self
+
+        res_checked = Validator().validate(
+            EnvParser().parse(env_ok),
+            SchemaLoader().extract_metadata(CheckedNestedSettings),
+            check_encryption=False,
+        )
+        assert res_checked.valid is False
+        assert "DATABASE" in res_checked.type_errors
+
+        # cubic [37]: nested BaseModel with @field_validator reading info.data fails closed.
+        class DbWithSiblingFieldValidator(BaseModel):
+            PASSWORD: str = ""
+            POOL_SIZE: int = 5
+
+            @field_validator("POOL_SIZE")
+            @classmethod
+            def check_pool_with_password(cls, v, info):
+                if info.data.get("PASSWORD") == "strict" and v < 20:
+                    raise ValueError("strict password requires pool >= 20")
+                return v
+
+        class NestedFieldValidatorSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+            DATABASE: DbWithSiblingFieldValidator
+
+        res_nested_fv = Validator().validate(
+            EnvParser().parse(env_ok),
+            SchemaLoader().extract_metadata(NestedFieldValidatorSettings),
+            check_encryption=False,
+        )
+        assert res_nested_fv.valid is False
+        assert "DATABASE" in res_nested_fv.type_errors
+
+    def test_ciphertext_parent_still_validates_plaintext_nested_overrides(self, tmp_path):
+        """Codex [51]: invalid plaintext nested override fails even when parent is ciphertext."""
+        cipher = _dotenvx_ciphertext(16)
+        schema = SchemaLoader().extract_metadata(_PlainNestedSettings)
+
+        bad_override = tmp_path / ".env.cipher_parent_bad"
+        bad_override.write_text(f"DATABASE={cipher}\nDATABASE__POOL_SIZE=0\n", encoding="utf-8")
+        res_bad = Validator().validate(
+            EnvParser().parse(bad_override), schema, check_encryption=False
+        )
+        assert res_bad.valid is False
+        assert "POOL_SIZE" in res_bad.type_errors["DATABASE"]
+
+        good_override = tmp_path / ".env.cipher_parent_ok"
+        good_override.write_text(f"DATABASE={cipher}\nDATABASE__POOL_SIZE=10\n", encoding="utf-8")
+        res_good = Validator().validate(
+            EnvParser().parse(good_override), schema, check_encryption=False
+        )
+        assert res_good.valid is True, res_good.type_errors
+
+        env_bad_top_json = tmp_path / ".env.bad_top_json"
+        env_bad_top_json.write_text(
+            "DATABASE={not-json\nDATABASE__POOL_SIZE=10\n", encoding="utf-8"
+        )
+        res_bad_top = Validator().validate(
+            EnvParser().parse(env_bad_top_json), schema, check_encryption=False
+        )
+        assert res_bad_top.valid is False
+        assert "DATABASE" in res_bad_top.type_errors
+
+
+class TestDecodeAndBindingOptionsParity:
+    """#953 & #1128: NoDecode, ForceDecode, env_parse_none_str, bindings, and pre-type crashes."""
+
+    def test_no_decode_force_decode_and_type_alias_parity(self, monkeypatch, tmp_path):
+        class CsvSettings(BaseSettings):
+            numbers: CsvInts
+
+            @field_validator("numbers", mode="before")
+            @classmethod
+            def split_csv(cls, value):
+                return [int(x) for x in value.split(",")] if isinstance(value, str) else value
+
+        monkeypatch.delenv("NUMBERS", raising=False)
+        csv_ok, real_csv_ok = _validate(monkeypatch, tmp_path, CsvSettings, "NUMBERS=1,2,3\n")
+        assert real_csv_ok is True
+        assert csv_ok.valid is True, csv_ok.type_errors
+
+        json_bad, real_json_bad = _validate(monkeypatch, tmp_path, CsvSettings, "NUMBERS=[1,2,3]\n")
+        assert real_json_bad is False
+        assert json_bad.valid is False
+        assert "numbers" in json_bad.type_errors
+
+        diff_res = _diff(tmp_path, "NUMBERS=1,2,3\n", "NUMBERS=[1,2,3]\n", CsvSettings)
+        assert diff_res.changed_count == 1
+
+    def test_enable_decoding_false_and_force_decode(self, monkeypatch, tmp_path):
+        class DisabledDecodeSettings(BaseSettings):
+            model_config = SettingsConfigDict(enable_decoding=False)
+
+            tags: list[str]
+            forced: Annotated[list[int], ForceDecode] = [1]
+
+            @field_validator("tags", mode="before")
+            @classmethod
+            def split_tags(cls, value):
+                return value.split(",") if isinstance(value, str) else value
+
+        for var in ("TAGS", "FORCED"):
+            monkeypatch.delenv(var, raising=False)
+
+        dis_ok, real_dis_ok = _validate(
+            monkeypatch, tmp_path, DisabledDecodeSettings, "TAGS=a,b\nFORCED=[2,3]\n"
+        )
+        assert real_dis_ok is True
+        assert dis_ok.valid is True, dis_ok.type_errors
+
+        dis_bad, real_dis_bad = _validate(
+            monkeypatch, tmp_path, DisabledDecodeSettings, "TAGS=a,b\nFORCED=2,3\n"
+        )
+        assert real_dis_bad is False
+        assert dis_bad.valid is False
+        assert "forced" in dis_bad.type_errors
+
+    def test_pre_type_validator_raising_type_error_fails_closed(self, monkeypatch, tmp_path):
+        """Greptile [32]: deferred base type check + crashed before-validator must fail."""
+
+        class CrashedBeforeSettings(BaseSettings):
+            PORT: int
+
+            @field_validator("PORT", mode="before")
+            @classmethod
+            def bad_math(cls, value):
+                return value + 1  # raises TypeError on str
+
+        monkeypatch.delenv("PORT", raising=False)
+        res, real_ok = _validate(monkeypatch, tmp_path, CrashedBeforeSettings, "PORT=bad\n")
+        assert real_ok is False
+        assert res.valid is False
+        assert MODEL_ERROR_KEY in res.type_errors
+
+    def test_env_parse_none_str_parity(self, monkeypatch, tmp_path):
+        class NonNullSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_parse_none_str="null")
+
+            DATABASE_URL: str
+            OPTIONAL_URL: str | None = None
+
+        for var in ("DATABASE_URL", "OPTIONAL_URL"):
+            monkeypatch.delenv(var, raising=False)
+
+        bad_null, real_bad = _validate(
+            monkeypatch, tmp_path, NonNullSettings, "DATABASE_URL=null\n"
+        )
+        assert real_bad is False
+        assert bad_null.valid is False
+        assert "DATABASE_URL" in bad_null.type_errors
+
+        good_null, real_good = _validate(
+            monkeypatch,
+            tmp_path,
+            NonNullSettings,
+            "DATABASE_URL=postgres://localhost/db\nOPTIONAL_URL=null\n",
+        )
+        assert real_good is True
+        assert good_null.valid is True, good_null.type_errors
+
+        diff_res = _diff(
+            tmp_path,
+            "DATABASE_URL=postgres://a\nOPTIONAL_URL=null\n",
+            "DATABASE_URL=postgres://a\nOPTIONAL_URL=literal\n",
+            NonNullSettings,
+        )
+        assert diff_res.changed_count == 1
+
+    def test_populate_by_name_validate_by_name_alias_and_empty_extras(self, monkeypatch, tmp_path):
+        class PopulateSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                populate_by_name=True, extra="forbid", env_ignore_empty=False
+            )
+
+            database_url: str = Field(alias="DB_URL", json_schema_extra={"sensitive": True})
+
+        for var in ("DATABASE_URL", "DB_URL", "LEGACY_FLAG", "NON_EMPTY_EXTRA"):
+            monkeypatch.delenv(var, raising=False)
+
+        pop_res, real_pop = _validate(
+            monkeypatch,
+            tmp_path,
+            PopulateSettings,
+            "DATABASE_URL=postgres://x\nLEGACY_FLAG=\n",
+        )
+        assert real_pop is True
+        assert pop_res.valid is True, pop_res.type_errors
+        assert pop_res.extra_vars == set()
+
+        non_empty_res, real_non_empty = _validate(
+            monkeypatch,
+            tmp_path,
+            PopulateSettings,
+            "DATABASE_URL=postgres://x\nNON_EMPTY_EXTRA=1\n",
+        )
+        assert real_non_empty is False
+        assert non_empty_res.valid is False
+        assert non_empty_res.extra_vars == {"NON_EMPTY_EXTRA"}
+
+        class NameOnlySettings(BaseSettings):
+            model_config = SettingsConfigDict(validate_by_alias=False, extra="forbid")
+
+            database_url: str = Field(alias="DB_URL")
+
+        by_name, real_by_name = _validate(
+            monkeypatch, tmp_path, NameOnlySettings, "DATABASE_URL=postgres://x\n"
+        )
+        assert real_by_name is True
+        assert by_name.valid is True
+
+        by_alias, real_by_alias = _validate(
+            monkeypatch, tmp_path, NameOnlySettings, "DB_URL=postgres://x\n"
+        )
+        assert real_by_alias is False
+        assert by_alias.valid is False
+        assert "database_url" in by_alias.missing_required
+        assert by_alias.extra_vars == {"DB_URL"}
+
+    def test_cli_validate_ci_end_to_end_on_issue_953_cases(self, monkeypatch, tmp_path):
+        from typer.testing import CliRunner
+
+        from envdrift.cli import app
+
+        schema_py = tmp_path / "settings_953.py"
+        schema_py.write_text(
+            "from typing import Annotated\n"
+            "from pydantic import Field, field_validator\n"
+            "from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict\n\n"
+            "class Db(BaseSettings):\n"
+            "    URL: str\n"
+            "    POOL_SIZE: int = 5\n\n"
+            "class AppSettings(BaseSettings):\n"
+            "    model_config = SettingsConfigDict(\n"
+            "        env_nested_delimiter='__',\n"
+            "        populate_by_name=True,\n"
+            "        env_parse_none_str='null',\n"
+            "        extra='forbid',\n"
+            "    )\n"
+            "    DATABASE: Db\n"
+            "    numbers: Annotated[list[int], NoDecode]\n"
+            "    api_url: str = Field(alias='EXTERNAL_API_URL')\n\n"
+            "    @field_validator('numbers', mode='before')\n"
+            "    @classmethod\n"
+            "    def split_csv(cls, v):\n"
+            "        return [int(x) for x in v.split(',')] if isinstance(v, str) else v\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        runner = CliRunner()
+
+        valid_env = tmp_path / ".env.valid"
+        valid_env.write_text(
+            "DATABASE__URL=postgres://localhost/app\n"
+            "DATABASE__POOL_SIZE=10\n"
+            "NUMBERS=1,2,3\n"
+            "API_URL=https://example.test\n"
+            "LEGACY_EMPTY=\n",
+            encoding="utf-8",
+        )
+        ok = runner.invoke(
+            app, ["validate", str(valid_env), "--schema", "settings_953:AppSettings", "--ci"]
+        )
+        assert ok.exit_code == 0, " ".join(ok.output.split())
+
+        bad_null_env = tmp_path / ".env.bad_null"
+        bad_null_env.write_text(
+            "DATABASE__URL=postgres://localhost/app\nNUMBERS=1,2,3\nAPI_URL=null\n",
+            encoding="utf-8",
+        )
+        bad = runner.invoke(
+            app, ["validate", str(bad_null_env), "--schema", "settings_953:AppSettings", "--ci"]
+        )
+        assert bad.exit_code == 1, " ".join(bad.output.split())
+        assert "api_url" in " ".join(bad.output.split())

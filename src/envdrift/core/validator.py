@@ -5,21 +5,30 @@ from __future__ import annotations
 import builtins
 import contextlib
 import copy
+import functools
 import inspect
 import json
 import re
 import sys
+import threading
 import types
-from collections.abc import Collection, Generator, Mapping
+from collections import deque
+from collections.abc import Callable, Collection, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
-from pydantic_settings import DotEnvSettingsSource, SettingsError
-from pydantic_settings.sources.types import EnvNoneType
-from pydantic_settings.sources.utils import parse_env_vars
+import pydantic_settings
+import pydantic_settings.sources as _pydantic_settings_sources
+from pydantic_settings import DotEnvSettingsSource
 
 from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
-from envdrift.core.env_semantics import coerce_env_value, decoding_disabled, field_complexity
+from envdrift.core.env_semantics import (
+    DEFAULT_DECODE_OPTIONS,
+    EnvDecodeOptions,
+    coerce_env_value,
+    decoding_disabled,
+    field_complexity,
+)
 from envdrift.core.parser import (
     EncryptionStatus,
     EnvFile,
@@ -28,6 +37,24 @@ from envdrift.core.parser import (
     strip_backtick_quotes,
 )
 from envdrift.core.schema import FieldMetadata, SchemaMetadata
+
+SettingsError: type[Exception] = getattr(
+    pydantic_settings,
+    "SettingsError",
+    getattr(_pydantic_settings_sources, "SettingsError", ValueError),
+)
+
+EnvNoneType: Any
+try:
+    from pydantic_settings.sources.types import EnvNoneType
+except ImportError:  # pragma: no cover - pydantic-settings < 2.3
+    EnvNoneType = ()
+
+_parse_env_vars: Any
+try:
+    from pydantic_settings.sources.utils import parse_env_vars as _parse_env_vars
+except ImportError:  # pragma: no cover - pydantic-settings < 2.3
+    _parse_env_vars = None
 
 if TYPE_CHECKING:
     from pydantic import ValidationError
@@ -138,6 +165,13 @@ def _field_lookup_keys(fm: FieldMetadata, case_sensitive: bool = False) -> tuple
     return tuple(_normalize_env_name(name, case_sensitive) for name in _field_binding_names(fm))
 
 
+def _env_var_is_unset(env_var: EnvVar | None, ignore_empty: bool) -> bool:
+    """Whether ``env_var`` is absent or treated as unset under ``ignore_empty``."""
+    if env_var is None:
+        return True
+    return ignore_empty and env_var.value == ""
+
+
 def _bound_env_binding(
     fm: FieldMetadata,
     env_by_name: dict[str, EnvVar],
@@ -148,8 +182,9 @@ def _bound_env_binding(
     for binding_name in _field_binding_names(fm):
         lookup_key = _normalize_env_name(binding_name, case_sensitive)
         env_var = env_by_name.get(lookup_key)
-        if env_var is None or (ignore_empty and env_var.value == ""):
+        if _env_var_is_unset(env_var, ignore_empty):
             continue
+        assert env_var is not None  # nosec B101
         return binding_name, env_var
     return None
 
@@ -188,8 +223,24 @@ def _nested_env_vars_for_field(
     return [
         ev
         for norm_name, ev in env_by_name.items()
-        if norm_name.startswith(prefixes) and not (schema.env_ignore_empty and ev.value == "")
+        if norm_name.startswith(prefixes) and not _env_var_is_unset(ev, schema.env_ignore_empty)
     ]
+
+
+def _fallback_parse_env_vars(
+    raw_vars: Mapping[str, str | None],
+    case_sensitive: bool,
+    ignore_empty: bool,
+    parse_none_str: str | None,
+) -> Mapping[str, str | None]:
+    """Normalize ``raw_vars`` when ``pydantic_settings.sources.utils`` is unavailable."""
+    parsed: dict[str, str | None] = {}
+    for key, val in raw_vars.items():
+        if ignore_empty and val == "":
+            continue
+        norm_key = key if case_sensitive else key.lower()
+        parsed[norm_key] = None if (parse_none_str is not None and val == parse_none_str) else val
+    return parsed
 
 
 class _ParsedDotEnvSource(DotEnvSettingsSource):
@@ -202,32 +253,39 @@ class _ParsedDotEnvSource(DotEnvSettingsSource):
         super().__init__(settings_cls, env_file=None)
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
-        return parse_env_vars(
-            self._raw_vars,
-            self.case_sensitive,
-            self.env_ignore_empty,
-            self.env_parse_none_str,
-        )
+        case_sensitive = bool(getattr(self, "case_sensitive", False))
+        ignore_empty = bool(getattr(self, "env_ignore_empty", False))
+        parse_none = getattr(self, "env_parse_none_str", None)
+        if _parse_env_vars is not None:
+            try:
+                return _parse_env_vars(self._raw_vars, case_sensitive, ignore_empty, parse_none)
+            except TypeError:  # pragma: no cover - 3-arg parse_env_vars in older 2.x
+                return _parse_env_vars(self._raw_vars, case_sensitive, ignore_empty)
+        return _fallback_parse_env_vars(self._raw_vars, case_sensitive, ignore_empty, parse_none)
+
+    def _postprocess_field_value(self, field_info: Any, field_value: Any) -> Any:
+        if getattr(self, "env_parse_none_str", None) is not None:
+            replace_dict = getattr(self, "_replace_env_none_type_values", None)
+            if isinstance(field_value, dict) and callable(replace_dict):
+                field_value = replace_dict(field_value)
+            elif EnvNoneType and isinstance(field_value, EnvNoneType):
+                field_value = None
+        replace_case = getattr(self, "_replace_field_names_case_insensitively", None)
+        if not self.case_sensitive and isinstance(field_value, dict) and callable(replace_case):
+            field_value = replace_case(field_info, field_value)
+        return field_value
 
     def resolve_field(self, field_name: str) -> tuple[bool, str, Any]:
         """Resolve one field exactly as ``PydanticBaseEnvSettingsSource.__call__`` does."""
         field_info = self.settings_cls.model_fields[field_name]
-        field_value, field_key, value_is_complex = self._get_resolved_field_value(
-            field_info, field_name
-        )
+        getter = getattr(self, "_get_resolved_field_value", self.get_field_value)
+        field_value, field_key, value_is_complex = getter(field_info, field_name)
         field_value = self.prepare_field_value(
             field_name, field_info, field_value, value_is_complex
         )
         if field_value is None:
             return False, field_key, None
-        if self.env_parse_none_str is not None:
-            if isinstance(field_value, dict):
-                field_value = self._replace_env_none_type_values(field_value)
-            elif isinstance(field_value, EnvNoneType):
-                field_value = None
-        if not self.case_sensitive and isinstance(field_value, dict):
-            field_value = self._replace_field_names_case_insensitively(field_info, field_value)
-        return True, field_key, field_value
+        return True, field_key, self._postprocess_field_value(field_info, field_value)
 
 
 # The line ends the parser splits a file at, as python-dotenv does; other Unicode line
@@ -359,6 +417,31 @@ def _index_env_variables(
     return env_names, env_by_name
 
 
+def _all_nested_prefixes(schema: SchemaMetadata) -> tuple[str, ...]:
+    """All ``<binding><delimiter>`` prefixes across complex fields, or ``()``."""
+    if not schema.env_nested_delimiter:
+        return ()
+    return tuple(
+        prefix for fm in schema.fields.values() for prefix in _nested_prefixes_for_field(fm, schema)
+    )
+
+
+def _is_declared_or_exempt_var(
+    name: str,
+    env_var: EnvVar,
+    schema: SchemaMetadata,
+    schema_names: set[str],
+    nested_prefixes: tuple[str, ...],
+) -> bool:
+    """Whether ``name`` is bound by the schema or exempt from extra-var reporting."""
+    norm_name = _normalize_env_name(name, schema.case_sensitive)
+    if norm_name in schema_names:
+        return True
+    if env_var.value == "" or is_dotenvx_public_key_var(name):
+        return True
+    return bool(nested_prefixes) and norm_name.startswith(nested_prefixes)
+
+
 def _check_extra_vars(
     env_file: EnvFile,
     schema: SchemaMetadata,
@@ -374,25 +457,19 @@ def _check_extra_vars(
     ``DotEnvSettingsSource`` (#953), as are exploded ``env_nested_delimiter``
     variables consumed by complex fields.
     """
-    nested_prefixes = tuple(
-        prefix for fm in schema.fields.values() for prefix in _nested_prefixes_for_field(fm, schema)
-    )
-    extra: set[str] = set()
-    for name, env_var in env_file.variables.items():
-        if env_var.value == "" or is_dotenvx_public_key_var(name):
-            continue
-        norm_name = _normalize_env_name(name, schema.case_sensitive)
-        if norm_name in schema_names or (nested_prefixes and norm_name.startswith(nested_prefixes)):
-            continue
-        extra.add(name)
+    nested_prefixes = _all_nested_prefixes(schema)
+    extra = {
+        name
+        for name, env_var in env_file.variables.items()
+        if not _is_declared_or_exempt_var(name, env_var, schema, schema_names, nested_prefixes)
+    }
     if not extra:
         return
     if schema.extra_policy == "forbid":
         result.extra_vars = extra
-    else:
-        # Just a warning when extra is "ignore" or "allow"
-        for var_name in extra:
-            result.warnings.append(f"Extra variable '{var_name}' not in schema")
+        return
+    for var_name in extra:
+        result.warnings.append(f"Extra variable '{var_name}' not in schema")
 
 
 # The parser reads each value's encryption; validate skips only what it calls ciphertext.
@@ -424,14 +501,23 @@ def _bound_values(
         ):
             lookup_key = _normalize_env_name(binding_name, schema.case_sensitive)
             env_var = env_by_name.get(lookup_key)
-            if env_var is None or (schema.env_ignore_empty and env_var.value == ""):
+            if _env_var_is_unset(env_var, schema.env_ignore_empty):
                 continue
+            assert env_var is not None  # nosec B101
             bound.append((field_name, field_meta, model_input_key, env_var.value))
             break
     return bound
 
 
 _NOT_FED = object()
+
+
+def _decode_json_or_not_fed(value: str, allow_failure: bool) -> Any:
+    """JSON-decode ``value``, falling back to ``value`` or ``_NOT_FED`` on bad JSON."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value if allow_failure else _NOT_FED
 
 
 def _input_value(
@@ -453,15 +539,13 @@ def _input_value(
     is_complex, allow_parse_failure = field_complexity(
         field_meta.field_type, field_meta.type_metadata
     )
-    nested_alias = _nested_binding_for_input_key(field_meta, model_input_key) is not None
-    if not is_complex and not nested_alias:
+    if _nested_binding_for_input_key(field_meta, model_input_key) is not None:
+        return _decode_json_or_not_fed(value, allow_failure=False)
+    if not is_complex or decoding_disabled(
+        field_meta.type_metadata, schema.enable_decoding, field_meta.field_type
+    ):
         return value
-    if is_complex and decoding_disabled(field_meta.type_metadata, schema.enable_decoding):
-        return value
-    try:
-        return json.loads(value)
-    except ValueError:
-        return value if (is_complex and allow_parse_failure) else _NOT_FED
+    return _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
 
 
 def _encrypted_nested_path(
@@ -517,60 +601,153 @@ def _collect_constraint_values(
     return values, ciphertext_fields
 
 
+@dataclass
+class _NestedConstraintState:
+    """Tracking sets populated while collecting ``env_nested_delimiter`` inputs."""
+
+    left_out: set[str] = field(default_factory=set)
+    no_stand_in: set[str] = field(default_factory=set)
+    encrypted_locs: set[tuple[str, tuple[str, ...]]] = field(default_factory=set)
+    plaintext_locs: set[tuple[str, tuple[str, ...]]] = field(default_factory=set)
+    encrypted_nested_fields: set[str] = field(default_factory=set)
+
+
+def _partition_nested_vars(
+    field_name: str,
+    prefixes: tuple[str, ...],
+    nested_vars: list[EnvVar],
+    schema: SchemaMetadata,
+    state: _NestedConstraintState,
+) -> tuple[list[EnvVar], list[EnvVar]]:
+    """Split ``nested_vars`` into encrypted and plaintext lists and record their paths."""
+    enc_vars: list[EnvVar] = []
+    plain_vars: list[EnvVar] = []
+    for ev in nested_vars:
+        rel_path = _encrypted_nested_path(ev.name, prefixes, schema)
+        if _is_ciphertext(ev.value):
+            enc_vars.append(ev)
+            state.encrypted_nested_fields.add(field_name)
+            if rel_path:
+                state.encrypted_locs.add((field_name, rel_path))
+        else:
+            plain_vars.append(ev)
+            if rel_path:
+                state.plaintext_locs.add((field_name, rel_path))
+    return enc_vars, plain_vars
+
+
+def _record_nested_own_checks_error(
+    field_name: str, enc_vars: list[EnvVar], result: ValidationResult
+) -> None:
+    """Fail closed when custom validators coexist with encrypted nested inputs."""
+    names = ", ".join(sorted(ev.name for ev in enc_vars))
+    result.type_errors.setdefault(
+        field_name,
+        f"encrypted nested variable(s) ({names}), where envdrift cannot stand "
+        "in for the value inside the nested model, so the model's own validators "
+        "could not run",
+    )
+
+
+def _resolve_nested_source_field(
+    dotenv_source: _ParsedDotEnvSource,
+    field_name: str,
+    state: _NestedConstraintState,
+    result: ValidationResult,
+) -> tuple[bool, str, Any] | None:
+    """Resolve ``field_name`` from ``dotenv_source``, recording any decode error."""
+    try:
+        return dotenv_source.resolve_field(field_name)
+    except (SettingsError, ValueError) as exc:
+        cause = exc.__cause__ or exc
+        result.type_errors.setdefault(field_name, str(cause))
+        state.left_out.add(field_name)
+        return None
+
+
+def _store_nested_field_value(
+    field_meta: FieldMetadata,
+    field_key: str,
+    found: bool,
+    prepared: Any,
+    has_enc_vars: bool,
+    values: dict[str, Any],
+) -> None:
+    """Store resolved nested input, or ``{}`` when only encrypted leaves exist (#953)."""
+    for stale_key in _field_input_keys(field_meta):
+        values.pop(stale_key, None)
+    if found:
+        values[field_key] = prepared
+    elif has_enc_vars:
+        values[field_key] = {}
+
+
+def _apply_ciphertext_parent_overrides(
+    field_name: str,
+    nested_vars: list[EnvVar],
+    plain_vars: list[EnvVar],
+    dotenv_source: _ParsedDotEnvSource,
+    schema: SchemaMetadata,
+    values: dict[str, Any],
+    state: _NestedConstraintState,
+    result: ValidationResult,
+) -> None:
+    """Validate plaintext nested overrides even when the parent variable is ciphertext."""
+    state.no_stand_in.add(field_name)
+    if schema.has_own_checks:
+        _record_nested_own_checks_error(field_name, nested_vars, result)
+    if not plain_vars:
+        return
+    resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
+    if resolved is not None and resolved[0]:
+        values[resolved[1]] = resolved[2]
+
+
 def _collect_nested_constraint_values(
     schema: SchemaMetadata,
     env_by_name: dict[str, EnvVar],
     values: dict[str, Any],
     ciphertext_fields: Mapping[str, tuple[str, str]],
     result: ValidationResult,
-) -> tuple[set[str], set[tuple[str, tuple[str, ...]]]]:
+) -> _NestedConstraintState:
     """Populate exploded ``env_nested_delimiter`` inputs into ``values``."""
-    extra_left_out: set[str] = {
-        field_name for field_name in schema.fields if field_name in result.type_errors
-    }
-    encrypted_nested_locs: set[tuple[str, tuple[str, ...]]] = set()
+    state = _NestedConstraintState(
+        left_out={field_name for field_name in schema.fields if field_name in result.type_errors}
+    )
     if not schema.env_nested_delimiter or schema.model_class is None:
-        return extra_left_out, encrypted_nested_locs
+        return state
 
     dotenv_source: _ParsedDotEnvSource | None = None
     for field_name, field_meta in schema.fields.items():
-        if field_name in ciphertext_fields or field_name in result.type_errors:
+        if field_name in result.type_errors:
             continue
         nested_vars = _nested_env_vars_for_field(field_meta, env_by_name, schema)
         if not nested_vars:
             continue
         prefixes = _nested_prefixes_for_field(field_meta, schema)
-        enc_vars = [ev for ev in nested_vars if _is_ciphertext(ev.value)]
-        for ev in enc_vars:
-            rel_path = _encrypted_nested_path(ev.name, prefixes, schema)
-            if rel_path:
-                encrypted_nested_locs.add((field_name, rel_path))
-        if enc_vars and schema.has_own_checks:
-            names = ", ".join(sorted(ev.name for ev in enc_vars))
-            result.type_errors.setdefault(
-                field_name,
-                f"encrypted nested variable(s) ({names}), where envdrift cannot stand "
-                "in for the value inside the nested model, so the model's own validators "
-                "could not run",
-            )
+        enc_vars, plain_vars = _partition_nested_vars(
+            field_name, prefixes, nested_vars, schema, state
+        )
         if dotenv_source is None:
             plaintext_raw = {
                 ev.name: ev.value for ev in env_by_name.values() if not _is_ciphertext(ev.value)
             }
             dotenv_source = _ParsedDotEnvSource(schema.model_class, plaintext_raw)
-        try:
-            found, field_key, prepared = dotenv_source.resolve_field(field_name)
-        except (SettingsError, ValueError) as exc:
-            cause = exc.__cause__ or exc
-            result.type_errors.setdefault(field_name, str(cause))
-            extra_left_out.add(field_name)
+        if field_name in ciphertext_fields:
+            _apply_ciphertext_parent_overrides(
+                field_name, nested_vars, plain_vars, dotenv_source, schema, values, state, result
+            )
             continue
-        if found:
-            values[field_key] = prepared
-        elif enc_vars:
-            extra_left_out.add(field_name)
+        if enc_vars and schema.has_own_checks:
+            _record_nested_own_checks_error(field_name, enc_vars, result)
+        resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
+        if resolved is not None:
+            found, field_key, prepared = resolved
+            _store_nested_field_value(
+                field_meta, field_key, found, prepared, bool(enc_vars), values
+            )
 
-    return extra_left_out, encrypted_nested_locs
+    return state
 
 
 def _constraint_error_entry(
@@ -655,15 +832,27 @@ class _StandIn:
 
 
 _REAL_TYPE = builtins.type
+_GUARD_LOCK = threading.Lock()
+_GUARD_STATE = threading.local()
+_GUARD_ACTIVE_COUNT = 0
+_SKIPPED_GLOBAL_PREFIXES = ("builtins", "pydantic", "pydantic_settings", "typing", "re", "json")
+_CORE_FN_SCHEMA_TYPES = frozenset(
+    ("function-before", "function-after", "function-wrap", "function-plain")
+)
+
+
+def _is_guard_active() -> bool:
+    return getattr(_GUARD_STATE, "depth", 0) > 0
 
 
 def _raise_if_stand_in(obj: object) -> None:
-    if _REAL_TYPE(obj) is _StandIn:
+    if _is_guard_active() and _REAL_TYPE(obj) is _StandIn:
         raise _EncryptedValueReadError(obj.names)
 
 
 class _GuardedTypeMeta(type):
     def __instancecheck__(cls, instance: object) -> bool:
+        _raise_if_stand_in(instance)
         return _REAL_TYPE.__instancecheck__(_REAL_TYPE, instance)
 
     def __subclasscheck__(cls, subclass: type) -> bool:
@@ -674,6 +863,10 @@ class _GuardedType(type, metaclass=_GuardedTypeMeta):
     def __new__(cls, *args: Any, **kwargs: Any) -> Any:
         if len(args) == 1 and not kwargs:
             _raise_if_stand_in(args[0])
+            res = _REAL_TYPE(args[0])
+            if res is _REAL_TYPE and _is_guard_active() and builtins.type is cls:
+                return cls
+            return res
         return _REAL_TYPE(*args, **kwargs)
 
 
@@ -688,12 +881,17 @@ def _start_type_monitoring() -> tuple[Any, int] | None:
             monitoring.use_tool_id(tool_id, "envdrift_stand_in")
         except ValueError:
             continue
-        monitoring.register_callback(
-            tool_id,
-            monitoring.events.CALL,
-            lambda _code, _offset, fn, arg0: _raise_if_stand_in(arg0) if fn is _REAL_TYPE else None,
-        )
-        monitoring.set_events(tool_id, monitoring.events.CALL)
+        try:
+            monitoring.register_callback(
+                tool_id,
+                monitoring.events.CALL,
+                lambda _c, _o, fn, arg0: _raise_if_stand_in(arg0) if fn is _REAL_TYPE else None,
+            )
+            monitoring.set_events(tool_id, monitoring.events.CALL)
+        except Exception:
+            monitoring.register_callback(tool_id, monitoring.events.CALL, None)
+            monitoring.free_tool_id(tool_id)
+            raise
         return monitoring, tool_id
     return None
 
@@ -715,12 +913,18 @@ def _code_names(code: types.CodeType) -> set[str]:
     return names
 
 
-def _validator_functions(model_class: type[BaseSettings]) -> list[Any]:
-    funcs: list[Any] = []
+def _decorator_validator_functions(model_class: type[BaseSettings]) -> list[Any]:
     decorators = getattr(model_class, "__pydantic_decorators__", None)
-    if decorators is not None:
-        for group in ("field_validators", "model_validators", "root_validators"):
-            funcs.extend(dec.func for dec in getattr(decorators, group, {}).values())
+    if decorators is None:
+        return []
+    funcs: list[Any] = []
+    for group in ("field_validators", "model_validators", "root_validators"):
+        funcs.extend(dec.func for dec in getattr(decorators, group, {}).values())
+    return funcs
+
+
+def _post_init_functions(model_class: type[BaseSettings]) -> list[Any]:
+    funcs: list[Any] = []
     for cls in model_class.__mro__:
         if cls.__module__.startswith(("pydantic.", "pydantic_settings.")):
             continue
@@ -730,38 +934,171 @@ def _validator_functions(model_class: type[BaseSettings]) -> list[Any]:
     return funcs
 
 
-def _patch_saved_type_globals(model_class: type[BaseSettings]) -> list[tuple[dict[str, Any], str]]:
-    patched: list[tuple[dict[str, Any], str]] = []
-    for raw_fn in _validator_functions(model_class):
-        fn = inspect.unwrap(raw_fn)
-        code = getattr(fn, "__code__", None)
-        ns = getattr(fn, "__globals__", None)
-        if code is None or not isinstance(ns, dict):
+def _core_schema_validator_functions(model_class: type[BaseSettings]) -> list[Any]:
+    root = getattr(model_class, "__pydantic_core_schema__", None)
+    if not isinstance(root, Mapping):
+        return []
+    funcs: list[Any] = []
+    queue: deque[Any] = deque([root])
+    seen: set[int] = set()
+    while queue:
+        node = queue.popleft()
+        if id(node) in seen:
             continue
-        for name in _code_names(code):
-            if ns.get(name) is _REAL_TYPE:
-                ns[name] = _GuardedType
-                patched.append((ns, name))
-    return patched
+        seen.add(id(node))
+        if isinstance(node, Mapping):
+            _collect_core_node_function(node, funcs)
+            queue.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            queue.extend(node)
+    return funcs
+
+
+def _collect_core_node_function(node: Mapping[str, Any], funcs: list[Any]) -> None:
+    if node.get("type") not in _CORE_FN_SCHEMA_TYPES:
+        return
+    fn_info = node.get("function")
+    cand = fn_info.get("function") if isinstance(fn_info, Mapping) else fn_info
+    if callable(cand):
+        funcs.append(cand)
+
+
+def _validator_functions(model_class: type[BaseSettings]) -> list[Any]:
+    return (
+        _decorator_validator_functions(model_class)
+        + _post_init_functions(model_class)
+        + _core_schema_validator_functions(model_class)
+    )
+
+
+def _safe_unwrap(raw_fn: Any) -> Any:
+    try:
+        fn = inspect.unwrap(raw_fn)
+    except ValueError:
+        fn = raw_fn
+    return fn.__func__ if isinstance(fn, types.MethodType) else fn
+
+
+def _is_user_callable(val: Any) -> bool:
+    if _REAL_TYPE(val) is _REAL_TYPE or not callable(val):
+        return False
+    mod = getattr(val, "__module__", None) or ""
+    return not mod.startswith(_SKIPPED_GLOBAL_PREFIXES)
+
+
+def _patch_closure_cells(fn: Any, restorers: list[Callable[[], None]], queue: deque[Any]) -> None:
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            val = cell.cell_contents
+        except ValueError:
+            continue
+        if val is _REAL_TYPE:
+            cell.cell_contents = _GuardedType
+            restorers.append(lambda c=cell: setattr(c, "cell_contents", _REAL_TYPE))
+        elif _is_user_callable(val):
+            queue.append(val)
+
+
+def _patch_callable_defaults(
+    fn: Any, restorers: list[Callable[[], None]], queue: deque[Any]
+) -> None:
+    defaults = getattr(fn, "__defaults__", None)
+    if isinstance(defaults, tuple):
+        if any(item is _REAL_TYPE for item in defaults):
+            fn.__defaults__ = tuple(_GuardedType if d is _REAL_TYPE else d for d in defaults)
+            restorers.append(lambda f=fn, orig=defaults: setattr(f, "__defaults__", orig))
+        queue.extend(item for item in defaults if _is_user_callable(item))
+    kwdefaults = getattr(fn, "__kwdefaults__", None)
+    if not isinstance(kwdefaults, dict):
+        return
+    for key, val in list(kwdefaults.items()):
+        if val is _REAL_TYPE:
+            kwdefaults[key] = _GuardedType
+            restorers.append(lambda d=kwdefaults, k=key: d.__setitem__(k, _REAL_TYPE))
+        elif _is_user_callable(val):
+            queue.append(val)
+
+
+def _patch_callable_globals(
+    fn: Any, restorers: list[Callable[[], None]], queue: deque[Any]
+) -> None:
+    code = getattr(fn, "__code__", None)
+    ns = getattr(fn, "__globals__", None)
+    if code is None or not isinstance(ns, dict):
+        return
+    for name in _code_names(code):
+        if name not in ns:
+            continue
+        val = ns[name]
+        if val is _REAL_TYPE:
+            ns[name] = _GuardedType
+            restorers.append(lambda g=ns, k=name: g.__setitem__(k, _REAL_TYPE))
+        elif _is_user_callable(val):
+            queue.append(val)
+
+
+def _enqueue_partial_targets(fn: functools.partial[Any], queue: deque[Any]) -> None:
+    queue.append(fn.func)
+    queue.extend(arg for arg in fn.args if _is_user_callable(arg))
+    for val in (fn.keywords or {}).values():
+        if _is_user_callable(val):
+            queue.append(val)
+
+
+def _patch_saved_type_refs(
+    model_class: type[BaseSettings], restorers: list[Callable[[], None]]
+) -> None:
+    queue: deque[Any] = deque(_validator_functions(model_class))
+    seen: set[int] = set()
+    while queue:
+        fn = _safe_unwrap(queue.popleft())
+        if id(fn) in seen:
+            continue
+        seen.add(id(fn))
+        if isinstance(fn, functools.partial):
+            _enqueue_partial_targets(fn, queue)
+            continue
+        _patch_closure_cells(fn, restorers, queue)
+        _patch_callable_defaults(fn, restorers, queue)
+        _patch_callable_globals(fn, restorers, queue)
 
 
 @contextlib.contextmanager
 def _guard_stand_in_type(model_class: type[BaseSettings], active: bool) -> Generator[None]:
     """Fail ``type(stand_in)`` and Python 3.11 ``Union`` checks while stand-ins are active."""
+    global _GUARD_ACTIVE_COUNT
     if not active:
         yield
         return
-    prev_type = builtins.type
-    builtins.type = _GuardedType  # type: ignore[assignment]
-    monitored = _start_type_monitoring()
-    patched_globals = _patch_saved_type_globals(model_class) if monitored is None else []
+    monitored: tuple[Any, int] | None = None
+    restorers: list[Callable[[], None]] = []
+    installed_builtin = False
+    incremented_depth = False
+    prev_type: Any = _REAL_TYPE
     try:
+        with _GUARD_LOCK:
+            if _GUARD_ACTIVE_COUNT == 0:
+                prev_type = builtins.type
+                builtins.type = _GuardedType  # type: ignore[assignment]
+            _GUARD_ACTIVE_COUNT += 1
+            installed_builtin = True
+        _GUARD_STATE.depth = getattr(_GUARD_STATE, "depth", 0) + 1
+        incremented_depth = True
+        monitored = _start_type_monitoring()
+        if monitored is None:
+            _patch_saved_type_refs(model_class, restorers)
         yield
     finally:
-        for ns, name in reversed(patched_globals):
-            ns[name] = _REAL_TYPE
+        for restore in reversed(restorers):
+            restore()
         _stop_type_monitoring(monitored)
-        builtins.type = prev_type  # type: ignore[assignment]
+        if incremented_depth:
+            _GUARD_STATE.depth = max(getattr(_GUARD_STATE, "depth", 1) - 1, 0)
+        if installed_builtin:
+            with _GUARD_LOCK:
+                _GUARD_ACTIVE_COUNT -= 1
+                if _GUARD_ACTIVE_COUNT == 0:
+                    builtins.type = prev_type  # type: ignore[assignment]
 
 
 def _readers_by_key(
@@ -973,7 +1310,10 @@ def _checks_that_find_none(
 
 
 def _record_unfinished_checks(
-    exc: Exception, placed: Collection[str], result: ValidationResult
+    exc: Exception,
+    placed: Collection[str],
+    deferred_fields: Collection[str],
+    result: ValidationResult,
 ) -> None:
     """Record that the model's checks raised ``exc``, no validation error, and did not finish.
 
@@ -981,14 +1321,21 @@ def _record_unfinished_checks(
     check already ran, so a constraint-pass failure must not crash validate (#443 review).
     With a stand-in in place (``placed``), it may be the cause (an encrypted int is its
     ciphertext text here), and either way the checks did not finish, which is no PASS
-    (#1034). A stand-in made for a key that holds another field's plaintext is not in
-    place, and the model never saw it.
+    (#1034). Likewise, when ``_check_base_types`` deferred post-decode type checking to a
+    pre-type validator or nested delimiter resolution (``deferred_fields``), an unfinished
+    validator run must fail closed rather than turn a crashed check into a PASS.
     """
     if placed:
         result.type_errors.setdefault(
             MODEL_ERROR_KEY,
             f"the model's validators raised {type(exc).__name__} and did not "
             f"finish, so they did not check this file ({_stand_in_note(placed)})",
+        )
+    elif deferred_fields:
+        result.type_errors.setdefault(
+            MODEL_ERROR_KEY,
+            f"the model's validators raised {type(exc).__name__} and did not "
+            "finish before deferred field checks completed",
         )
     else:
         result.warnings.append(
@@ -1053,6 +1400,7 @@ def _model_with_stand_ins(
     model_class: type[BaseSettings],
     ciphertext_fields: Mapping[str, tuple[str, str]],
     result: ValidationResult,
+    excluded_fields: Collection[str] = (),
 ) -> tuple[type[BaseSettings], set[str]]:
     """The model the constraint pass validates with, and the fields given a stand-in.
 
@@ -1075,7 +1423,8 @@ def _model_with_stand_ins(
     if not ciphertext_fields or not schema.has_own_checks:
         return model_class, set()
     nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
-    needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
+    eligible = ciphertext_fields.keys() - nested - set(excluded_fields)
+    needed = {name: ciphertext_fields[name][1] for name in eligible}
     if not needed:
         return model_class, set()
     try:
@@ -1090,20 +1439,30 @@ def _model_with_stand_ins(
         return model_class, set()
 
 
-def _is_encrypted_nested_loc(
+def _matches_nested_loc(
     field_name: str,
     loc: tuple[Any, ...],
-    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]],
+    nested_locs: Collection[tuple[str, tuple[str, ...]]],
     case_sensitive: bool,
 ) -> bool:
-    """Whether ``loc`` points at a nested attribute whose .env leaf value was ciphertext."""
-    if not encrypted_nested_locs or len(loc) <= 1:
+    """Whether ``loc`` points at or inside one of ``nested_locs`` for ``field_name``."""
+    if not nested_locs or len(loc) <= 1:
         return False
     norm_tail = tuple(_normalize_env_name(str(part), case_sensitive) for part in loc[1:])
-    for enc_field, enc_path in encrypted_nested_locs:
-        if enc_field == field_name and norm_tail[: len(enc_path)] == enc_path:
+    for target_field, target_path in nested_locs:
+        if target_field == field_name and norm_tail[: len(target_path)] == target_path:
             return True
     return False
+
+
+@dataclass(frozen=True)
+class _ConstraintErrorContext:
+    """Context controlling which constraint-pass errors are suppressed vs reported."""
+
+    left_out: Collection[str] = ()
+    stand_ins: Collection[str] = ()
+    nested_state: _NestedConstraintState | None = None
+    case_sensitive: bool = False
 
 
 def _record_constraint_errors(
@@ -1112,7 +1471,7 @@ def _record_constraint_errors(
     result: ValidationResult,
     ciphertext_fields: Collection[str] = (),
     stand_ins: Collection[str] = (),
-    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]] = (),
+    nested_state: _NestedConstraintState | None = None,
 ) -> None:
     """Map a constraint-pass ValidationError onto field or model type_errors.
 
@@ -1125,6 +1484,12 @@ def _record_constraint_errors(
 
     A field in ``stand_ins`` was given a stand-in (``_constraint_message``).
     """
+    ctx = _ConstraintErrorContext(
+        left_out=ciphertext_fields,
+        stand_ins=stand_ins,
+        nested_state=nested_state,
+        case_sensitive=schema.case_sensitive,
+    )
     alias_to_field = {
         input_key: name
         for name, fm in schema.fields.items()
@@ -1135,27 +1500,48 @@ def _record_constraint_errors(
         entry = _constraint_error_entry(schema, alias_to_field, err)
         if entry is None:
             continue
-        message = _constraint_message(
-            err,
-            entry,
-            stand_ins,
-            ciphertext_fields,
-            encrypted_nested_locs=encrypted_nested_locs,
-            case_sensitive=schema.case_sensitive,
-        )
+        message = _constraint_message(err, entry, ctx)
         if message is not None:
             # Don't override a base-type message the heuristic already set.
             result.type_errors.setdefault(entry[0], message)
 
 
+def _suppress_for_encryption(
+    field_name: str, loc: tuple[Any, ...], ctx: _ConstraintErrorContext
+) -> bool:
+    """Whether ``loc`` on ``field_name`` should be ignored due to encrypted inputs."""
+    ns = ctx.nested_state
+    if ns is not None:
+        if _matches_nested_loc(field_name, loc, ns.encrypted_locs, ctx.case_sensitive):
+            return True
+        if len(loc) == 1 and field_name in ns.encrypted_nested_fields:
+            return True
+        if field_name in ctx.left_out:
+            return not _matches_nested_loc(field_name, loc, ns.plaintext_locs, ctx.case_sensitive)
+    return field_name in ctx.left_out
+
+
+def _missing_or_extra_message(
+    kind: Any,
+    field_name: str,
+    message: str,
+    is_nested_loc: bool,
+    ctx: _ConstraintErrorContext,
+) -> tuple[bool, str | None]:
+    """Handle ``missing`` and ``extra_forbidden`` errors, returning ``(handled, msg)``."""
+    if kind == "missing":
+        if is_nested_loc:
+            return True, message
+        return True, (_DROPPED_STAND_IN if field_name in ctx.stand_ins else None)
+    if kind == "extra_forbidden":
+        return True, (message if is_nested_loc else None)
+    return False, None
+
+
 def _constraint_message(
     err: Mapping[str, Any],
     entry: tuple[str, str],
-    stand_ins: Collection[str],
-    left_out: Collection[str],
-    *,
-    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]] = (),
-    case_sensitive: bool = False,
+    ctx: _ConstraintErrorContext,
 ) -> str | None:
     """What to record for ``err`` of the constraint pass, ``entry`` mapped: None for nothing.
 
@@ -1165,19 +1551,16 @@ def _constraint_message(
     """
     field_name, message = entry
     loc = tuple(err.get("loc") or ())
-    if _is_encrypted_nested_loc(field_name, loc, encrypted_nested_locs, case_sensitive):
+    if _suppress_for_encryption(field_name, loc, ctx):
         return None
-    is_nested_loc = len(loc) > 1
-    kind = err.get("type")
-    if kind == "missing":
-        if is_nested_loc:
-            return None if field_name in left_out else message
-        return _DROPPED_STAND_IN if field_name in stand_ins else None
-    if kind == "extra_forbidden":
-        return message if (is_nested_loc and field_name not in left_out) else None
-    if field_name == MODEL_ERROR_KEY and stand_ins:
-        return f"{message} ({_stand_in_note(stand_ins)})"
-    return None if field_name in left_out else message
+    handled, special_msg = _missing_or_extra_message(
+        err.get("type"), field_name, message, len(loc) > 1, ctx
+    )
+    if handled:
+        return special_msg
+    if field_name == MODEL_ERROR_KEY and ctx.stand_ins:
+        return f"{message} ({_stand_in_note(ctx.stand_ins)})"
+    return message
 
 
 class Validator:
@@ -1253,8 +1636,8 @@ class Validator:
             _check_extra_vars(env_file, schema, schema_names, result)
         if check_encryption:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
-        self._check_base_types(schema, env_by_name, result)
-        self._check_constraints(schema, env_by_name, result)
+        deferred_fields = self._check_base_types(schema, env_by_name, result)
+        self._check_constraints(schema, env_by_name, result, deferred_fields)
 
         # Determine overall validity
         # Note: unencrypted_secrets are warnings, not errors
@@ -1262,6 +1645,27 @@ class Validator:
         result.valid = not (result.missing_required or result.type_errors or result.extra_vars)
 
         return result
+
+    def _field_is_present(
+        self,
+        field_meta: FieldMetadata,
+        env_by_name: dict[str, EnvVar],
+        schema: SchemaMetadata,
+    ) -> bool:
+        """Whether ``field_meta`` is bound directly or via ``env_nested_delimiter``."""
+        if (
+            _bound_env_var(
+                field_meta,
+                env_by_name,
+                schema.case_sensitive,
+                ignore_empty=schema.env_ignore_empty,
+            )
+            is not None
+        ):
+            return True
+        if not schema.env_nested_delimiter:
+            return False
+        return bool(_nested_env_vars_for_field(field_meta, env_by_name, schema))
 
     def _check_missing(
         self,
@@ -1277,30 +1681,10 @@ class Validator:
         in the other checks must not turn that crash into a false PASS.
         """
         for field_name, field_meta in schema.fields.items():
-            if not field_meta.required:
+            if self._field_is_present(field_meta, env_by_name, schema):
                 continue
-            env_var = _bound_env_var(
-                field_meta,
-                env_by_name,
-                schema.case_sensitive,
-                ignore_empty=schema.env_ignore_empty,
-            )
-            if env_var is None and not _nested_env_vars_for_field(field_meta, env_by_name, schema):
-                result.missing_required.add(field_name)
-
-        for field_name, field_meta in schema.fields.items():
-            env_var = _bound_env_var(
-                field_meta,
-                env_by_name,
-                schema.case_sensitive,
-                ignore_empty=schema.env_ignore_empty,
-            )
-            if (
-                not field_meta.required
-                and env_var is None
-                and not _nested_env_vars_for_field(field_meta, env_by_name, schema)
-            ):
-                result.missing_optional.add(field_name)
+            target = result.missing_required if field_meta.required else result.missing_optional
+            target.add(field_name)
 
     def _check_sensitive_encryption(
         self,
@@ -1354,7 +1738,7 @@ class Validator:
         schema: SchemaMetadata,
         env_by_name: dict[str, EnvVar],
         result: ValidationResult,
-    ) -> None:
+    ) -> set[str]:
         """Base type validation against the value pydantic-settings will see.
 
         Coercion runs through the shared env_semantics module (the same one
@@ -1363,6 +1747,18 @@ class Validator:
         default pydantic-settings passes '' through, so ``PORT=`` must fail
         an int field here exactly as it fails the real app at startup.
         """
+        deferred: set[str] = set()
+        has_model = schema.model_class is not None
+        has_nested = has_model and bool(schema.env_nested_delimiter)
+        base_options = EnvDecodeOptions(
+            enable_decoding=schema.enable_decoding,
+            parse_none_str=schema.env_parse_none_str,
+        )
+        skip_options = EnvDecodeOptions(
+            enable_decoding=schema.enable_decoding,
+            parse_none_str=schema.env_parse_none_str,
+            skip_post_decode=True,
+        )
         for field_name, field_meta in schema.fields.items():
             env_var = _bound_env_var(
                 field_meta,
@@ -1372,26 +1768,26 @@ class Validator:
             )
             if env_var is None:
                 continue
-
-            skip_post_decode = schema.model_class is not None and schema.has_pre_type_validator(
-                field_name
-            )
+            if has_nested and _nested_env_vars_for_field(field_meta, env_by_name, schema):
+                deferred.add(field_name)
+                continue
+            skip_post = has_model and schema.has_pre_type_validator(field_name)
+            options = skip_options if skip_post else base_options
             type_error = self._check_type(
-                env_var.value,
-                field_meta.field_type,
-                field_meta.type_metadata,
-                enable_decoding=schema.enable_decoding,
-                parse_none_str=schema.env_parse_none_str,
-                skip_post_decode=skip_post_decode,
+                env_var.value, field_meta.field_type, field_meta.type_metadata, options
             )
             if type_error:
                 result.type_errors[field_name] = type_error
+            elif skip_post and not _is_ciphertext(env_var.value):
+                deferred.add(field_name)
+        return deferred
 
     def _check_constraints(
         self,
         schema: SchemaMetadata,
         env_by_name: dict[str, EnvVar],
         result: ValidationResult,
+        deferred_fields: Collection[str] = (),
     ) -> None:
         """Field-constraint validation (ge/le, Literal, min_length, pattern, ...).
 
@@ -1408,27 +1804,22 @@ class Validator:
         from pydantic import ValidationError
 
         values, ciphertext_fields = _collect_constraint_values(schema, env_by_name, result)
-        extra_left_out, encrypted_nested_locs = _collect_nested_constraint_values(
+        nested_state = _collect_nested_constraint_values(
             schema, env_by_name, values, ciphertext_fields, result
         )
-        model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
+        model, stand_ins = _model_with_stand_ins(
+            schema, model_class, ciphertext_fields, result, nested_state.no_stand_in
+        )
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
         _report_own_checks_with_info(schema, placed, result)
-        left_out = (ciphertext_fields.keys() - stand_ins) | extra_left_out
+        left_out = (ciphertext_fields.keys() - stand_ins) | nested_state.left_out
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
             with _guard_stand_in_type(model_class, bool(placed)):
                 built = model.model_validate(values)
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
-            _record_constraint_errors(
-                schema,
-                exc,
-                result,
-                left_out,
-                stand_ins,
-                encrypted_nested_locs=encrypted_nested_locs,
-            )
+            _record_constraint_errors(schema, exc, result, left_out, stand_ins, nested_state)
         except _EncryptedValueReadError as exc:
             result.type_errors.setdefault(
                 MODEL_ERROR_KEY,
@@ -1436,7 +1827,7 @@ class Validator:
                 "model's own validators could not judge this file",
             )
         except Exception as exc:
-            _record_unfinished_checks(exc, placed, result)
+            _record_unfinished_checks(exc, placed, deferred_fields, result)
         else:  # a field that lost its stand-in already fails the file
             kept = set(placed) - result.type_errors.keys()
             result.type_errors.update(
@@ -1480,10 +1871,7 @@ class Validator:
         value: str,
         expected_type: Any,
         metadata: tuple[Any, ...] = (),
-        *,
-        enable_decoding: bool = True,
-        parse_none_str: str | None = None,
-        skip_post_decode: bool = False,
+        options: EnvDecodeOptions = DEFAULT_DECODE_OPTIONS,
     ) -> str | None:
         """
         Validate a plaintext .env value the way pydantic-settings would (#472, #953).
@@ -1495,23 +1883,10 @@ class Validator:
         exactly like the real env source. Encrypted values and uncheckable
         annotations are skipped.
         """
-        if expected_type is None or expected_type is type(None):
+        if expected_type is None or expected_type is type(None) or _is_ciphertext(value):
             return None
 
-        # Skip type check for encrypted values (supports both dotenvx and SOPS)
-        # dotenvx format: encrypted:..., also inside backticks (#964)
-        # SOPS format: ENC[AES256_GCM,...
-        if _is_ciphertext(value):
-            return None
-
-        coerced = coerce_env_value(
-            expected_type,
-            value,
-            metadata,
-            enable_decoding=enable_decoding,
-            parse_none_str=parse_none_str,
-            skip_post_decode=skip_post_decode,
-        )
+        coerced = coerce_env_value(expected_type, value, metadata, options)
         if coerced.status != "fail":
             return None
 

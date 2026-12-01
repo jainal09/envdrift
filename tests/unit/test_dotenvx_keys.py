@@ -32,6 +32,7 @@ from envdrift.integrations.dotenvx_keys import (
     private_keys,
     public_key_for,
     public_key_values,
+    rewrite_public_keys,
     seed_public_key,
 )
 from tests.helpers import DOTENVX_KEY_PAIRS
@@ -333,9 +334,44 @@ def test_plan_refuses_a_file_encrypted_under_another_key_than_the_given_one(tmp_
         _plan(text, None, tmp_path, held_key=K1)
 
 
+def test_rewrite_public_keys_rewrites_split_headers_and_skips_multiline_values():
+    """Split ``DOTENV_PUBLIC_KEY*`` headers rewrite cleanly; inner value lines stay untouched."""
+    assert rewrite_public_keys("DOTENV_PUBLIC_KEY\n=old\n", PUB1) == f'DOTENV_PUBLIC_KEY="{PUB1}"\n'
+    assert (
+        rewrite_public_keys("DOTENV_PUBLIC_KEY:\nold\n", PUB1) == f'DOTENV_PUBLIC_KEY: "{PUB1}"\n'
+    )
+    assert (
+        rewrite_public_keys("  export DOTENV_PUBLIC_KEY_PROD\n  =old\n", PUB1)
+        == f'  export DOTENV_PUBLIC_KEY_PROD="{PUB1}"\n'
+    )
+    multiline = 'NOTE="hello\nDOTENV_PUBLIC_KEY\n=fake"\n'
+    assert rewrite_public_keys(multiline, PUB1) == multiline
+    assert (
+        rewrite_public_keys(f'{multiline}DOTENV_PUBLIC_KEY="old"\n', PUB1)
+        == f'{multiline}DOTENV_PUBLIC_KEY="{PUB1}"\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (f"DOTENV_PUBLIC_KEY_PRODUCTION\n={PUB2}\n", f'DOTENV_PUBLIC_KEY_PRODUCTION="{PUB1}"\n'),
+        (f"DOTENV_PUBLIC_KEY_PRODUCTION:\n{PUB2}\n", f'DOTENV_PUBLIC_KEY_PRODUCTION: "{PUB1}"\n'),
+        (
+            f"  export DOTENV_PUBLIC_KEY_PRODUCTION\n  ={PUB2}\n",
+            f'  export DOTENV_PUBLIC_KEY_PRODUCTION="{PUB1}"\n',
+        ),
+    ],
+)
+def test_plan_rewrites_split_public_key_headers(tmp_path: Path, header: str, expected: str):
+    plan = _plan(f"{header}A=plain\n", f"{NAME}={K1}\n", tmp_path)
+    assert plan.env_text == f"{expected}A=plain\n"
+    assert public_key_values(plan.env_text) == [PUB1]
+
+
 def test_plan_refuses_a_header_it_cannot_rewrite(tmp_path: Path):
-    """dotenvx reads ``NAME:`` + newline + value; the line rewrite cannot, so refuse."""
-    text = f"DOTENV_PUBLIC_KEY_PRODUCTION:\n{PUB2}\nA=plain\n"
+    """dotenvx reads a header after ``\\u2028`` on the same ``\\n`` line; refuse instead of mangling."""
+    text = f'A="plain"\u2028DOTENV_PUBLIC_KEY_PRODUCTION={PUB2}\n'
     assert public_key_values(text) == [PUB2]
     with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
         _plan(text, f"{NAME}={K1}\n", tmp_path)

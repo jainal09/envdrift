@@ -432,21 +432,47 @@ def _helper_asks_type(value: object) -> bool:
     return type(value) in (str, bytes)
 
 
+def _helper_default_type(value: object, get_type=type) -> bool:
+    return get_type(value) is str
+
+
+def _typing_optional_probe(value: object) -> bool:
+    import typing
+
+    return isinstance(value, typing.Optional[str])  # noqa: UP045
+
+
 class TestStandInTypeChecks:
     """``type()`` and Python 3.11 ``typing.Union`` checks on encrypted stand-ins (#1126)."""
 
+    @pytest.mark.parametrize("disable_monitoring", [False, True], ids=["default", "py311_fallback"])
     @pytest.mark.parametrize(
         "probe",
         [
             lambda v: type(v) == str,  # noqa: E721
             _helper_asks_type,
+            _helper_default_type,
             lambda v: str in map(type, [v]),
             lambda v: _SAVED_TYPE(v) is str,
+            _typing_optional_probe,
         ],
-        ids=["eq_str", "helper_in_tuple", "map_type", "saved_type_ref"],
+        ids=[
+            "eq_str",
+            "helper_in_tuple",
+            "helper_default_type",
+            "map_type",
+            "saved_type_ref",
+            "typing_optional",
+        ],
     )
-    def test_type_probes_on_encrypted_stand_in_fail_closed(self, tmp_path, monkeypatch, probe):
-        """Direct, helper, ``map(type, ...)``, and pre-bound ``type`` calls fail validation."""
+    def test_type_probes_on_encrypted_stand_in_fail_closed(
+        self, tmp_path, monkeypatch, probe, disable_monitoring
+    ):
+        """Direct, helper, default-arg, ``map(type, ...)``, saved, and Union probes fail closed."""
+        import envdrift.core.validator as validator_mod
+
+        if disable_monitoring:
+            monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
 
         class Settings(BaseSettings):
             API_KEY: str | None = ""
@@ -471,46 +497,28 @@ class TestStandInTypeChecks:
         assert result.valid is False
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
-    def test_type_probe_without_sys_monitoring_still_fails_closed(self, tmp_path, monkeypatch):
-        """Python < 3.12 path (no ``sys.monitoring``) still catches ``type()`` and saved refs."""
+    def test_after_validator_saved_type_fails_closed_without_monitoring(
+        self, tmp_path, monkeypatch
+    ):
+        """``Annotated[..., AfterValidator]`` saved ``type`` ref is patched on Python 3.11."""
         import envdrift.core.validator as validator_mod
 
         monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+        holder: list[object] = []
+
+        def check_port_with_saved_type(port: int) -> int:
+            if holder and _SAVED_TYPE(holder[0]) is str and port <= 0:
+                raise ValueError("PORT must be positive")
+            return port
 
         class Settings(BaseSettings):
-            API_KEY: str | None = ""
-            PORT: int = 8080
+            API_KEY: str = ""
+            PORT: Annotated[int, AfterValidator(check_port_with_saved_type)] = 8080
 
             @model_validator(mode="after")
-            def check_port(self):
-                if _SAVED_TYPE(self.API_KEY) is str and self.PORT <= 0:
-                    raise ValueError("PORT must be positive")
-                return self
-
-        _without_env(monkeypatch, "API_KEY", "PORT")
-        env_file = tmp_path / ".env"
-        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
-        result = _validate(env_file, Settings)
-
-        assert result.valid is False
-        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
-
-    def test_typing_optional_and_union_instancecheck_fail_closed(self, tmp_path, monkeypatch):
-        """``isinstance(API_KEY, typing.Optional[str])`` fails closed across Python 3.11-3.14."""
-        import typing
-
-        import envdrift.core.validator as validator_mod
-
-        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
-
-        class Settings(BaseSettings):
-            API_KEY: str | None = ""
-            PORT: int = 8080
-
-            @model_validator(mode="after")
-            def check_port(self):
-                if isinstance(self.API_KEY, typing.Optional[str]) and self.PORT <= 0:  # noqa: UP045
-                    raise ValueError("PORT must be positive")
+            def capture_and_recheck(self):
+                holder.append(self.API_KEY)
+                check_port_with_saved_type(self.PORT)
                 return self
 
         _without_env(monkeypatch, "API_KEY", "PORT")
@@ -536,7 +544,9 @@ class TestStandInTypeChecks:
 
             @model_validator(mode="after")
             def check_port_when_fallback_disabled(self):
-                if self.FALLBACK_KEY is None and type(self.PRIMARY_KEY) is str and self.PORT <= 0:
+                if self.FALLBACK_KEY is not None:
+                    return self
+                if type(self.PRIMARY_KEY) is str and self.PORT <= 0:
                     raise ValueError("PORT must be positive")
                 return self
 
@@ -556,7 +566,7 @@ class TestStandInTypeChecks:
         assert MODEL_ERROR_KEY in result.type_errors
 
     def test_type_on_plaintext_fields_and_metaclasses_still_passes(self, tmp_path, monkeypatch):
-        """Using ``type()`` on plaintext fields or classes does not false-positive."""
+        """Using ``type()`` on plaintext fields or classes preserves ``type(cls) is type``."""
 
         class Settings(BaseSettings):
             API_KEY: str = ""
@@ -566,8 +576,10 @@ class TestStandInTypeChecks:
             def check_plaintext_port(self):
                 rule_cls = type("PortRule", (), {})
                 port = self.PORT
-                if not isinstance(int, type) or not issubclass(rule_cls, object):
+                if type(rule_cls) is not type or not isinstance(int, type):
                     raise ValueError("broken type semantics")
+                if not issubclass(rule_cls, object):
+                    raise ValueError("broken subclass semantics")
                 if type(port) is int and port <= 0:
                     raise ValueError("PORT must be positive")
                 return self
@@ -579,6 +591,30 @@ class TestStandInTypeChecks:
 
         assert result.valid is True
         assert result.type_errors == {}
+
+    def test_guard_restores_builtins_type_when_monitoring_setup_raises(self, monkeypatch):
+        """If ``_start_type_monitoring`` raises, ``builtins.type`` is still restored."""
+        import builtins
+
+        import envdrift.core.validator as validator_mod
+
+        real_type = builtins.type
+
+        def boom():
+            raise RuntimeError("monitoring boom")
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", boom)
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+
+        with (
+            pytest.raises(RuntimeError, match="monitoring boom"),
+            validator_mod._guard_stand_in_type(Settings, True),
+        ):
+            pass
+
+        assert builtins.type is real_type
 
     def test_validate_cli_rejects_type_check_on_encrypted_field(self, tmp_path, monkeypatch):
         """``envdrift validate --ci`` exits non-zero when a validator checks ``type(API_KEY)``."""

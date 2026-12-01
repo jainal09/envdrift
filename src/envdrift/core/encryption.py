@@ -8,19 +8,28 @@ Supports multiple encryption backends:
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Container, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from envdrift.core.parser import EncryptionStatus, EnvFile, EnvParser, strip_backtick_quotes
+from envdrift.core.parser import (
+    EncryptionStatus,
+    EnvFile,
+    EnvParser,
+    EnvVar,
+    strip_backtick_quotes,
+)
 from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
 from envdrift.integrations.dotenvx_keys import (
+    MultilineAssignment,
     colon_assignments,
     comment_cut_names,
+    multiline_assignments,
     multiline_value_spans,
 )
 from envdrift.utils.shell import expansion_note, path_word
@@ -93,29 +102,80 @@ def _colon_warning(name: str, cut: bool) -> str:
     return warning
 
 
-def without_continuation_lines(env_file: EnvFile, text: str) -> EnvFile:
-    """Return ``env_file`` without bindings whose line starts inside a dotenvx value (#1104).
-
-    ``EnvParser`` follows python-dotenv, which drops ``KEY:`` and parses the next line as an
-    assignment of its own when it contains ``=``. dotenvx reads that line as ``KEY``'s value
-    instead, and ``add_colon_assignments`` already counts ``KEY``.
-    """
-    body = text.removeprefix("\ufeff")
-    spans = multiline_value_spans(body)
-    if not spans:
-        return env_file
+def _continuation_line_numbers(
+    body: str, spans: list[tuple[int, int]]
+) -> tuple[list[int], set[int]]:
+    """Return 0-based line starts and 1-based continuation line numbers in ``body``."""
     starts = [0, *(match.end() for match in EnvParser.LINE_BOUNDARY_PATTERN.finditer(body))]
     inside = {
         index
         for index, pos in enumerate(starts, start=1)
         if any(start < pos <= end for start, end in spans)
     }
+    return starts, inside
+
+
+def _reclassified_var(item: MultilineAssignment, line_number: int, raw_line: str = "") -> EnvVar:
+    """Build an ``EnvVar`` with its reconstructed dotenvx value and encryption status."""
+    status, backend = (
+        (EncryptionStatus.PLAINTEXT, None)
+        if item.cut
+        else _PARSER._detect_encryption_status(item.value)
+    )
+    return EnvVar(
+        name=item.name,
+        value=item.value,
+        line_number=line_number,
+        encryption_status=status,
+        raw_line=raw_line,
+        encryption_backend=backend,
+    )
+
+
+def _apply_multiline_repairs(
+    kept: list[EnvVar], starts: list[int], repairs: list[MultilineAssignment]
+) -> list[EnvVar]:
+    """Reclassify split non-colon ``EnvVar`` entries in ``kept`` and add dropped ones."""
+    by_site: dict[tuple[int, str], list[MultilineAssignment]] = {}
+    for item in repairs:
+        by_site.setdefault((bisect_right(starts, item.start), item.name), []).append(item)
+    updated: list[EnvVar] = []
+    for var in kept:
+        queue = by_site.get((var.line_number, var.name))
+        updated.append(
+            _reclassified_var(queue.pop(0), var.line_number, var.raw_line) if queue else var
+        )
+    for (line_number, _), queue in by_site.items():
+        for item in queue:
+            updated.append(_reclassified_var(item, line_number))
+    updated.sort(key=lambda var: var.line_number)
+    return updated
+
+
+def without_continuation_lines(env_file: EnvFile, text: str) -> EnvFile:
+    """Return ``env_file`` without bindings whose line starts inside a dotenvx value (#1104).
+
+    ``EnvParser`` follows python-dotenv, which drops ``KEY:`` and parses the next line as an
+    assignment of its own when it contains ``=``, and leaves split ``KEY=`` or multiline
+    backtick headers empty or truncated. Reconstructs non-colon split values as dotenvx reads
+    them while ``add_colon_assignments`` continues handling ``KEY:`` lines.
+    """
+    body = text.removeprefix("\ufeff")
+    spans = multiline_value_spans(body)
+    if not spans:
+        return env_file
+    starts, inside = _continuation_line_numbers(body, spans)
     source = env_file.assignments or list(env_file.variables.values())
-    kept = [var for var in source if var.line_number not in inside]
+    repairs = multiline_assignments(body)
+    kept = _apply_multiline_repairs(
+        [var for var in source if var.line_number not in inside],
+        starts,
+        repairs,
+    )
     return replace(
         env_file,
         variables={var.name: var for var in kept},
-        assignments=kept if env_file.assignments else [],
+        assignments=kept if (env_file.assignments or repairs) else [],
     )
 
 

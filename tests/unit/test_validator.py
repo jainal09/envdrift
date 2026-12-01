@@ -1154,6 +1154,7 @@ NEW_FEATURE_FLAG=enabled
         result = Validator().validate(env, schema, check_encryption=False)
 
         assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_a_field_check_that_reads_another_encrypted_value_does_not_pass(
         self, tmp_path, monkeypatch

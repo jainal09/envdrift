@@ -35,8 +35,8 @@ Type validation mirrors what the real app does at startup:
   is still recognized as a schema variable and, for sensitive fields, as sensitive.
   `case_sensitive=True` requires each binding's casing to match exactly.
   `populate_by_name=True` and `validate_by_name=True` also accept the field's own name
-  alongside an alias, and `validate_by_alias=False` binds only the field's name. Empty
-  unassigned variables (`LEGACY_FLAG=`) are ignored as extras even under `extra="forbid"`,
+  alongside an alias, and `validate_by_alias=False` binds only the field's name. Undeclared
+  empty variables (`LEGACY_FLAG=`) are ignored as extras even under `extra="forbid"`,
   matching `DotEnvSettingsSource`.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`

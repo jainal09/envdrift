@@ -475,6 +475,18 @@ def _handle_dotenvx_key_mismatch(
     return held_key is not None and _key_cannot_decrypt(file, held_key, content, state)
 
 
+def _vault_key_problem(content: str, vault_key: str, key_name: str) -> str | None:
+    """Describe why ``content`` does not match the ephemeral ``vault_key``, or ``None``."""
+    from envdrift.integrations.dotenvx_keys import held_values_problem, unverifiable_ciphertext
+
+    problem = held_values_problem(content, [vault_key], key_name)
+    if problem is None and unverifiable_ciphertext(content):
+        return (
+            f"the file holds encrypted values but no DOTENV_PUBLIC_KEY to check {key_name} against"
+        )
+    return problem
+
+
 def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _LockState) -> bool:
     """Fail an ephemeral mapping's encrypted file that its vault key cannot decrypt.
 
@@ -483,14 +495,8 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
     header that names the vault key does not make the values its, so they are
     decrypted with it too.
     """
-    from envdrift.integrations.dotenvx_keys import held_values_problem, unverifiable_ciphertext
-
     key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
-    problem = held_values_problem(content, [vault_key], key_name)
-    if problem is None and unverifiable_ciphertext(content):
-        problem = (
-            f"the file holds encrypted values but no DOTENV_PUBLIC_KEY to check {key_name} against"
-        )
+    problem = _vault_key_problem(content, vault_key, key_name)
     if problem is None:
         return _key_cannot_decrypt(file, vault_key, content, state)
     _record_lock_key_error(
@@ -514,7 +520,7 @@ def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _Lo
     dotenvx cannot make fails the file too.
     """
     from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError, DotenvxWrapper
-    from envdrift.integrations.dotenvx_keys import ciphertext_values
+    from envdrift.integrations.dotenvx_keys import ciphertext_values, dotenvx_key_names
 
     if not ciphertext_values(content):
         return False
@@ -527,6 +533,7 @@ def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _Lo
     env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
     env.pop("DOTENV_KEY", None)
     env[key_name] = held_key
+    env[dotenvx_key_names(file.env_file.name)[1]] = held_key
     try:
         with tempfile.TemporaryDirectory(prefix=".envdrift-lock-check-") as folder:
             copy = Path(folder) / file.env_file.name
@@ -550,22 +557,41 @@ def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _Lo
     return True
 
 
+def _partial_decryption_key(
+    file: _LockFile, content: str, state: _LockState
+) -> tuple[str | None, bool]:
+    """Return ``(held_key, failed)`` when a partial file's header already matches its key."""
+    from envdrift.integrations.dotenvx_keys import held_key_problem
+
+    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    if file.vault_key is not None:
+        matches = _vault_key_problem(content, file.vault_key, key_name) is None
+        return (file.vault_key if matches else None), False
+    keys_text, ok = _read_keys_text(file, state)
+    if not ok:
+        return None, True
+    if held_key_problem(content, keys_text, key_name) is not None:
+        return None, False
+    return _usable_held_key(keys_text, key_name), False
+
+
 def _partial_ciphertexts_fail(
     file: _LockFile, content: str, context: _LockEncryptContext, state: _LockState
 ) -> bool:
-    """Fail a partially encrypted file whose existing ciphertexts do not decrypt (#967, #1116)."""
+    """Fail a partially encrypted file whose existing ciphertexts do not decrypt (#967, #1116).
+
+    ``--check`` never calls ``encrypt``, so it validates the header and key store here too.
+    Interactive and ``--force`` runs leave header and key-store refusals to ``encrypt``
+    (after any ``(y/N)`` prompt), checking decryption here only when the header matches.
+    """
     from envdrift.encryption import EncryptionProvider
 
     if context.encryption.provider != EncryptionProvider.DOTENVX:
         return False
-    if file.vault_key is not None:
-        return _key_cannot_decrypt(file, file.vault_key, content, state)
-    keys_text, ok = _read_keys_text(file, state)
-    if not ok:
-        return True
-    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
-    held_key = _usable_held_key(keys_text, key_name)
-    return held_key is not None and _key_cannot_decrypt(file, held_key, content, state)
+    if context.request.check_only:
+        return _handle_dotenvx_key_mismatch(file, content, context, state)
+    held_key, failed = _partial_decryption_key(file, content, state)
+    return failed or (held_key is not None and _key_cannot_decrypt(file, held_key, content, state))
 
 
 def _handle_sops_recipients(
