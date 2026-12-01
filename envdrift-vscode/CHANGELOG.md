@@ -5,6 +5,13 @@ All notable changes to the EnvDrift VS Code Extension will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9](https://github.com/jainal09/envdrift/compare/vscode-v0.1.8...vscode-v0.1.9) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** remediate glob and minimatch advisories ([63f2f75](https://github.com/jainal09/envdrift/commit/63f2f7598dfdd3bcda1566756efa1b2867e68201))
+
 ## [0.1.8](https://github.com/jainal09/envdrift/compare/vscode-v0.1.7...vscode-v0.1.8) (2026-08-03)
 
 
