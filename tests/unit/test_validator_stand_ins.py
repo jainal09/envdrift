@@ -299,3 +299,127 @@ class TestStandIns:
 
         assert result.valid is True, result.type_errors
         assert result.type_errors == {}
+
+    @pytest.mark.parametrize(("shared", "valid"), [("relaxed", True), ("strict", False)])
+    def test_a_validator_given_the_plaintext_of_a_shared_key_judges_it(
+        self, tmp_path, monkeypatch, shared, valid
+    ):
+        """``APP_payload`` is encrypted, but ``label``, declared last, reads the same key by alias.
+
+        The key holds ``label``'s plaintext, and so ``payload`` gets it, in the app as here: no
+        stand-in is placed, and its validator, which takes ``info``, judges that plaintext,
+        whatever ``APP_payload`` decrypts to. validate failed the file all the same, saying the
+        validator could get only the ciphertext, and so failed a file the app accepts.
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            PORT: int = 8080
+            payload: str = ""
+            label: str = Field(alias="payload")
+
+            @field_validator("payload")
+            @classmethod
+            def strict_needs_a_port(cls, value, info):
+                if value == "strict" and info.data["PORT"] <= 0:
+                    raise ValueError("PORT must be positive under the strict policy")
+                return value
+
+        _without_env(monkeypatch, "APP_PORT", "APP_payload", "payload")
+        plaintext = f"APP_PORT=0\npayload={shared}\n"
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text(f"{plaintext}APP_payload=strict\n")
+        if valid:
+            Settings(_env_file=decrypted)  # the app accepts the file with its value decrypted
+        else:
+            with pytest.raises(ValidationError, match="PORT must be positive"):
+                Settings(_env_file=decrypted)
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{plaintext}APP_payload={_dotenvx_ciphertext(6)}\n")
+
+        result = _validate(env_file, Settings)
+
+        assert result.valid is valid, result.type_errors
+        if not valid:
+            assert "PORT must be positive" in " ".join(result.type_errors.values())
+
+    def test_a_validator_given_plaintext_still_fails_on_an_earlier_encrypted_value(
+        self, tmp_path, monkeypatch
+    ):
+        """``payload`` gets ``label``'s plaintext, but its validator also reads ``POLICY``.
+
+        The encrypted ``POLICY`` is declared before it and has its stand-in in place, which no
+        check can read, so validate fails the file, saying a check read the encrypted ``POLICY``.
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            PORT: int = 8080
+            POLICY: str = "relaxed"
+            payload: str = ""
+            label: str = Field(alias="payload")
+
+            @field_validator("payload")
+            @classmethod
+            def strict_needs_a_port(cls, value, info):
+                if info.data["POLICY"] == "strict" and info.data["PORT"] <= 0:
+                    raise ValueError("PORT must be positive under the strict policy")
+                return value
+
+        _without_env(monkeypatch, "APP_PORT", "APP_POLICY", "APP_payload", "payload")
+        plaintext = "APP_PORT=0\npayload=relaxed\n"
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text(f"{plaintext}APP_POLICY=strict\nAPP_payload=tok\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its values decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"{plaintext}APP_POLICY={_dotenvx_ciphertext(6)}\n"
+            f"APP_payload={_dotenvx_ciphertext(3)}\n"
+        )
+
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted POLICY" in result.type_errors[MODEL_ERROR_KEY], (
+            result.type_errors
+        )
+
+    def test_a_validator_given_the_ciphertext_of_a_shared_key_does_not_pass(
+        self, tmp_path, monkeypatch
+    ):
+        """``label`` reads ``payload``'s key too, but declared first: the key holds the ciphertext.
+
+        ``payload``'s validator, which takes ``info``, then runs on the ciphertext, which is not
+        ``strict``, so its check of ``PORT`` is skipped, as without ``label`` (#1127).
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            PORT: int = 8080
+            label: str = Field(alias="payload")
+            payload: str = ""
+
+            @field_validator("payload")
+            @classmethod
+            def strict_needs_a_port(cls, value, info):
+                if value == "strict" and info.data["PORT"] <= 0:
+                    raise ValueError("PORT must be positive under the strict policy")
+                return value
+
+        _without_env(monkeypatch, "APP_PORT", "APP_payload", "payload")
+        plaintext = "APP_PORT=0\npayload=relaxed\n"
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text(f"{plaintext}APP_payload=strict\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{plaintext}APP_payload={_dotenvx_ciphertext(6)}\n")
+
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "takes info" in result.type_errors["payload"], result.type_errors

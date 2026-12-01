@@ -705,19 +705,21 @@ _OWN_CHECKS_WITH_INFO = (
 
 
 def _report_own_checks_with_info(
-    schema: SchemaMetadata,
-    ciphertext_fields: Mapping[str, tuple[str, str]],
-    result: ValidationResult,
+    schema: SchemaMetadata, placed: Collection[str], result: ValidationResult
 ) -> None:
-    """Fail each encrypted field whose own validators take ``info`` (#1127).
+    """Fail each field of ``placed`` whose own validators take ``info`` (#1127).
 
-    They run on the field's ciphertext, as its constraints do, and a validation error from
-    them is no verdict on the plaintext, so it is dropped. One that takes ``info`` can read
-    the fields declared before its own, and its verdict on them can turn on the plaintext:
-    a check of ``PORT`` run only when the encrypted ``POLICY`` is ``strict`` was skipped,
-    and a file the app rejects passed. Its verdict is unknown, which is no PASS.
+    With the field's stand-in in place, they run on its ciphertext, as its constraints do,
+    and a validation error from them is no verdict on the plaintext, so it is dropped. One
+    that takes ``info`` can read the fields declared before its own, and its verdict on them
+    can turn on the plaintext: a check of ``PORT`` run only when the encrypted ``POLICY`` is
+    ``strict`` was skipped, and a file the app rejects passed. Its verdict is unknown, which
+    is no PASS. A field whose input key holds another field's plaintext has no stand-in
+    (``_add_stand_ins``): its validators judge that plaintext, which the app gives it too,
+    and failing it here failed a file the app accepts. A stand-in of an earlier field that
+    they read still fails the file.
     """
-    for field_name in ciphertext_fields:
+    for field_name in sorted(placed):
         if schema.reads_other_fields(field_name):
             result.type_errors.setdefault(field_name, _OWN_CHECKS_WITH_INFO)
 
@@ -767,12 +769,10 @@ def _model_with_stand_ins(
     model reported it missing, which validate drops, and the checks never ran. When the
     subclass cannot be built, no field gets one. Each such field is left out, and fails
     validation, saying the model's own validators could not run: its default, even a valid
-    one, is not the value the app reads. A field whose own validators take ``info`` fails
-    too (``_report_own_checks_with_info``).
+    one, is not the value the app reads.
     """
     if not ciphertext_fields or not schema.has_own_checks:
         return model_class, set()
-    _report_own_checks_with_info(schema, ciphertext_fields, result)
     nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
     needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
     if not needed:
@@ -1066,6 +1066,7 @@ class Validator:
         values, ciphertext_fields = _collect_constraint_values(schema, env_by_name)
         model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
+        _report_own_checks_with_info(schema, placed, result)
         left_out = ciphertext_fields.keys() - stand_ins
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:

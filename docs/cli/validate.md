@@ -55,7 +55,9 @@ Type validation mirrors what the real app does at startup:
   encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skipped that check, and
   passed a file the app rejects ([#1127](https://github.com/jainal09/envdrift/issues/1127)).
   So an encrypted field whose own validator takes `info` fails validation, saying its
-  validators could not judge the file: validate the decrypted file to check it. Left out, a
+  validators could not judge the file: validate the decrypted file to check it. Not when a
+  field declared after it reads the same name with a plaintext value (see below): its
+  validators judge that plaintext, which the app gives it too. Left out, a
   required value stopped the `mode="after"` validators,
   `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
   only once every field is valid, and an optional value was judged by its default, also
@@ -87,7 +89,8 @@ Type validation mirrors what the real app does at startup:
   ([#1126](https://github.com/jainal09/envdrift/issues/1126)).
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
-  A plaintext value there is checked, against every one of those fields. An encrypted value
+  A plaintext value there is checked against every one of those fields, by the validators of
+  an encrypted one that take `info` too. An encrypted value
   there is what they all read, so they share one stand-in, and the plaintext an earlier field's
   variable holds is not checked in its place. When the validators raise anything other than
   a validation error with a stand-in in place (an encrypted field's own validators too, and
