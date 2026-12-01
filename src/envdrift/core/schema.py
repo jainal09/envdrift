@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import os
 import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -189,6 +190,42 @@ def _extract_field_metadata(
     )
 
 
+_VALIDATOR_FUNCTIONS = frozenset(
+    ("function-before", "function-after", "function-wrap", "function-plain")
+)
+
+
+def _model_fields_core_schema(model_class: object) -> Mapping[str, Any] | None:
+    """The ``model-fields`` node of the model's pydantic core schema, or None."""
+    node = getattr(model_class, "__pydantic_core_schema__", None)
+    while isinstance(node, Mapping) and node.get("type") != "model-fields":
+        node = node.get("schema")
+    return node if isinstance(node, Mapping) else None
+
+
+def _schema_has(node: object, found: Callable[[Mapping[str, Any]], bool]) -> bool:
+    """Whether a validation schema holds a node ``found`` accepts (serializers left out)."""
+    if isinstance(node, (list, tuple)):
+        return any(_schema_has(item, found) for item in node)
+    if not isinstance(node, Mapping):
+        return False
+    return found(node) or any(
+        _schema_has(value, found)
+        for key, value in node.items()
+        if key not in ("serialization", "metadata")
+    )
+
+
+def _runs_a_user_function(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` validates with a function of the model's, not of pydantic's own."""
+    if node.get("type") not in _VALIDATOR_FUNCTIONS:
+        return False
+    holder = node.get("function")
+    function = holder.get("function") if isinstance(holder, Mapping) else holder
+    function = getattr(function, "func", function)  # a functools.partial
+    return not str(getattr(function, "__module__", "") or "").startswith("pydantic")
+
+
 @dataclass
 class SchemaMetadata:
     """Complete schema metadata."""
@@ -249,9 +286,10 @@ class SchemaMetadata:
     def checks_after_fields(self) -> bool:
         """Whether the model has checks that run only once every field is valid.
 
-        Pydantic runs a ``mode="after"`` or ``"wrap"`` model validator, and
-        ``model_post_init``, only when no field failed. An error dropped for one
-        field could then hide what those checks reject, such as ``PORT=0``.
+        Pydantic runs a ``mode="after"`` model validator, ``model_post_init`` and the
+        part of a ``"wrap"`` one after its handler only when no field failed. An error
+        dropped for one field could then hide what those checks reject, such as
+        ``PORT=0``.
         """
         decorators = getattr(self.model_class, "__pydantic_decorators__", None)
         validators = [
@@ -275,6 +313,25 @@ class SchemaMetadata:
         if getattr(decorators, "root_validators", None):  # pydantic v1 style
             return True
         return getattr(self.model_class, "__pydantic_post_init__", None) is not None
+
+    def may_become_none(self, field_name: str) -> bool:
+        """Whether the app can find ``field_name`` None though its variable holds text.
+
+        A validator of the field's own can return None, for a value that turns a feature
+        off (``"disabled"``), and ``env_parse_none_str`` makes None of its text. validate
+        cannot tell either from a ciphertext. pydantic's own validators (``SecretStr``'s)
+        return no None for text. True when the model's core schema cannot be read.
+        """
+        fields = _model_fields_core_schema(self.model_class)
+        entry = (fields.get("fields") or {}).get(field_name) if fields is not None else None
+        if not isinstance(entry, Mapping):
+            return True
+        if _schema_has(entry.get("schema"), _runs_a_user_function):
+            return True
+        none_str = (getattr(self.model_class, "model_config", None) or {}).get("env_parse_none_str")
+        return none_str is not None and _schema_has(
+            entry.get("schema"), lambda node: node.get("type") in ("nullable", "none")
+        )
 
 
 class SchemaLoadError(Exception):

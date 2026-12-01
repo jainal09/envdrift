@@ -1121,6 +1121,148 @@ NEW_FEATURE_FLAG=enabled
 
         assert result.valid is False
 
+    def test_a_field_check_that_reads_another_encrypted_value_does_not_pass(
+        self, tmp_path, monkeypatch
+    ):
+        """``TOKEN``'s validator checks ``PORT`` only when ``POLICY`` is ``strict``; both are encrypted.
+
+        It read the ``POLICY`` stand-in through ``info.data`` while it judged ``TOKEN``'s own
+        ciphertext, whose verdict envdrift drops, and the read was dropped with it: validate
+        passed a file the app, given ``POLICY=strict``, rejects.
+        """
+        from pydantic import field_validator
+
+        class Settings(BaseSettings):
+            POLICY: str = "strict"
+            PORT: int = 8080
+            TOKEN: str = ""
+
+            @field_validator("TOKEN")
+            @classmethod
+            def strict_port(cls, value, info):
+                if info.data.get("POLICY") == "strict" and info.data.get("PORT", 1) <= 0:
+                    raise ValueError("PORT must be positive under the strict policy")
+                return value
+
+            @model_validator(mode="after")
+            def checked(self):  # a check of the model's own, so encrypted values get stand-ins
+                return self
+
+        _without_env(monkeypatch, "POLICY", "PORT", "TOKEN")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("POLICY=strict\nPORT=0\nTOKEN=tok\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its values decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"POLICY={_dotenvx_ciphertext(6)}\nPORT=0\nTOKEN={_dotenvx_ciphertext(3)}\n"
+        )
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "read the encrypted POLICY" in result.type_errors[MODEL_ERROR_KEY]
+
+    @pytest.mark.parametrize("cause", ["validator", "env_parse_none_str"])
+    @pytest.mark.parametrize(("port", "valid"), [("0", False), ("8080", True)])
+    def test_an_encrypted_value_that_can_be_none_is_checked_as_none_too(
+        self, tmp_path, monkeypatch, cause, port, valid
+    ):
+        """``PORT`` is checked only without a key, and the encrypted ``API_KEY`` can be None.
+
+        A validator of the field's own makes ``disabled`` None, and ``env_parse_none_str``
+        makes ``null`` None. The stand-in is never None, and ``is None`` asks it nothing, so
+        validate passed ``PORT=0``, which the app, given the decrypted value, rejects. With
+        ``PORT=8080`` the check passes either way, and so does validate.
+        """
+        from pydantic import field_validator
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_parse_none_str="null" if cause == "env_parse_none_str" else None
+            )
+
+            API_KEY: str | None = None
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def port_without_a_key(self):
+                if self.API_KEY is None:
+                    _port_must_be_positive(self)
+                return self
+
+        class WithValidator(Settings):
+            @field_validator("API_KEY")
+            @classmethod
+            def disabled_is_none(cls, value):
+                return None if value == "disabled" else value
+
+        model = WithValidator if cause == "validator" else Settings
+        none_text = "disabled" if cause == "validator" else "null"
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text(f"API_KEY={none_text}\nPORT={port}\n")
+        if valid:
+            model(_env_file=decrypted)  # the app accepts the file with its value decrypted
+        else:
+            with pytest.raises(ValidationError, match="PORT must be positive"):
+                model(_env_file=decrypted)  # the app rejects it
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(len(none_text))}\nPORT={port}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(model)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid
+        if valid:
+            assert MODEL_ERROR_KEY not in result.type_errors
+        else:
+            message = result.type_errors[MODEL_ERROR_KEY]
+            assert "encrypted API_KEY is None" in message and "could not judge" in message
+
+    @pytest.mark.parametrize("kind", ["text", "secret"])
+    def test_a_check_that_an_encrypted_value_is_set_passes_when_nothing_makes_it_none(
+        self, tmp_path, kind
+    ):
+        """A decrypted value is text, which only the field's own validators make None.
+
+        With none of those, nor ``env_parse_none_str``, a check that the key is set passes,
+        for a ``SecretStr`` too: its validators are pydantic's own.
+        """
+        from pydantic import SecretStr
+
+        class Text(BaseSettings):
+            API_KEY: str | None = None
+
+            @model_validator(mode="after")
+            def need_key(self):
+                if self.API_KEY is None:
+                    raise ValueError("API_KEY is required")
+                return self
+
+        class Secret(BaseSettings):
+            API_KEY: SecretStr | None = None
+
+            @model_validator(mode="after")
+            def need_key(self):
+                if self.API_KEY is None:
+                    raise ValueError("API_KEY is required")
+                return self
+
+        model = Text if kind == "text" else Secret
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(8)}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(model)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is True
+        assert result.type_errors == {}
+
     @pytest.mark.parametrize("name", ["PORT", "port", "Port"])
     def test_a_control_is_kept_from_an_exported_variable_of_any_case(
         self, tmp_path, monkeypatch, name

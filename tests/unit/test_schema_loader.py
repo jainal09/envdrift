@@ -5,10 +5,19 @@ from __future__ import annotations
 import warnings
 from textwrap import dedent
 from types import SimpleNamespace
-from typing import cast
+from typing import Annotated, cast
 
 import pytest
-from pydantic import AliasChoices, AliasPath, Field, model_validator, root_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    AliasPath,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+    root_validator,
+)
 from pydantic.warnings import PydanticDeprecatedSince20
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -270,8 +279,9 @@ def _settings_with(check: str) -> type[BaseSettings]:
     ],
 )
 def test_checks_after_fields_names_the_checks_a_failed_field_stops(check: str, expected: bool):
-    """Pydantic runs after/wrap model validators and model_post_init only once every field is
-    valid; a before validator runs first, so a failed field does not stop it."""
+    """Pydantic runs after model validators, model_post_init and the part of a wrap one after
+    its handler only once every field is valid; a before validator runs first, so a failed
+    field does not stop it."""
     schema = SchemaLoader().extract_metadata(_settings_with(check))
 
     assert schema.checks_after_fields is expected
@@ -279,6 +289,41 @@ def test_checks_after_fields_names_the_checks_a_failed_field_stops(check: str, e
 
 def test_checks_after_fields_without_a_model_class():
     assert SchemaMetadata(class_name="S", module_path="m").checks_after_fields is False
+
+
+def test_may_become_none_names_the_fields_the_app_can_find_none():
+    """A validator of the field's own can make a decrypted value None, and so can
+    env_parse_none_str for a nullable field. pydantic's own validators (SecretStr's) cannot.
+    """
+
+    class Settings(BaseSettings):
+        PLAIN: str | None = None
+        SECRET: SecretStr | None = None
+        VALIDATED: str | None = None
+        ANNOTATED: Annotated[str, AfterValidator(lambda value: value)] | None = None
+
+        @field_validator("VALIDATED")
+        @classmethod
+        def off(cls, value):
+            return None if value == "disabled" else value
+
+    class NoneText(BaseSettings):
+        model_config = SettingsConfigDict(env_parse_none_str="null")
+
+        NULLABLE: str | None = None
+        TEXT: str = ""
+
+    schema = SchemaLoader().extract_metadata(Settings)
+    can = [name for name in schema.fields if schema.may_become_none(name)]
+    assert can == ["VALIDATED", "ANNOTATED"]
+    none_text = SchemaLoader().extract_metadata(NoneText)
+    assert none_text.may_become_none("NULLABLE") is True
+    assert none_text.may_become_none("TEXT") is False
+
+
+def test_may_become_none_without_a_readable_schema():
+    """What cannot be read is taken as possible: the checks then run with it None too."""
+    assert SchemaMetadata(class_name="S", module_path="m").may_become_none("API_KEY") is True
 
 
 def test_extract_metadata_alias_path_uses_first_component_without_prefix():

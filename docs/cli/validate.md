@@ -48,13 +48,18 @@ Type validation mirrors what the real app does at startup:
 - A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
   encrypted value, which no check can read, since envdrift does not have its plaintext (a
   `SecretStr` field gets a `SecretStr` that holds the stand-in). Left out, a required value
-  stopped the `mode="after"` and `"wrap"` validators and `model_post_init`, which run only
-  once every field is valid, and an optional value was judged by its default. With the
-  stand-in they run on every plaintext value: `PORT=0` fails beside an encrypted `API_KEY`,
-  and a check that `API_KEY` is not `None` passes. A check that reads an encrypted value, by
-  comparing it, testing whether it is true, calling one of its methods or using it any other
-  way, fails validation, saying it read that value: run on the ciphertext, a check that tests
-  `PORT` only when `POLICY == "strict"` skipped the test, and passed a file the app rejects.
+  stopped the `mode="after"` validators, `model_post_init` and the part of a `mode="wrap"`
+  validator after its handler, which run only once every field is valid, and an optional
+  value was judged by its default. With the stand-in they run on every plaintext value:
+  `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY` is not `None`
+  passes. A value that a validator of the field's own, or `env_parse_none_str`, can make
+  `None` is checked a second time as `None`, and validation fails if the checks then judge
+  the file otherwise: a check of `PORT` run only without a key passed a file whose key
+  decrypts to `disabled`, which its validator makes `None`. A check that reads an encrypted
+  value, by comparing it, testing whether it is true, calling one of its methods or using it
+  any other way, a field validator's read through `info.data` included, fails validation,
+  saying it read that value: run on the ciphertext, a check that tests `PORT` only when
+  `POLICY == "strict"` skipped the test, and passed a file the app rejects.
   Whether a value is true is a read too: `FLAG=false` decrypts as false, dotenvx encrypts an
   empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
   model that requires `API_KEY` to be true fails `validate` while the key is encrypted:

@@ -397,9 +397,11 @@ class _StandIn:
     ``POLICY == "strict"`` skipped it, and validate passed a file the app, given the
     decrypted ``strict``, rejects. No check can judge a value without its plaintext, so a
     read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` is
-    no read. Whether the value is true is: ``FLAG=false`` decrypts as false, dotenvx
-    encrypts an empty ``API_KEY=`` too, and ``str_strip_whitespace`` makes ``""`` of
-    spaces. So is its type: ``isinstance(API_KEY, str)`` was false of the stand-in, which
+    no read: a value its own validators can make None is checked as None too
+    (``_report_checks_that_find_none``). Whether the value is true is: ``FLAG=false``
+    decrypts as false, dotenvx encrypts an empty ``API_KEY=`` too, and
+    ``str_strip_whitespace`` makes ``""`` of spaces. So is its type:
+    ``isinstance(API_KEY, str)`` was false of the stand-in, which
     skipped a check run only for a key that is text. For a value of another type,
     ``isinstance`` and ``case str():`` ask its ``__class__``, which raises; ``type(API_KEY)``
     asks the value nothing, so it is not caught (#1126). A read in C (``re.match``) raises
@@ -472,27 +474,37 @@ def _report_lost_stand_ins(built: Any, placed: Collection[str], result: Validati
 
 
 def _stand_in_model(
-    model_class: type[BaseSettings], ciphertexts: Mapping[str, str]
+    model_class: type[BaseSettings],
+    ciphertexts: Mapping[str, str],
+    as_none: Collection[str] = (),
 ) -> type[BaseSettings]:
     """A subclass of the model in which each field of ``ciphertexts`` accepts a stand-in.
 
-    The model runs its ``mode="after"`` and ``"wrap"`` validators and ``model_post_init``
-    only once every field is valid. A field left out because its value is encrypted was
-    reported missing, so they never ran, and ``validate --ci`` passed what they reject
-    (#1034). The subclass's wrap validator runs outside every other check of those
-    fields, so a ``_StandIn`` never fails one: the field's own checks run on its
-    ciphertext, and their verdict says nothing about the plaintext. Wrapped in a secret
-    (``SecretStr``) when the field makes one of the ciphertext, the field keeps the
-    stand-in. Any other value it judges as usual: another field's plaintext, read by the
-    same input key, passed a check it fails. Raises whatever building the subclass raises.
+    The model runs its ``mode="after"`` validators, ``model_post_init`` and the part of a
+    ``"wrap"`` one after its handler only once every field is valid. A field left out
+    because its value is encrypted was reported missing, so they never ran, and
+    ``validate --ci`` passed what they reject (#1034). The subclass's wrap validator runs
+    outside every other check of those fields, so a ``_StandIn`` never fails one: the
+    field's own checks run on its ciphertext, and their verdict says nothing about the
+    plaintext. A read of another field's stand-in there (through ``info.data``) is no
+    verdict on this one's ciphertext, so it is raised: dropped with that verdict, it passed
+    a check of ``PORT`` run only when the encrypted ``POLICY`` is ``strict``. Wrapped in a
+    secret (``SecretStr``) when the field makes one of the ciphertext, the field keeps the
+    stand-in; a field of ``as_none`` gets None. Any other value it judges as usual: another
+    field's plaintext, read by the same input key, passed a check it fails. Raises whatever
+    building the subclass raises.
     """
     from pydantic import ValidationInfo, ValidatorFunctionWrapHandler, create_model, field_validator
 
     def stand_in(value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> Any:
         if not isinstance(value, _StandIn):
             return handler(value)
+        if info.field_name in as_none:
+            return None
         try:
             made = handler(ciphertexts.get(info.field_name or "", ""))
+        except _EncryptedValueReadError:
+            raise
         except Exception:
             return value
         return type(made)(value) if hasattr(made, "get_secret_value") else value
@@ -503,6 +515,40 @@ def _stand_in_model(
         __base__=model_class,
         __validators__={"_envdrift_stand_in": field_validator(first, *rest, mode="wrap")(stand_in)},
     )
+
+
+def _report_checks_that_find_none(
+    schema: SchemaMetadata,
+    ciphertexts: Mapping[str, str],
+    placed: Collection[str],
+    given: Mapping[str, Any],
+    result: ValidationResult,
+) -> None:
+    """Fail the file when the model's checks judge it otherwise with an encrypted value None.
+
+    The stand-in is never None, and ``is None`` asks it nothing. A validator of the field's
+    own can make the decrypted value None (``"disabled"``), as can ``env_parse_none_str``,
+    and a check of ``PORT`` run only without a key passed a file the app rejects. So the
+    checks run again with each such value None (``SchemaMetadata.may_become_none``): a
+    different verdict means they depend on what envdrift cannot see. Run only once the
+    checks passed with every stand-in kept; ``given`` is the input they were given.
+    """
+    model_class = schema.model_class
+    if model_class is None or any(name in result.type_errors for name in placed):
+        return
+    for field_name in sorted(name for name in placed if schema.may_become_none(name)):
+        try:
+            _stand_in_model(model_class, ciphertexts, as_none={field_name}).model_validate(
+                dict(given)
+            )
+        except Exception:
+            result.type_errors.setdefault(
+                MODEL_ERROR_KEY,
+                f"a check of the model judges this file otherwise when the encrypted "
+                f"{field_name} is None, which its own validators or env_parse_none_str can "
+                "make it, so the model's own validators could not judge this file",
+            )
+            return
 
 
 def _report_nested_stand_ins(
@@ -845,6 +891,7 @@ class Validator:
         model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
         left_out = ciphertext_fields.keys() - stand_ins
+        given = dict(values)  # a mode="before" model validator may change the dict it gets
         try:
             _report_lost_stand_ins(model.model_validate(values), placed, result)
         except ValidationError as exc:
@@ -872,6 +919,9 @@ class Validator:
                     f"Model-level validation raised {type(exc).__name__}; "
                     "re-run the model directly for details"
                 )
+        else:
+            ciphertexts = {name: ciphertext_fields[name][1] for name in stand_ins}
+            _report_checks_that_find_none(schema, ciphertexts, placed, given, result)
 
     def is_value_suspicious(self, value: str) -> bool:
         """
