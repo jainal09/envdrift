@@ -364,21 +364,12 @@ def test_write_key_leaves_a_line_inside_another_value_alone(tmp_path: Path) -> N
 
 
 def test_write_key_leaves_a_value_on_the_line_after_a_colon_alone(tmp_path: Path) -> None:
-    """#1104: dotenvx reads the line after ``NOTE:`` as NOTE's value, not as the key.
-
-    write_key refuses the file, as a layout it cannot rewrite. The test xfails on that
-    refusal alone, so any other failure still fails it.
-    """
+    """#1104: dotenvx reads the line after ``NOTE:`` as NOTE's value, not as the key."""
     keys_path = tmp_path / ".env.keys"
     note = "NOTE:\nDOTENV_PRIVATE_KEY_PRODUCTION=inside\n"
     keys_path.write_text(note + "DOTENV_PRIVATE_KEY_PRODUCTION=old\n", encoding="utf-8")
 
-    try:
-        EnvKeysFile(keys_path).write_key("DOTENV_PRIVATE_KEY_PRODUCTION", "new")
-    except ValueError as exc:
-        if "in a layout envdrift cannot rewrite" in str(exc):
-            pytest.xfail("a value on the line after its colon is read as a line of its own (#1104)")
-        raise
+    EnvKeysFile(keys_path).write_key("DOTENV_PRIVATE_KEY_PRODUCTION", "new")
 
     assert keys_path.read_text(encoding="utf-8") == note + "DOTENV_PRIVATE_KEY_PRODUCTION=new\n"
 

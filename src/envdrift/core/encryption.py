@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Container, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,7 +18,11 @@ from envdrift.core.parser import EncryptionStatus, EnvFile, EnvParser, strip_bac
 from envdrift.core.partial_encryption import _is_sops_metadata_key
 from envdrift.core.schema import SchemaMetadata
 from envdrift.encryption.sops import SOPSEncryptionBackend
-from envdrift.integrations.dotenvx_keys import colon_assignments, comment_cut_names
+from envdrift.integrations.dotenvx_keys import (
+    colon_assignments,
+    comment_cut_names,
+    multiline_value_spans,
+)
 from envdrift.utils.shell import expansion_note, path_word
 
 if TYPE_CHECKING:
@@ -87,6 +91,32 @@ def _colon_warning(name: str, cut: bool) -> str:
             "the rest of the line as a plaintext comment"
         )
     return warning
+
+
+def without_continuation_lines(env_file: EnvFile, text: str) -> EnvFile:
+    """Return ``env_file`` without bindings whose line starts inside a dotenvx value (#1104).
+
+    ``EnvParser`` follows python-dotenv, which drops ``KEY:`` and parses the next line as an
+    assignment of its own when it contains ``=``. dotenvx reads that line as ``KEY``'s value
+    instead, and ``add_colon_assignments`` already counts ``KEY``.
+    """
+    body = text.removeprefix("\ufeff")
+    spans = multiline_value_spans(body)
+    if not spans:
+        return env_file
+    starts = [0, *(match.end() for match in EnvParser.LINE_BOUNDARY_PATTERN.finditer(body))]
+    inside = {
+        index
+        for index, pos in enumerate(starts, start=1)
+        if any(start < pos <= end for start, end in spans)
+    }
+    source = env_file.assignments or list(env_file.variables.values())
+    kept = [var for var in source if var.line_number not in inside]
+    return replace(
+        env_file,
+        variables={var.name: var for var in kept},
+        assignments=kept if env_file.assignments else [],
+    )
 
 
 class _SchemaSensitiveNames:

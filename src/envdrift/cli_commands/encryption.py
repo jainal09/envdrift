@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from rich.text import Text
 
-from envdrift.core.encryption import EncryptionDetector, EncryptionReport
+from envdrift.core.encryption import (
+    EncryptionDetector,
+    EncryptionReport,
+    without_continuation_lines,
+)
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader, SchemaLoadError, SchemaMetadata
 from envdrift.encryption import EncryptionProvider, get_encryption_backend
@@ -462,13 +466,13 @@ def _analyze_encrypt_file(
         print_error(str(e))
         raise typer.Exit(code=1) from None
 
+    text = env_file.read_text(encoding="utf-8", errors="replace")
     report = context.detector.analyze(
-        env,
+        without_continuation_lines(env, text),
         context.schema_meta,
         include_overridden_assignments=context.include_overridden_assignments,
     )
     # The parser drops a KEY: value line, which dotenvx loads and never encrypts (#1050).
-    text = env_file.read_text(encoding="utf-8", errors="replace")
     context.detector.add_colon_assignments(report, text, context.schema_meta)
     detected_backend = context.detector.detect_backend_for_file(env_file)
     if detected_backend:
