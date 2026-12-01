@@ -561,14 +561,37 @@ def test_a_class_may_have_a_name_the_module_evaluates(
     assert settings.model_dump() == {"PORT": 8080, "API_TOKEN": _STRIPE_LIVE}
 
 
-@pytest.mark.parametrize("class_name", ["schema", "model_x", "_Settings"])
-def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_name: str) -> None:
+@pytest.mark.parametrize(
+    ("class_name", "bound_name"),
+    [
+        ("schema", "schema"),
+        ("copy", "copy"),
+        ("model_x", "model_x"),
+        ("model_config", "model_config"),
+        ("_Settings", "_Settings"),
+        ("__dict__", "__dict__"),
+        (_fullwidth("schema"), "schema"),
+    ],
+    ids=[
+        "schema",
+        "copy",
+        "model_x",
+        "model_config",
+        "leading-underscore",
+        "module-dunder-dict",
+        "fullwidth-schema",
+    ],
+)
+def test_a_class_may_have_a_name_only_a_field_must_avoid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, class_name: str, bound_name: str
+) -> None:
     """#1095: a leading ``_`` or a pydantic attribute name is refused for a field only.
 
-    ``class schema(BaseSettings)`` is valid and imports, but init refuses the name, and
-    calls it "not a valid Python identifier". The test xfails on that refusal alone, so
-    any other failure, a class bound under another name included, still fails it.
+    ``class schema(BaseSettings)``, ``class model_x(BaseSettings)`` and
+    ``class _Settings(BaseSettings)`` are valid Python, import cleanly, and
+    round-trip through the ``validate`` command ``init`` prints.
     """
+    monkeypatch.delenv("X", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text("X=1\n", encoding="utf-8")
     output = tmp_path / "settings.py"
@@ -577,10 +600,25 @@ def test_a_class_may_have_a_name_only_a_field_must_avoid(tmp_path: Path, class_n
         app, ["init", str(env_file), "--output", str(output), "--class-name", class_name]
     )
 
-    if result.exit_code == 1 and "Invalid class name" in result.output:
-        pytest.xfail("init checks a class name with field-name rules (#1095)")
+    out = " ".join(result.output.split())
     assert result.exit_code == 0, result.output
-    assert isinstance(getattr(_load(output), class_name), type)
+    assert f"--schema settings:{bound_name}" in out
+    settings_cls = vars(_load(output))[bound_name]
+    assert settings_cls().X == 1
+
+    validated = runner.invoke(
+        app,
+        [
+            "validate",
+            str(env_file),
+            "--schema",
+            f"settings:{bound_name}",
+            "--service-dir",
+            str(tmp_path),
+        ],
+    )
+    assert validated.exit_code == 0, validated.output
+    assert "Validation PASSED" in " ".join(validated.output.split())
 
 
 def test_a_fullwidth_class_name_is_written_and_printed_as_python_binds_it(

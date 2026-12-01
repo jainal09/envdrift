@@ -242,11 +242,10 @@ The generated module is always valid, importable Python:
   identifier (e.g. `123Bad`) or is a keyword (e.g. `class`, or the fullwidth
   `ｃｌａｓｓ` that Python folds to it) errors with a non-zero exit code instead of
   writing a module that would raise `SyntaxError` on import, or define a class
-  that no code can import. `init` also refuses a name that starts with `_`, or
-  that names a pydantic settings attribute, such as `schema`, `copy` or any name
-  that starts with `model_`. Any other name is written as Python binds it: the
+  that no code can import. Any other name is written as Python binds it: the
   fullwidth `Ｓｅｔｔｉｎｇｓ` becomes `Settings`, in the module and in the `validate`
-  command `init` prints. A name such as `int` or `Field` is a valid class name.
+  command `init` prints. Names only a field must avoid — such as `_Settings`,
+  `schema`, `model_x`, `int` or `Field` — are valid class names.
 
 - **The module is compiled before it is written.** The `.env` path in the class
   docstring is escaped, so a path holding `"""` or a backslash stays in the

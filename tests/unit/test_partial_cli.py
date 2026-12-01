@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1297,3 +1299,99 @@ def test_sync_pull_gives_no_warning_when_every_secret_file_is_protected(
 
     assert result.exit_code == 0, output
     assert "No Git Protection Applied" not in output
+
+
+def _symlink_or_skip_partial(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("symlinks on Windows")
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+def test_push_gitignores_symlinked_key_file_so_git_add_dry_run_skips_it(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """#1114: after push with a symlinked config/.env.keys, git add -A --dry-run omits it."""
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    shared = tmp_path / "shared"
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    shared.mkdir()
+    target_keys = shared / "prod.keys"
+    target_keys.write_text("# keys\n", encoding="utf-8")
+    _symlink_or_skip_partial(repo / "config" / ".env.keys", target_keys)
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "envdrift.toml").write_text(
+        "[partial_encryption]\n"
+        "enabled = true\n\n"
+        "[[partial_encryption.environments]]\n"
+        'name = "production"\n'
+        'clear_file = "config/.env.production.clear"\n'
+        'secret_file = "config/.env.production.secret"\n'
+        'combined_file = "config/.env.production"\n',
+        encoding="utf-8",
+    )
+    (repo / "config" / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
+    (repo / "config" / ".env.production.secret").write_text(
+        "#/---BEGIN DOTENV ENCRYPTED---/\n"
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\n'
+        "#/---END DOTENV ENCRYPTED---/\n"
+        'API_SECRET="encrypted:cipher"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(repo)
+
+    result = runner.invoke(app, ["push"])
+    output = " ".join(result.output.split())
+
+    assert result.exit_code == 0, output
+    assert (repo / "config" / ".env.keys").is_symlink()
+    dry_run = subprocess.run(
+        ["git", "-c", "core.excludesfile=/dev/null", "add", "-A", "--dry-run"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "config/.env.keys" not in dry_run.stdout, dry_run.stdout
+    assert "add 'config/.env.production'\n" not in dry_run.stdout, dry_run.stdout
+
+
+@pytest.mark.parametrize("which", ["keys", "combined"])
+@pytest.mark.parametrize("exposure", ["tracked", "reincluded"])
+def test_push_stops_when_symlinked_key_or_combined_file_is_exposed_in_git(
+    monkeypatch, tmp_path: Path, which: str, exposure: str
+) -> None:
+    """#1114: check the symlink's own path even when its target lies outside the repo."""
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    shared = tmp_path / "shared"
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    shared.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+    rel_name = ".env.keys" if which == "keys" else ".env.production"
+    ext_target = shared / f"external-{rel_name}"
+    ext_target.write_text("# external\n", encoding="utf-8")
+    _symlink_or_skip_partial(repo / "config" / rel_name, ext_target)
+
+    if exposure == "tracked":
+        subprocess.run(
+            ["git", "-c", "core.excludesfile=/dev/null", "add", "-f", f"config/{rel_name}"],
+            cwd=repo,
+            check=True,
+        )
+    else:
+        (repo / "config" / ".gitignore").write_text(f"!{rel_name}\n", encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    result, output, pushed = _push_recording(monkeypatch, [_combine_env("production", "config")])
+
+    assert result.exit_code == 1, output
+    assert f"git does not ignore config/{rel_name}" in output, output
+    assert pushed == []

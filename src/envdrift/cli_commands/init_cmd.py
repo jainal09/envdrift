@@ -113,8 +113,6 @@ def _needs_sanitizing(name: str) -> bool:
     annotation. Python NFKC-folds an identifier when it compiles it, so all but
     the identifier check look at the folded name: written bare, ``model_config``
     in fullwidth letters would bind ``model_config`` and fail the import (#1011).
-    It also checks a class name, so a name only a field must avoid is checked
-    by ``_resolve_field_name`` (#1082).
     """
     folded = _nfkc(name)
     return (
@@ -123,6 +121,11 @@ def _needs_sanitizing(name: str) -> bool:
         or keyword.iskeyword(folded)
         or _is_pydantic_reserved(folded)
     )
+
+
+def _is_valid_class_name(name: str) -> bool:
+    """True when Python can bind ``name`` in ``class <name>(BaseSettings):`` (#1095)."""
+    return name.isidentifier() and not keyword.iskeyword(_nfkc(name))
 
 
 def _identifier_text(name: str) -> str:
@@ -348,7 +351,7 @@ def generate_settings_module(
             rendered module does not compile. It is then never returned, so no
             caller writes it.
     """
-    if _needs_sanitizing(class_name):
+    if not _is_valid_class_name(class_name):
         raise ValueError(f"Invalid class name: {class_name!r} is not a valid Python identifier")
     # Python binds the NFKC fold of the name, so the module is written with it (#1085).
     class_name = _nfkc(class_name)

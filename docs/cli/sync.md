@@ -31,6 +31,10 @@ Pass CLI flags when you need to override those defaults or when using legacy `pa
 Profile filtering matches `pull` and `lock`: without `--profile`, only untagged mappings are synchronized. With `--profile NAME`, untagged mappings and
 the mappings tagged with that exact profile are synchronized.
 
+When a mapping's keys file is a symlink (for example to a shared keys file outside the
+service folder), `sync` writes the key to the file the link points to and keeps the
+symlink intact.
+
 ## Options
 
 ### `--config`, `-c`

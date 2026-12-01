@@ -11,6 +11,7 @@ import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from envdrift.integrations.dotenvx_keys import (
     assignment_line_pattern,
@@ -62,6 +63,15 @@ def _rewrite_key_lines(lines: list[str], key_name: str, value: str) -> tuple[lis
         else:
             rewritten.append(line)
     return rewritten, found
+
+
+class _KeyWrite(NamedTuple):
+    """Parameters for a single :meth:`EnvKeysFile.write_key` update."""
+
+    key_name: str
+    value: str
+    environment: str
+    expected: list[str] | None
 
 
 class EnvKeysFile:
@@ -131,49 +141,55 @@ class EnvKeysFile:
         read again right before that copy replaces it.
         """
         self.require_readable_value(key_name, value)
-        if self.path.exists():
-            self._rewrite_key(key_name, value, environment, expected)
+        edit = _KeyWrite(key_name, value, environment, expected)
+        target = self._target_path()
+        if target.exists():
+            self._rewrite_key(target, edit)
         else:
-            self._create_with_key(key_name, value, environment, expected)
+            self._create_with_key(target, edit)
 
-    def _rewrite_key(
-        self, key_name: str, value: str, environment: str, expected: list[str] | None
-    ) -> None:
-        """:meth:`write_key` for a keys file that is there: rewrite its ``key_name``."""
+    def _target_path(self) -> Path:
+        """The file :meth:`write_key` writes: the link's target when ``self.path`` is a symlink."""
+        if not self.path.is_symlink():
+            return self.path
+        with contextlib.suppress(FileNotFoundError):
+            self.path.stat()  # surface ELOOP before Path.resolve() (Python < 3.13 RuntimeError)
+        return self.path.resolve()
+
+    def _rewrite_key(self, target: Path, edit: _KeyWrite) -> None:
+        """:meth:`write_key` for a keys file that is there: rewrite its ``edit.key_name``."""
         # UTF-8 like dotenvx itself, regardless of the platform locale (#474).
-        raw = self.path.read_bytes()
+        raw = target.read_bytes()
         content = raw.decode("utf-8")
-        self._require_unchanged(key_name, content, expected)
-        new_lines, key_found = _rewrite_key_lines(content.splitlines(), key_name, value)
+        self._require_unchanged(edit.key_name, content, edit.expected)
+        new_lines, key_found = _rewrite_key_lines(content.splitlines(), edit.key_name, edit.value)
 
         if not key_found:
             # Add environment comment if not present
-            env_comment = f"# .env.{environment}"
+            env_comment = f"# .env.{edit.environment}"
             if env_comment not in content:
                 new_lines.append(env_comment)
-            new_lines.append(f"{key_name}={value}")
+            new_lines.append(f"{edit.key_name}={edit.value}")
 
         new_content = "\n".join(new_lines)
         if not new_content.endswith("\n"):
             new_content += "\n"
 
-        self._require_only_value(key_name, value, content, new_content)
-        if not replace_if_unchanged(self.path, raw, new_content):
-            raise self._changed_error(key_name)
+        self._require_only_value(edit.key_name, edit.value, content, new_content)
+        if not replace_if_unchanged(target, raw, new_content, max_permissions=0o640):
+            raise self._changed_error(edit.key_name)
 
-    def _create_with_key(
-        self, key_name: str, value: str, environment: str, expected: list[str] | None
-    ) -> None:
+    def _create_with_key(self, target: Path, edit: _KeyWrite) -> None:
         """:meth:`write_key` for a keys file that is not there yet: create it."""
-        self._require_unchanged(key_name, "", expected)
+        self._require_unchanged(edit.key_name, "", edit.expected)
         # Create new file with header. dotenvx leaves a blank line between
         # the header block and the first "# .env.<environment>" comment —
         # reproduce its layout byte-for-byte (#474).
-        content = f"{DOTENVX_HEADER}\n\n# .env.{environment}\n{key_name}={value}\n"
+        content = f"{DOTENVX_HEADER}\n\n# .env.{edit.environment}\n{edit.key_name}={edit.value}\n"
         try:
-            create_new_file(self.path, content)
+            create_new_file(target, content)
         except FileExistsError:
-            raise self._changed_error(key_name) from None
+            raise self._changed_error(edit.key_name) from None
 
     def _require_unchanged(self, key_name: str, content: str, expected: list[str] | None) -> None:
         """Refuse when ``content`` no longer holds the ``expected`` values of ``key_name``.
@@ -382,7 +398,13 @@ def _destination_mode(path: Path, permissions: int, max_permissions: int | None 
     return mode
 
 
-def replace_if_unchanged(path: Path, before: bytes, content: str) -> bool:
+def replace_if_unchanged(
+    path: Path,
+    before: bytes,
+    content: str,
+    *,
+    max_permissions: int | None = None,
+) -> bool:
     """Replace ``path`` with ``content`` whole, but only while it still holds ``before``.
 
     The new content is written to a temp file and synced first. Only then is
@@ -391,7 +413,7 @@ def replace_if_unchanged(path: Path, before: bytes, content: str) -> bool:
     not overwritten, except in the moment between that read and the rename.
     Returns False, with nothing written, when the file changed.
     """
-    mode = _destination_mode(path, 0o600)
+    mode = _destination_mode(path, 0o600, max_permissions)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".envdrift-tmp"
     )
