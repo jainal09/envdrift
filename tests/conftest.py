@@ -12,9 +12,18 @@ import pytest
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from envdrift.install_integrity import INSECURE_SKIP_ENV
-from envdrift.utils import deadline
-from envdrift.utils.git import GIT_LOCATION_VARIABLES
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Clear ``FORCE_COLOR`` before collection imports envdrift's module-level Rich consoles.
+
+    ``envdrift.output.rich`` and several CLI command modules construct ``Console(emoji=False)``
+    at import time; Rich detects and caches ``_color_system`` once inside ``Console.__init__``.
+    If ``FORCE_COLOR`` is still in ``os.environ`` during test collection, every cached console
+    emits ANSI escape codes for the rest of the process even after a fixture removes the
+    variable (#1117).
+    """
+    del config
+    os.environ.pop("FORCE_COLOR", None)
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +34,8 @@ def _no_inherited_git_location(monkeypatch):
     the git that a test runs in its temporary repository at the hook's repository or index, and
     the test would write there. Tests that exercise them set them explicitly via monkeypatch.
     """
+    from envdrift.utils.git import GIT_LOCATION_VARIABLES
+
     for name in GIT_LOCATION_VARIABLES:
         monkeypatch.delenv(name, raising=False)
 
@@ -59,6 +70,8 @@ def _tools_run_through_subprocess_run(request, monkeypatch):
     """
     if "integration" in request.keywords or "real_tool_runner" in request.keywords:
         return
+    from envdrift.utils import deadline
+
     monkeypatch.setattr(deadline, "_run", lambda args, **kwargs: subprocess.run(args, **kwargs))
 
 
@@ -71,6 +84,8 @@ def _no_ambient_insecure_skip_checksum(monkeypatch):
     exporting it would silently neuter every such regression test. Tests that
     exercise the escape hatch set the variable explicitly via monkeypatch.
     """
+    from envdrift.install_integrity import INSECURE_SKIP_ENV
+
     monkeypatch.delenv(INSECURE_SKIP_ENV, raising=False)
 
 
@@ -88,6 +103,21 @@ def _no_ambient_vault_settings(request, monkeypatch):
         return
     for name in ("VAULT_ADDR", "VAULT_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_force_color(request, monkeypatch):
+    """Never let a unit test inherit ``FORCE_COLOR`` from the shell (#1117).
+
+    CI and developer shells often export ``FORCE_COLOR=1``, which forces Rich and Typer to emit
+    ANSI style escapes into captured output (overriding ``NO_COLOR`` too) and breaks unit
+    assertions on plain CLI text. Tests that exercise ``FORCE_COLOR`` set it explicitly via
+    ``monkeypatch`` or ``CliRunner(..., env=...)``; integration tests have their own fixture in
+    ``tests/integration/conftest.py``.
+    """
+    if "integration" in request.keywords:
+        return
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
 
 
 @pytest.fixture(autouse=True)

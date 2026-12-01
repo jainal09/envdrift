@@ -79,6 +79,16 @@ class TestHookGitVariables:
         assert "GIT_OBJECT_DIRECTORY" in listed, listed
         assert set(kept) == configuration & set(listed)
 
+    @pytest.mark.xfail(
+        strict=False,
+        reason="without_git_location keeps GIT_INTERNAL_SUPER_PREFIX (see #1124)",
+    )
+    def test_without_git_location_drops_git_internal_super_prefix(self):
+        """Git < 2.40 counts GIT_INTERNAL_SUPER_PREFIX among --local-env-vars (#1124)."""
+        assert without_git_location({"GIT_INTERNAL_SUPER_PREFIX": "sub/", "PATH": "/bin"}) == {
+            "PATH": "/bin"
+        }
+
     @_needs_git
     def test_lookups_answer_for_another_repository_from_a_push_hook(
         self, tmp_path: Path, monkeypatch

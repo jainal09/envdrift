@@ -529,3 +529,132 @@ def test_create_backup_makes_no_copy_when_gitignore_cannot_be_updated(
         EnvKeysFile(keys_path).create_backup()
 
     assert sorted(path.name for path in tmp_path.iterdir()) == [".env.keys"]
+
+
+def _symlink_or_skip(link: Path, target_rel: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("symlinks on Windows")
+    try:
+        link.symlink_to(target_rel)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
+def test_write_key_writes_through_symlink_to_shared_keys_file(tmp_path: Path) -> None:
+    """#1113: a symlinked .env.keys stays a link and its target gets the new key."""
+    shared_dir = tmp_path / "shared"
+    repo_dir = tmp_path / "repo"
+    shared_dir.mkdir()
+    repo_dir.mkdir()
+    shared_keys = shared_dir / "prod.keys"
+    shared_keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=old\n", encoding="utf-8")
+    if os.name == "posix":
+        shared_keys.chmod(0o640)
+    link_path = repo_dir / ".env.keys"
+    rel_target = Path("..") / "shared" / "prod.keys"
+    _symlink_or_skip(link_path, rel_target)
+
+    EnvKeysFile(link_path).write_key(
+        "DOTENV_PRIVATE_KEY_PRODUCTION", "new", environment="production", expected=["old"]
+    )
+
+    assert link_path.is_symlink()
+    assert link_path.readlink() == rel_target
+    assert shared_keys.read_text(encoding="utf-8") == "DOTENV_PRIVATE_KEY_PRODUCTION=new\n"
+    assert EnvKeysFile(link_path).read_values("DOTENV_PRIVATE_KEY_PRODUCTION") == ["new"]
+    if os.name == "posix":
+        assert (shared_keys.stat().st_mode & 0o777) == 0o640
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.parametrize(
+    ("initial_mode", "expected_mode"),
+    [(0o666, 0o640), (0o644, 0o640), (0o606, 0o600), (0o640, 0o640), (0o600, 0o600)],
+)
+def test_write_key_tightens_permissive_symlink_target_mode(
+    tmp_path: Path, initial_mode: int, expected_mode: int
+) -> None:
+    """Writing through a symlink narrows world/group-writable target modes while keeping 0o640."""
+    shared_dir = tmp_path / "shared"
+    repo_dir = tmp_path / "repo"
+    shared_dir.mkdir()
+    repo_dir.mkdir()
+    shared_keys = shared_dir / "prod.keys"
+    shared_keys.write_text("# keys\n", encoding="utf-8")
+    shared_keys.chmod(initial_mode)
+    link_path = repo_dir / ".env.keys"
+    _symlink_or_skip(link_path, Path("..") / "shared" / "prod.keys")
+
+    EnvKeysFile(link_path).write_key(
+        "DOTENV_PRIVATE_KEY_PRODUCTION", "new", environment="production", expected=[]
+    )
+
+    assert link_path.is_symlink()
+    assert (shared_keys.stat().st_mode & 0o777) == expected_mode
+
+
+def test_write_key_compare_and_swap_tracks_symlink_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1113: replace_if_unchanged's compare-and-swap checks the symlink's target."""
+    shared_dir = tmp_path / "shared"
+    repo_dir = tmp_path / "repo"
+    shared_dir.mkdir()
+    repo_dir.mkdir()
+    shared_keys = (shared_dir / "prod.keys").resolve()
+    shared_keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=old\n", encoding="utf-8")
+    link_path = repo_dir / ".env.keys"
+    _symlink_or_skip(link_path, Path("..") / "shared" / "prod.keys")
+
+    theirs = "DOTENV_PRIVATE_KEY_PRODUCTION=old\nDOTENV_PRIVATE_KEY_STAGING=theirs\n"
+    real_read_bytes = Path.read_bytes
+    reads = 0
+
+    def other_writer_between_reads(self: Path) -> bytes:
+        nonlocal reads
+        data = real_read_bytes(self)
+        if self == shared_keys:
+            reads += 1
+            if reads == 1:
+                shared_keys.write_text(theirs, encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", other_writer_between_reads)
+
+    with pytest.raises(ValueError, match="changed while envdrift was working on it"):
+        EnvKeysFile(link_path).write_key("DOTENV_PRIVATE_KEY_PRODUCTION", "new", expected=["old"])
+
+    assert link_path.is_symlink()
+    assert real_read_bytes(shared_keys).decode("utf-8") == theirs
+
+
+def test_write_key_creates_missing_target_through_dangling_symlink(tmp_path: Path) -> None:
+    """#1113: a dangling symlink to a shared keys file stays a link when the target is created."""
+    shared_dir = tmp_path / "shared"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    shared_keys = shared_dir / "prod.keys"
+    link_path = repo_dir / ".env.keys"
+    rel_target = Path("..") / "shared" / "prod.keys"
+    _symlink_or_skip(link_path, rel_target)
+
+    EnvKeysFile(link_path).write_key(
+        "DOTENV_PRIVATE_KEY_PRODUCTION", "new", environment="production", expected=[]
+    )
+
+    assert link_path.is_symlink()
+    assert link_path.readlink() == rel_target
+    assert shared_keys.exists()
+    assert EnvKeysFile(link_path).read_values("DOTENV_PRIVATE_KEY_PRODUCTION") == ["new"]
+
+
+def test_write_key_surfaces_symlink_loop_as_oserror(tmp_path: Path) -> None:
+    """A self-referential symlink raises ELOOP instead of misreporting a concurrent edit."""
+    loop = tmp_path / ".env.keys"
+    _symlink_or_skip(loop, Path(".env.keys"))
+
+    with pytest.raises(OSError) as exc_info:
+        EnvKeysFile(loop).write_key("DOTENV_PRIVATE_KEY_PRODUCTION", "new")
+
+    assert exc_info.value.errno == errno.ELOOP
+    assert loop.is_symlink()
