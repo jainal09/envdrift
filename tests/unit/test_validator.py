@@ -818,6 +818,66 @@ NEW_FEATURE_FLAG=enabled
         assert result.valid is False
         assert "at least 5 characters" in " ".join(result.type_errors.values()), result.type_errors
 
+    @pytest.mark.parametrize(("encrypted_last", "valid"), [(True, False), (False, True)])
+    def test_a_shared_key_reads_the_value_of_the_field_declared_last(
+        self, tmp_path, monkeypatch, encrypted_last, valid
+    ):
+        """``label`` reads ``payload`` by alias, and ``payload`` reads ``APP_payload``.
+
+        pydantic-settings gives the shared ``payload`` input the value of the field declared
+        last. Declared after ``label``, the encrypted ``APP_payload`` is what both read, but the
+        check judged the plaintext ``relaxed`` and passed a file the app, given the decrypted
+        ``strict``, rejects. Declared first, the plaintext is what both read, as validate checks.
+        """
+
+        class LabelFirst(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            label: str = Field(alias="payload")
+            payload: str = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def strict_port(self):
+                if self.payload == "strict":
+                    _port_must_be_positive(self)
+                return self
+
+        class PayloadFirst(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_")
+
+            payload: str = ""
+            label: str = Field(alias="payload")
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def strict_port(self):
+                if self.payload == "strict":
+                    _port_must_be_positive(self)
+                return self
+
+        model = LabelFirst if encrypted_last else PayloadFirst
+        _without_env(monkeypatch, "payload", "APP_payload", "APP_PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("payload=relaxed\nAPP_payload=strict\nAPP_PORT=0\n")
+        if valid:
+            model(_env_file=decrypted)  # the app reads the plaintext, and accepts the file
+        else:
+            with pytest.raises(ValidationError, match="PORT must be positive"):
+                model(_env_file=decrypted)  # the app reads the decrypted value, and rejects it
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"payload=relaxed\nAPP_payload={_dotenvx_ciphertext(6)}\nAPP_PORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(model)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid
+        if valid:
+            assert MODEL_ERROR_KEY not in result.type_errors
+        else:
+            assert "read the encrypted label, payload" in result.type_errors[MODEL_ERROR_KEY]
+
     def test_an_encrypted_value_read_from_inside_json_does_not_pass_the_model_checks(
         self, tmp_path, monkeypatch
     ):

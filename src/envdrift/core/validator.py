@@ -322,9 +322,14 @@ def _collect_constraint_values(
     field left out is validated by its default, and an error about a default is
     not one about the file (``_record_constraint_errors``), or it gets a stand-in
     (``_stand_in_model``).
+
+    pydantic-settings writes each field's value under that key in the order the fields
+    are declared, so every field that reads a key gets the value of the last one bound to
+    it. When that is a ciphertext, a field whose own variable holds plaintext reads the
+    encrypted value too, and is skipped with it: its plaintext judged the check, and a
+    file passed whose decrypted value the app rejects.
     """
-    values: dict[str, Any] = {}
-    ciphertext_fields: dict[str, tuple[str, str]] = {}
+    bound: list[tuple[str, FieldMetadata, str, str]] = []
     for field_name, field_meta in schema.fields.items():
         binding = _bound_env_binding(
             field_meta,
@@ -332,13 +337,20 @@ def _collect_constraint_values(
             schema.case_sensitive,
             ignore_empty=schema.env_ignore_empty,
         )
-        if binding is None:
-            continue
-        binding_name, env_var = binding
-        model_input_key = binding_name if field_meta.alias is not None else field_name
-        value = env_var.value
-        if _is_ciphertext(value):
-            ciphertext_fields[field_name] = (model_input_key, value)
+        if binding is not None:
+            binding_name, env_var = binding
+            model_input_key = binding_name if field_meta.alias is not None else field_name
+            bound.append((field_name, field_meta, model_input_key, env_var.value))
+    read_by_key = {key: value for _, _, key, value in bound}
+    values: dict[str, Any] = {}
+    ciphertext_fields: dict[str, tuple[str, str]] = {}
+    for field_name, field_meta, model_input_key, value in bound:
+        read = read_by_key[model_input_key]
+        if _is_ciphertext(value) or _is_ciphertext(read):
+            ciphertext_fields[field_name] = (
+                model_input_key,
+                value if _is_ciphertext(value) else read,
+            )
             continue
         is_complex, allow_parse_failure = field_complexity(
             field_meta.field_type, field_meta.type_metadata
@@ -444,9 +456,10 @@ def _add_stand_ins(
 
     Fields that read one key share its stand-in, which names them all: each stand-in went
     there unless one was, in the order of a set, so the verdict changed from one run of
-    Python to the next. Never in place of a plaintext value another field reads by the same
-    key (one field's name, another's alias): the check then judged the stand-in, and passed
-    a file the app rejects. Returns the fields whose key now holds their stand-in.
+    Python to the next. Never in place of a plaintext value the key holds (one field's name,
+    another's alias): it is the value of the field declared last, which every field reading
+    the key gets (``_collect_constraint_values``), and a stand-in there passed a file the app
+    rejects. Returns the fields whose key now holds their stand-in.
     """
     readers: dict[str, list[str]] = {}
     for field_name in [name for name in ciphertext_fields if name in stand_ins]:

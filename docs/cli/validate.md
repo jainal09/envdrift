@@ -69,12 +69,14 @@ Type validation mirrors what the real app does at startup:
   the stand-in, which is no `str`, and goes the way it would for a value that is not text, as
   `isinstance(API_KEY, typing.Optional[str])` does on Python 3.11
   ([#1126](https://github.com/jainal09/envdrift/issues/1126)).
-  A stand-in never replaces a plaintext value that another field reads under the same name,
-  such as a field named `payload` and another field whose alias is `payload`: that value is
-  checked, against both fields. Encrypted values that fields read under one name share one
-  stand-in. When the validators raise anything other than a validation error with a
-  stand-in in place, or remove or replace a stand-in (an optional field then takes its
-  default), validation fails and says the checks did not finish or could not run. An
+  Fields that read one name, such as a field named `payload` and another field whose alias is
+  `payload`, all get the value of the field declared last, as pydantic-settings gives them.
+  A plaintext value there is checked, against every one of those fields. An encrypted value
+  there is what they all read, so they share one stand-in, and the plaintext an earlier field's
+  variable holds is not checked in its place. When the validators raise anything other than
+  a validation error with a stand-in in place, or remove or replace a stand-in (an optional
+  field then takes its default), validation fails and says the checks did not finish or
+  could not run. An
   encrypted value that its field reads from inside a JSON value (an `AliasPath` with more
   than one component, as the first alias choice that names the variable, in any case unless
   the schema is case-sensitive) gets no stand-in, since none reaches the field there, and
