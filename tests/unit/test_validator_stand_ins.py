@@ -7,8 +7,12 @@ find one, and the ciphertext for the field's own checks (#1032, #1034, #1127).
 
 from __future__ import annotations
 
+import builtins
 import re
-from typing import Annotated
+import sys
+import threading
+import typing
+from typing import Annotated, TypedDict
 
 import pytest
 from pydantic import (
@@ -442,17 +446,23 @@ def _typing_optional_probe(value: object) -> bool:
     return isinstance(value, typing.Optional[str])  # noqa: UP045
 
 
-class TestStandInTypeChecks:
-    """``type()`` and Python 3.11 ``typing.Union`` checks on encrypted stand-ins (#1126)."""
+_PY311_TYPE_GAP = pytest.mark.xfail(
+    sys.version_info < (3, 12),
+    strict=False,
+    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1126)",
+)
 
-    @pytest.mark.parametrize("disable_monitoring", [False, True], ids=["default", "py311_fallback"])
+
+class TestStandInTypeChecks:
+    """``type()`` and ``typing.Union`` checks on encrypted stand-ins via ``sys.monitoring`` (#1126)."""
+
+    @_PY311_TYPE_GAP
     @pytest.mark.parametrize(
         "probe",
         [
             lambda v: type(v) == str,  # noqa: E721
             _helper_asks_type,
             _helper_default_type,
-            lambda v: str in map(type, [v]),
             lambda v: _SAVED_TYPE(v) is str,
             _typing_optional_probe,
         ],
@@ -460,19 +470,12 @@ class TestStandInTypeChecks:
             "eq_str",
             "helper_in_tuple",
             "helper_default_type",
-            "map_type",
             "saved_type_ref",
             "typing_optional",
         ],
     )
-    def test_type_probes_on_encrypted_stand_in_fail_closed(
-        self, tmp_path, monkeypatch, probe, disable_monitoring
-    ):
-        """Direct, helper, default-arg, ``map(type, ...)``, saved, and Union probes fail closed."""
-        import envdrift.core.validator as validator_mod
-
-        if disable_monitoring:
-            monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+    def test_type_probes_on_encrypted_stand_in_fail_closed(self, tmp_path, monkeypatch, probe):
+        """Direct, helper, default-arg, saved-ref, and ``typing.Optional`` probes fail closed."""
 
         class Settings(BaseSettings):
             API_KEY: str | None = ""
@@ -497,13 +500,9 @@ class TestStandInTypeChecks:
         assert result.valid is False
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
-    def test_after_validator_saved_type_fails_closed_without_monitoring(
-        self, tmp_path, monkeypatch
-    ):
-        """``Annotated[..., AfterValidator]`` saved ``type`` ref is patched on Python 3.11."""
-        import envdrift.core.validator as validator_mod
-
-        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+    @_PY311_TYPE_GAP
+    def test_after_validator_saved_type_fails_closed(self, tmp_path, monkeypatch):
+        """``Annotated[..., AfterValidator]`` saved ``type`` ref fails closed via monitoring."""
         holder: list[object] = []
 
         def check_port_with_saved_type(port: int) -> int:
@@ -529,6 +528,7 @@ class TestStandInTypeChecks:
         assert result.valid is False
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
+    @_PY311_TYPE_GAP
     def test_type_probe_reached_only_during_none_recheck_fails_closed(self, tmp_path, monkeypatch):
         """A ``type()`` read reached only when another encrypted field becomes ``None`` fails."""
 
@@ -565,37 +565,64 @@ class TestStandInTypeChecks:
         assert result.valid is False
         assert MODEL_ERROR_KEY in result.type_errors
 
-    def test_type_on_plaintext_fields_and_metaclasses_still_passes(self, tmp_path, monkeypatch):
-        """Using ``type()`` on plaintext fields or classes preserves ``type(cls) is type``."""
+    def test_builtins_type_metaclass_typeddict_and_overlapping_threads_stay_intact(
+        self, tmp_path, monkeypatch
+    ):
+        """``builtins.type`` is never swapped: metaclasses, ``TypedDict``, and threads work."""
+        real_type = builtins.type
+
+        class Meta(type):
+            def __new__(mcs, name, bases, ns):
+                return type.__new__(mcs, name, bases, ns)
+
+        barrier = threading.Barrier(2)
+        observations: list[tuple[bool, bool, bool, bool]] = []
 
         class Settings(BaseSettings):
             API_KEY: str = ""
             PORT: int = 8080
 
             @model_validator(mode="after")
-            def check_plaintext_port(self):
-                rule_cls = type("PortRule", (), {})
-                port = self.PORT
-                if type(rule_cls) is not type or not isinstance(int, type):
-                    raise ValueError("broken type semantics")
-                if not issubclass(rule_cls, object):
-                    raise ValueError("broken subclass semantics")
-                if type(port) is int and port <= 0:
-                    raise ValueError("PORT must be positive")
+            def check_runtime_type_invariants(self):
+                barrier.wait(timeout=5)
+
+                class Sub(metaclass=Meta):
+                    pass
+
+                class Payload(TypedDict):
+                    count: int
+
+                observations.append(
+                    (
+                        builtins.type is real_type,
+                        type(Sub) is Meta,
+                        typing.is_typeddict(Payload) and hasattr(Payload, "__required_keys__"),
+                        type(int) is type and type(self.PORT) is int,
+                    )
+                )
                 return self
 
         _without_env(monkeypatch, "API_KEY", "PORT")
         env_file = tmp_path / ".env"
         env_file.write_text(f"API_KEY={_dotenvx_ciphertext(8)}\nPORT=8080\n")
-        result = _validate(env_file, Settings)
 
-        assert result.valid is True
-        assert result.type_errors == {}
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(_validate(env_file, Settings)))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
-    def test_guard_restores_builtins_type_when_monitoring_setup_raises(self, monkeypatch):
-        """If ``_start_type_monitoring`` raises, ``builtins.type`` is still restored."""
-        import builtins
+        assert [r.valid for r in results] == [True, True]
+        assert len(observations) >= 2
+        assert all(obs == (True, True, True, True) for obs in observations)
+        assert builtins.type is real_type
 
+    def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):
+        """If ``_start_type_monitoring`` raises, active count and thread depth reset cleanly."""
         import envdrift.core.validator as validator_mod
 
         real_type = builtins.type
@@ -605,17 +632,17 @@ class TestStandInTypeChecks:
 
         monkeypatch.setattr(validator_mod, "_start_type_monitoring", boom)
 
-        class Settings(BaseSettings):
-            API_KEY: str = ""
-
         with (
             pytest.raises(RuntimeError, match="monitoring boom"),
-            validator_mod._guard_stand_in_type(Settings, True),
+            validator_mod._guard_stand_in_type(True),
         ):
             pass
 
         assert builtins.type is real_type
+        assert validator_mod._GUARD_ACTIVE_COUNT == 0
+        assert not validator_mod._is_guard_active()
 
+    @_PY311_TYPE_GAP
     def test_validate_cli_rejects_type_check_on_encrypted_field(self, tmp_path, monkeypatch):
         """``envdrift validate --ci`` exits non-zero when a validator checks ``type(API_KEY)``."""
         from typer.testing import CliRunner

@@ -91,6 +91,10 @@ class EnvFile:
     # every accepted assignment too: safety checks must see a plaintext secret
     # that a later encrypted duplicate would otherwise hide (#583).
     assignments: list[EnvVar] = field(default_factory=list)
+    # Bindings python-dotenv parsed that sit inside a dotenvx multiline span:
+    # excluded from dotenvx variable counts, but still checked for plaintext
+    # secrets because python-dotenv loads them (#1104).
+    continuation_vars: list[EnvVar] = field(default_factory=list)
     comments: list[str] = field(default_factory=list)
     # Starting line numbers for non-comment content the selected parser mode
     # could not turn into a dotenv binding. Keep diagnostics as data: callers

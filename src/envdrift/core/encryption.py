@@ -166,6 +166,7 @@ def without_continuation_lines(env_file: EnvFile, text: str) -> EnvFile:
         return env_file
     starts, inside = _continuation_line_numbers(body, spans)
     source = env_file.assignments or list(env_file.variables.values())
+    dropped = [var for var in source if var.line_number in inside]
     repairs = multiline_assignments(body)
     kept = _apply_multiline_repairs(
         [var for var in source if var.line_number not in inside],
@@ -176,6 +177,7 @@ def without_continuation_lines(env_file: EnvFile, text: str) -> EnvFile:
         env_file,
         variables={var.name: var for var in kept},
         assignments=kept if (env_file.assignments or repairs) else [],
+        continuation_vars=dropped,
     )
 
 
@@ -190,7 +192,11 @@ class _SchemaSensitiveNames:
 
     def __init__(self, schema: SchemaMetadata | None) -> None:
         # The validator imports this module, so its binding helpers are imported here.
-        from envdrift.core.validator import _field_lookup_keys, _normalize_env_name
+        from envdrift.core.validator import (
+            _field_lookup_keys,
+            _normalize_env_name,
+            _sensitive_nested_prefixes,
+        )
 
         case_sensitive = schema.case_sensitive if schema else False
         self._lookup_key = partial(_normalize_env_name, case_sensitive=case_sensitive)
@@ -201,11 +207,17 @@ class _SchemaSensitiveNames:
             if field_meta.sensitive
             for key in _field_lookup_keys(field_meta, case_sensitive)
         }
+        self._nested_prefixes = _sensitive_nested_prefixes(schema) if schema else ()
 
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str):
             return False
-        return name in self._field_names or self._lookup_key(name) in self._env_names
+        norm = self._lookup_key(name)
+        return (
+            name in self._field_names
+            or norm in self._env_names
+            or (bool(self._nested_prefixes) and norm.startswith(self._nested_prefixes))
+        )
 
 
 def _schema_sensitive_names(schema: SchemaMetadata | None) -> Container[str]:
@@ -388,23 +400,9 @@ class EncryptionDetector:
                 report.empty_vars.add(var_name)
             else:
                 report.plaintext_vars.add(var_name)
+                self._flag_plaintext_secret(report, var_name, env_var.value, schema_sensitive)
 
-                # Check if this plaintext value looks like a secret
-                is_suspicious = self.is_value_suspicious(env_var.value)
-                is_name_sensitive = self.is_name_sensitive(var_name)
-                is_schema_sensitive = var_name in schema_sensitive
-
-                if is_suspicious or is_name_sensitive or is_schema_sensitive:
-                    report.plaintext_secrets.add(var_name)
-
-                    if is_schema_sensitive:
-                        report.warnings.append(
-                            f"'{var_name}' is marked sensitive in schema but has plaintext value"
-                        )
-                    elif is_suspicious:
-                        report.warnings.append(f"'{var_name}' has a value that looks like a secret")
-                    elif is_name_sensitive:
-                        report.warnings.append(f"'{var_name}' has a name suggesting sensitive data")
+        self._flag_continuation_secrets(report, env_file.continuation_vars, schema_sensitive)
 
         # Determine if fully encrypted
         non_empty_vars = report.encrypted_vars | report.plaintext_vars
@@ -418,6 +416,46 @@ class EncryptionDetector:
             report.detected_backend = next(iter(detected_backends))
 
         return report
+
+    def _flag_plaintext_secret(
+        self,
+        report: EncryptionReport,
+        var_name: str,
+        value: str,
+        schema_sensitive: Container[str],
+    ) -> None:
+        """Record ``var_name`` in ``plaintext_secrets`` and ``warnings`` when secret-like."""
+        is_suspicious = self.is_value_suspicious(value)
+        is_name_sensitive = self.is_name_sensitive(var_name)
+        is_schema_sensitive = var_name in schema_sensitive
+        if not (is_suspicious or is_name_sensitive or is_schema_sensitive):
+            return
+        already_flagged = var_name in report.plaintext_secrets
+        report.plaintext_secrets.add(var_name)
+        if already_flagged:
+            return
+        if is_schema_sensitive:
+            report.warnings.append(
+                f"'{var_name}' is marked sensitive in schema but has plaintext value"
+            )
+        elif is_suspicious:
+            report.warnings.append(f"'{var_name}' has a value that looks like a secret")
+        elif is_name_sensitive:
+            report.warnings.append(f"'{var_name}' has a name suggesting sensitive data")
+
+    def _flag_continuation_secrets(
+        self,
+        report: EncryptionReport,
+        continuation_vars: list[EnvVar],
+        schema_sensitive: Container[str],
+    ) -> None:
+        """Flag plaintext secrets on dropped continuation bindings without altering counts."""
+        for env_var in continuation_vars:
+            var_name = env_var.name
+            if is_dotenvx_public_key_var(var_name) or _is_sops_metadata_key(var_name):
+                continue
+            if env_var.encryption_status == EncryptionStatus.PLAINTEXT:
+                self._flag_plaintext_secret(report, var_name, env_var.value, schema_sensitive)
 
     def add_colon_assignments(
         self, report: EncryptionReport, text: str, schema: SchemaMetadata | None = None

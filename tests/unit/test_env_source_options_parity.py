@@ -7,8 +7,14 @@ from typing import Annotated
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, ForceDecode, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import TypeAliasType
+
+try:
+    from pydantic_settings import ForceDecode, NoDecode
+except ImportError:
+    ForceDecode = None  # type: ignore[assignment]
+    NoDecode = None  # type: ignore[assignment]
 
 from envdrift.core.diff import DiffEngine
 from envdrift.core.parser import EnvParser
@@ -16,7 +22,10 @@ from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
 from tests.validator_helpers import _dotenvx_ciphertext
 
-CsvInts = TypeAliasType("CsvInts", Annotated[list[int], NoDecode])
+_NEEDS_DECODE_ANNOTATIONS = pytest.mark.skipif(
+    NoDecode is None or ForceDecode is None,
+    reason="NoDecode/ForceDecode require pydantic-settings>=2.7",
+)
 
 
 def _real_app_starts(settings_cls: type[BaseSettings], env_path: Path) -> bool:
@@ -321,7 +330,11 @@ class TestNestedDelimiterParity:
 class TestDecodeAndBindingOptionsParity:
     """#953 & #1128: NoDecode, ForceDecode, env_parse_none_str, bindings, and pre-type crashes."""
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_no_decode_force_decode_and_type_alias_parity(self, monkeypatch, tmp_path):
+        assert NoDecode is not None
+        CsvInts = TypeAliasType("CsvInts", Annotated[list[int], NoDecode])  # noqa: N806
+
         class CsvSettings(BaseSettings):
             numbers: CsvInts
 
@@ -343,6 +356,7 @@ class TestDecodeAndBindingOptionsParity:
         diff_res = _diff(tmp_path, "NUMBERS=1,2,3\n", "NUMBERS=[1,2,3]\n", CsvSettings)
         assert diff_res.changed_count == 1
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_enable_decoding_false_and_force_decode(self, monkeypatch, tmp_path):
         class DisabledDecodeSettings(BaseSettings):
             model_config = SettingsConfigDict(enable_decoding=False)
@@ -472,6 +486,7 @@ class TestDecodeAndBindingOptionsParity:
         assert "database_url" in by_alias.missing_required
         assert by_alias.extra_vars == {"DB_URL"}
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_cli_validate_ci_end_to_end_on_issue_953_cases(self, monkeypatch, tmp_path):
         from typer.testing import CliRunner
 
@@ -528,3 +543,220 @@ class TestDecodeAndBindingOptionsParity:
         )
         assert bad.exit_code == 1, " ".join(bad.output.split())
         assert "api_url" in " ".join(bad.output.split())
+
+    def test_alias_prefix_target_with_extra_ignore_binds_prefixed_fallback_vars(
+        self, monkeypatch, tmp_path
+    ):
+        """Item 3d ([59]): ``env_prefix_target='alias'`` + ``extra!='forbid'`` strips prefix."""
+        from envdrift.core.encryption import EncryptionDetector
+
+        class AliasTargetIgnoreSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                extra="ignore",
+            )
+            port: int
+            upstream: str = Field(default="", json_schema_extra={"sensitive": True})
+
+        for var in ("PORT", "APP_PORT", "UPSTREAM", "APP_UPSTREAM"):
+            monkeypatch.delenv(var, raising=False)
+
+        bad_res, real_bad = _validate(
+            monkeypatch,
+            tmp_path,
+            AliasTargetIgnoreSettings,
+            "APP_PORT=abc\nAPP_UPSTREAM=plain_endpoint\n",
+        )
+        assert real_bad is False
+        assert bad_res.valid is False
+        assert "port" in bad_res.type_errors
+
+        good_res, real_good = _validate(
+            monkeypatch,
+            tmp_path,
+            AliasTargetIgnoreSettings,
+            "APP_PORT=8080\n",
+        )
+        assert real_good is True
+        assert good_res.valid is True, good_res.type_errors
+
+        schema = SchemaLoader().extract_metadata(AliasTargetIgnoreSettings)
+        env_parsed = EnvParser().parse_string("APP_PORT=8080\nAPP_UPSTREAM=plain_endpoint\n")
+        val_enc = Validator().validate(env_parsed, schema, check_encryption=True)
+        assert "upstream" in val_enc.unencrypted_secrets
+        enc_report = EncryptionDetector().analyze(env_parsed, schema)
+        assert "APP_UPSTREAM" in enc_report.plaintext_secrets
+
+        diff_res = _diff(
+            tmp_path,
+            "APP_UPSTREAM=https://old.internal\n",
+            "APP_UPSTREAM=https://new.internal\n",
+            AliasTargetIgnoreSettings,
+        )
+        assert diff_res.differences[0].is_sensitive is True
+        assert diff_res.differences[0].value1 == "********"
+        assert diff_res.differences[0].value2 == "********"
+
+    def test_sensitive_nested_complex_field_across_encrypt_diff_and_validate(
+        self, monkeypatch, tmp_path
+    ):
+        """Item 7: exploded nested vars of a ``sensitive=True`` complex field stay sensitive."""
+        from pydantic import BaseModel
+
+        from envdrift.core.encryption import EncryptionDetector
+
+        class UpstreamModel(BaseModel):
+            endpoint: str
+
+        class SensitiveNestedSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            upstream: UpstreamModel = Field(json_schema_extra={"sensitive": True})
+
+        monkeypatch.delenv("UPSTREAM__ENDPOINT", raising=False)
+        schema = SchemaLoader().extract_metadata(SensitiveNestedSettings)
+        env_parsed = EnvParser().parse_string("UPSTREAM__ENDPOINT=https://secret.internal\n")
+
+        enc_report = EncryptionDetector().analyze(env_parsed, schema)
+        assert "UPSTREAM__ENDPOINT" in enc_report.plaintext_secrets
+
+        val_res = Validator().validate(env_parsed, schema)
+        assert val_res.valid is True
+        assert "upstream" in val_res.unencrypted_secrets
+        assert not any("not marked sensitive" in w for w in val_res.warnings)
+
+        diff_res = _diff(
+            tmp_path,
+            "UPSTREAM__ENDPOINT=https://old.internal\n",
+            "UPSTREAM__ENDPOINT=https://new.internal\n",
+            SensitiveNestedSettings,
+        )
+        assert diff_res.differences[0].is_sensitive is True
+        assert diff_res.differences[0].value2 == "********"
+
+    def test_mixed_case_nested_delimiter_is_not_lowercased(self, monkeypatch, tmp_path):
+        """Item 9 ([62]): ``env_nested_delimiter='_X_'`` matches pydantic-settings verbatim."""
+        from pydantic import BaseModel
+
+        class DbModel(BaseModel):
+            url: str
+
+        class MixedDelimSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="_X_")
+            database: DbModel
+
+        monkeypatch.delenv("DATABASE_X_URL", raising=False)
+        res, real_ok = _validate(
+            monkeypatch, tmp_path, MixedDelimSettings, "DATABASE_X_URL=postgres://localhost/db\n"
+        )
+        assert real_ok is False
+        assert res.valid is False
+        assert "database" in res.missing_required
+
+    def test_nested_model_post_init_and_field_validator_with_info_fail_closed_on_ciphertext(
+        self, monkeypatch, tmp_path
+    ):
+        """Item 10 + cubic [37]: nested ``model_post_init`` and ``info`` validator fail closed."""
+        from pydantic import BaseModel
+
+        cipher = "encrypted:BD" + "1" * 32
+
+        class PostInitSub(BaseModel):
+            secret: str
+            port: int = 0
+
+            def model_post_init(self, __context) -> None:
+                if self.secret and self.port <= 0:
+                    raise ValueError("port must be positive when secret is set")
+
+        class PostInitSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            database: PostInitSub
+
+        class InfoValidatorSub(BaseModel):
+            secret: str
+            port: int = 0
+
+            @field_validator("port", mode="after")
+            @classmethod
+            def check_port_with_secret(cls, v: int, info) -> int:
+                if info.data.get("secret") and v <= 0:
+                    raise ValueError("port must be positive")
+                return v
+
+        class InfoValidatorSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            database: InfoValidatorSub
+
+        for cls in (PostInitSettings, InfoValidatorSettings):
+            schema = SchemaLoader().extract_metadata(cls)
+            assert schema.has_own_checks is True
+            env = EnvParser().parse_string(f'DATABASE__SECRET="{cipher}"\nDATABASE__PORT=0\n')
+            res = Validator().validate(env, schema, check_encryption=False)
+            assert res.valid is False
+            assert "database" in res.type_errors
+
+    def test_env_nested_max_split_zero_and_missing_alias_path_deduplication(
+        self, monkeypatch, tmp_path
+    ):
+        """Items 14 & 15: ``env_nested_max_split=0`` splits fully; missing AliasPath once."""
+        from pydantic import AliasPath, BaseModel
+
+        cipher = "encrypted:BD" + "2" * 32
+
+        class DeepSub(BaseModel):
+            b: dict[str, int]
+
+        class ZeroMaxSplitSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__", env_nested_max_split=0)
+            a: DeepSub
+
+        schema_zero = SchemaLoader().extract_metadata(ZeroMaxSplitSettings)
+        res_zero = Validator().validate(
+            EnvParser().parse_string(f'A__B__C="{cipher}"\n'),
+            schema_zero,
+            check_encryption=False,
+        )
+        assert res_zero.valid is True, res_zero.type_errors
+
+        class AliasPathSettings(BaseSettings):
+            token: str = Field(validation_alias=AliasPath("auth", "token"))
+
+        schema_ap = SchemaLoader().extract_metadata(AliasPathSettings)
+        res_missing = Validator().validate(EnvParser().parse_string(""), schema_ap)
+        assert res_missing.valid is False
+        assert "token" in res_missing.missing_required
+        assert "token" not in res_missing.type_errors
+
+        res_empty_parent = Validator().validate(EnvParser().parse_string("AUTH={}\n"), schema_ap)
+        assert res_empty_parent.valid is False
+        assert "token" not in res_empty_parent.missing_required
+        assert "token" in res_empty_parent.type_errors
+
+    def test_pydantic_settings_private_helpers_canary_and_fallback(self, monkeypatch, tmp_path):
+        """Item 5: verify ``DotEnvSettingsSource`` contract and older-2.x fallback paths."""
+        from pydantic_settings import DotEnvSettingsSource
+
+        import envdrift.core.validator as validator_mod
+
+        assert callable(getattr(DotEnvSettingsSource, "get_field_value", None))
+        assert callable(getattr(DotEnvSettingsSource, "prepare_field_value", None))
+
+        monkeypatch.setattr(validator_mod, "_parse_env_vars", None)
+
+        class FallbackSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_nested_delimiter="__",
+                env_parse_none_str="NULL",
+                env_ignore_empty=True,
+            )
+            db: dict[str, str | None]
+
+        res, real_ok = _validate(
+            monkeypatch,
+            tmp_path,
+            FallbackSettings,
+            "DB__HOST=localhost\nDB__OPTIONAL=NULL\nDB__EMPTY=\n",
+        )
+        assert real_ok is True
+        assert res.valid is True, res.type_errors

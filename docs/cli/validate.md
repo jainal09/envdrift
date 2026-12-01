@@ -33,11 +33,13 @@ Type validation mirrors what the real app does at startup:
   `alias="TOK"`) while plain field names stay unprefixed; with `"all"`, both take it. If
   several choices are present, the first declared choice supplies the value; every choice
   is still recognized as a schema variable and, for sensitive fields, as sensitive.
-  `case_sensitive=True` requires each binding's casing to match exactly.
-  `populate_by_name=True` and `validate_by_name=True` also accept the field's own name
-  alongside an alias, and `validate_by_alias=False` binds only the field's name. Undeclared
-  empty variables (`LEGACY_FLAG=`) are ignored as extras even under `extra="forbid"`,
-  matching `DotEnvSettingsSource`.
+  `case_sensitive=True` requires each binding's casing to match exactly. Under
+  `env_prefix_target="alias"` when `extra` is not `"forbid"`, `DotEnvSettingsSource` also
+  passes unconsumed prefixed variables through with `env_prefix` stripped (`MYAPP_PORT`
+  for `port`). `populate_by_name=True` and `validate_by_name=True` also accept the field's
+  own name alongside an alias, and `validate_by_alias=False` binds only the field's name.
+  Undeclared empty variables (`LEGACY_FLAG=`) are ignored as extras even under
+  `extra="forbid"`, matching `DotEnvSettingsSource`.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
@@ -97,10 +99,13 @@ Type validation mirrors what the real app does at startup:
   Whether a value is true is a read too: `FLAG=false` decrypts as false, dotenvx encrypts an
   empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
   model that requires `API_KEY` to be true fails `validate` while the key is encrypted:
-  validate the decrypted file to check it.   A value's type is a read too: `isinstance(API_KEY, str)`, `case str():`,
-  `type(API_KEY) is str`, and `isinstance(API_KEY, typing.Optional[str])` (including on
-  Python 3.11) all fail validation, saying they read `API_KEY`. Calling `type()` on
-  plaintext fields or unrelated classes continues to work normally.
+  validate the decrypted file to check it. A value's type is a read too:
+  `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read
+  `API_KEY`, and on Python 3.12 and later `type(API_KEY)` and
+  `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; Python
+  3.11 has no `sys.monitoring`, so exact `type()` and `typing.Union` checks remain an
+  undetected gap there). Calling `type()` on plaintext fields or unrelated classes
+  continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
   A plaintext value there is checked against every one of those fields, by the validators of

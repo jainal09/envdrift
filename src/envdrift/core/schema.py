@@ -37,6 +37,8 @@ class _EnvBindingConfig:
     validate_by_name: bool = False
     enable_decoding: bool = True
     parse_none_str: str | None = None
+    extra_policy: str = "ignore"
+    field_names: frozenset[str] = frozenset()
 
 
 def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
@@ -91,6 +93,68 @@ def _raw_alias_names(field_info: FieldInfo) -> tuple[str, ...]:
         for choice in _alias_choices(field_info)
         if (name := _alias_binding_name(choice)) is not None
     )
+
+
+def _string_alias_inputs(field_info: FieldInfo, binding_cfg: _EnvBindingConfig) -> list[str]:
+    """Return plain string validation aliases accepted as model input keys."""
+    if not binding_cfg.validate_by_alias:
+        return []
+    return [choice for choice in _alias_choices(field_info) if isinstance(choice, str)]
+
+
+def _fallback_candidates_for_key(
+    key: str,
+    env_prefix: str,
+    norm_prefix: str,
+    extra_allowed: bool,
+    binding_cfg: _EnvBindingConfig,
+) -> list[tuple[str, str]]:
+    """Candidate ``(env_name, input_key)`` pairs for one model input ``key``."""
+    cs = binding_cfg.case_sensitive
+    if not cs and key != key.lower():
+        return []
+    out: list[tuple[str, str]] = []
+    if extra_allowed:
+        prefixed = f"{env_prefix}{key}"
+        if _read_as(prefixed, cs) not in binding_cfg.field_names:
+            out.append((prefixed, key))
+    norm_key = _read_as(key, cs)
+    if norm_key not in binding_cfg.field_names and not (
+        extra_allowed and norm_key.startswith(norm_prefix)
+    ):
+        out.append((key, key))
+    return out
+
+
+def _dotenv_fallback_bindings(
+    field_name: str,
+    field_info: FieldInfo,
+    primary_bindings: tuple[str, ...],
+    binding_cfg: _EnvBindingConfig,
+) -> tuple[tuple[str, str], ...]:
+    """Extra ``(env_name, input_key)`` pairs ``DotEnvSettingsSource.__call__`` passes through."""
+    raw_prefix = binding_cfg.raw_env_prefix
+    env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
+    if not env_prefix:
+        return ()
+    cs = binding_cfg.case_sensitive
+    norm_prefix = _read_as(env_prefix, cs)
+    seen = {_read_as(name, cs) for name in primary_bindings}
+    raw_aliases = _raw_alias_names(field_info) if binding_cfg.validate_by_alias else ()
+    input_keys = _string_alias_inputs(field_info, binding_cfg)
+    if not raw_aliases or binding_cfg.validate_by_name:
+        input_keys.append(field_name)
+    extra_allowed = binding_cfg.extra_policy != "forbid"
+    pairs: list[tuple[str, str]] = []
+    for key in input_keys:
+        for cand, input_key in _fallback_candidates_for_key(
+            key, env_prefix, norm_prefix, extra_allowed, binding_cfg
+        ):
+            norm_cand = _read_as(cand, cs)
+            if norm_cand not in seen:
+                seen.add(norm_cand)
+                pairs.append((cand, input_key))
+    return tuple(pairs)
 
 
 def _effective_env_binding(
@@ -207,6 +271,10 @@ class FieldMetadata:
     # env-source complexity/coercion decision needs it: a ``Json`` marker makes
     # the field non-complex, so the raw string must pass through untouched.
     type_metadata: tuple[Any, ...] = ()
+    # Non-empty ``.env`` bindings ``DotEnvSettingsSource.__call__`` forwards via
+    # its unconsumed-extras fallback (e.g. ``env_prefix``-stripped names under
+    # ``env_prefix_target="alias"`` when ``extra != "forbid"``).
+    dotenv_fallback_bindings: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_optional(self) -> bool:
@@ -240,10 +308,13 @@ def _field_type_metadata(field_info: FieldInfo) -> tuple[Any, ...]:
 
 
 def _field_needs_validation(
-    annotation: Any, type_metadata: tuple[Any, ...], nested_names: tuple[str, ...]
+    annotation: Any,
+    type_metadata: tuple[Any, ...],
+    nested_names: tuple[str, ...],
+    fallback_bindings: tuple[tuple[str, str], ...] = (),
 ) -> bool:
     """Whether a field carries metadata, nested aliases, or a non-plain scalar type."""
-    if type_metadata or nested_names:
+    if type_metadata or nested_names or fallback_bindings:
         return True
     return annotation not in _PLAIN_SCALARS
 
@@ -259,9 +330,14 @@ def _extract_field_metadata(
     field_alias, binding_names, input_keys = _effective_env_binding(
         field_name, field_info, binding_cfg
     )
+    fallback_bindings = _dotenv_fallback_bindings(
+        field_name, field_info, binding_names, binding_cfg
+    )
     nested_names = _nested_binding_names(field_name, field_info, binding_cfg)
     type_metadata = _field_type_metadata(field_info)
-    has_constraints = _field_needs_validation(annotation, type_metadata, nested_names)
+    has_constraints = _field_needs_validation(
+        annotation, type_metadata, nested_names, fallback_bindings
+    )
     return (
         FieldMetadata(
             name=field_name,
@@ -277,6 +353,7 @@ def _extract_field_metadata(
             input_keys=input_keys,
             nested_binding_names=nested_names,
             type_metadata=type_metadata,
+            dotenv_fallback_bindings=fallback_bindings,
         ),
         has_constraints,
     )
@@ -683,6 +760,7 @@ def _extract_model_config(
     parse_none_str = raw_none_str if isinstance(raw_none_str, str) else None
     enable_decoding = _config_value(model_config, "enable_decoding", True) is not False
     case_sensitive = bool(_config_value(model_config, "case_sensitive", False))
+    extra_policy = _config_value(model_config, "extra", None) or "ignore"
     validate_by_alias, validate_by_name = _allows_field_name_binding(model_config)
     binding_cfg = _EnvBindingConfig(
         raw_env_prefix=_config_value(model_config, "env_prefix", ""),
@@ -692,11 +770,13 @@ def _extract_model_config(
         validate_by_name=validate_by_name,
         enable_decoding=enable_decoding,
         parse_none_str=parse_none_str,
+        extra_policy=extra_policy,
+        field_names=frozenset(settings_cls.model_fields),
     )
     schema = SchemaMetadata(
         class_name=settings_cls.__name__,
         module_path=settings_cls.__module__,
-        extra_policy=_config_value(model_config, "extra", None) or "ignore",
+        extra_policy=extra_policy,
         model_class=settings_cls,
         env_ignore_empty=bool(_config_value(model_config, "env_ignore_empty", False)),
         case_sensitive=case_sensitive,

@@ -498,3 +498,66 @@ class TestLockCheckSyncKeysDryRun:
         assert "Values match - no update needed" in out
         assert "Check complete! All files are already encrypted." in out
         assert keys_file.read_bytes() == before
+
+    @pytest.mark.parametrize("flag", ["--check", "--force"])
+    def test_relabel_fails_closed_before_writing_when_candidate_key_cannot_decrypt(
+        self, lock_project, monkeypatch: pytest.MonkeyPatch, flag: str
+    ) -> None:
+        """``lock`` and ``lock --check`` verify relabel key decryption before planning/writing."""
+        staging_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={staging_key}"}))
+        env_file = svc / ".env.production"
+        env_file.write_text(
+            f'DOTENV_PUBLIC_KEY_STAGING="{public_key_for(staging_key)}"\n'
+            "API_TOKEN=encrypted:foreign_ciphertext\n",
+            encoding="utf-8",
+        )
+        keys_file = svc / ".env.keys"
+        keys_file.write_text(f"DOTENV_PRIVATE_KEY_STAGING={staging_key}\n", encoding="utf-8")
+        env_before = env_file.read_bytes()
+        keys_before = keys_file.read_bytes()
+        DotenvxStandIn(returncode=1, stderr="DECRYPTION_FAILED").install(monkeypatch)
+
+        result = runner.invoke(app, ["lock", flag])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "DOTENV_PRIVATE_KEY_STAGING" in out
+        assert "cannot decrypt every value in it" in out
+        assert "would re-key" not in out
+        assert "key re-labeled" not in out
+        assert env_file.read_bytes() == env_before
+        assert keys_file.read_bytes() == keys_before
+
+    def test_lock_decryption_timeout_reports_could_not_check_instead_of_wrong_key(
+        self, lock_project, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``TimeoutExpired`` wrapped in ``DotenvxError`` says the check could not run."""
+        import subprocess
+
+        from envdrift.integrations.dotenvx import DotenvxError, DotenvxWrapper
+
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}))
+        (svc / ".env.production").write_text(
+            f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(vault_key)}"\n'
+            "API_TOKEN=encrypted:abc\n",
+            encoding="utf-8",
+        )
+        (svc / ".env.keys").write_text(f"{KEY_NAME}={vault_key}\n", encoding="utf-8")
+
+        def timeout_check(*_args, **_kwargs):
+            err = DotenvxError("dotenvx decryption timed out after 60s")
+            err.__cause__ = subprocess.TimeoutExpired(cmd=["dotenvx"], timeout=60)
+            raise err
+
+        DotenvxStandIn().install(monkeypatch)
+        monkeypatch.setattr(DotenvxWrapper, "check_decryption", timeout_check)
+
+        result = runner.invoke(app, ["lock", "--check"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "could not check that DOTENV_PRIVATE_KEY_PRODUCTION" in out
+        assert "Fix that, then lock again" in out
+        assert "Replace each value it cannot decrypt" not in out

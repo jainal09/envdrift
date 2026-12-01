@@ -351,16 +351,32 @@ def _handle_lock_provider_mismatch(
     return True
 
 
+def _relabel_candidate_key(
+    file: _LockFile, preview: Any, state: _LockState
+) -> tuple[str | None, bool]:
+    """Return ``(key_value, failed)`` for a planned relabel outcome."""
+    if preview.key_value is not None:
+        return preview.key_value, False
+    if not preview.old_name:
+        return None, False
+    keys_text, ok = _read_keys_text(file, state)
+    if not ok:
+        return None, True
+    return _usable_held_key(keys_text, preview.old_name), False
+
+
 def _handle_dotenvx_relabel(
     file: _LockFile,
+    content: str,
     context: _LockEncryptContext,
     state: _LockState,
 ) -> bool:
     """Give the key of an encrypted file the name its mapping expects.
 
     Re-labels the same key instead of re-encrypting (see
-    :mod:`envdrift.cli_commands.sync_lock_relabel`), and reports success only
-    once the expected key and header are confirmed on disk.
+    :mod:`envdrift.cli_commands.sync_lock_relabel`), verifying that the candidate
+    key decrypts every ciphertext in the file before planning or writing, and
+    reports success only once the expected key and header are confirmed on disk.
     """
     from envdrift.encryption import EncryptionProvider
 
@@ -368,31 +384,41 @@ def _handle_dotenvx_relabel(
     if context.encryption.provider != EncryptionProvider.DOTENVX or file.vault_key is not None:
         return False
     expected = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
-    outcome = context.runtime.relabel_key(
-        file.env_file, file.keys_file, expected, apply=not context.request.check_only
-    )
-    if outcome.action == "none":
+    preview = context.runtime.relabel_key(file.env_file, file.keys_file, expected, apply=False)
+    if preview.action == "none":
         return False
-    if outcome.action == "no_key":
+    if preview.action == "no_key":
         _print_line(
-            "  [yellow]![/yellow] {} [yellow]- warning: {}[/yellow]", file.env_file, outcome.message
+            "  [yellow]![/yellow] {} [yellow]- warning: {}[/yellow]", file.env_file, preview.message
         )
-        state.warnings.append(f"{file.env_file}: {outcome.message}")
+        state.warnings.append(f"{file.env_file}: {preview.message}")
         return False
-    if outcome.action == "failed":
-        _record_lock_key_error(file.env_file, f"cannot re-label its key: {outcome.message}", state)
+    if preview.action == "failed":
+        _record_lock_key_error(file.env_file, f"cannot re-label its key: {preview.message}", state)
         return True
-    if outcome.action == "planned":
+    candidate_key, failed = _relabel_candidate_key(file, preview, state)
+    if failed or (
+        candidate_key is not None
+        and _key_cannot_decrypt(
+            file, candidate_key, content, state, key_name_override=preview.old_name
+        )
+    ):
+        return True
+    if context.request.check_only:
         _print_line(
             "  [cyan]?[/cyan] {} [dim]- would re-key ({} -> {}) by re-labeling the key[/dim]",
             file.env_file,
-            outcome.old_name,
+            preview.old_name,
             expected,
         )
         state.warnings.append(
-            f"{file.env_file}: key name mismatch, would re-label {outcome.old_name} as {expected}"
+            f"{file.env_file}: key name mismatch, would re-label {preview.old_name} as {expected}"
         )
         state.encrypted += 1
+        return True
+    outcome = context.runtime.relabel_key(file.env_file, file.keys_file, expected, apply=True)
+    if outcome.action == "failed":
+        _record_lock_key_error(file.env_file, f"cannot re-label its key: {outcome.message}", state)
         return True
     if not _normalize_after_encrypt(file, context, state):
         return True
@@ -508,7 +534,14 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
     return True
 
 
-def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _LockState) -> bool:
+def _key_cannot_decrypt(
+    file: _LockFile,
+    held_key: str,
+    content: str,
+    state: _LockState,
+    *,
+    key_name_override: str | None = None,
+) -> bool:
     """Fail a file that holds a ciphertext value its held key does not decrypt (#967, #1116).
 
     Each value keeps the key it was encrypted with, whatever the header says: one
@@ -524,7 +557,7 @@ def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _Lo
 
     if not ciphertext_values(content):
         return False
-    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    key_name = key_name_override or f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
     held = (
         f"{key_name} (the vault key, kept off disk by ephemeral_keys)"
         if file.vault_key is not None
@@ -542,10 +575,16 @@ def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _Lo
                 copy, env_keys_file=Path(folder) / ".env.keys", env=env, cwd=folder
             )
     except DotenvxError as exc:
-        problem = (
-            f"{held} cannot decrypt every value in it: {exc}. Replace each value it "
-            "cannot decrypt with its plaintext, then lock again"
-        )
+        if isinstance(exc.__cause__, TimeoutError) or "timed out" in str(exc):
+            problem = (
+                f"could not check that {held} decrypts every value in it: {exc}. Fix that, "
+                "then lock again"
+            )
+        else:
+            problem = (
+                f"{held} cannot decrypt every value in it: {exc}. Replace each value it "
+                "cannot decrypt with its plaintext, then lock again"
+            )
     except (DotenvxNotFoundError, OSError) as exc:
         problem = (
             f"could not check that {held} decrypts every value in it: {exc}. Fix that, "
@@ -675,7 +714,7 @@ def _handle_already_encrypted(
             file.env_file,
         )
         return False
-    if _handle_dotenvx_relabel(file, context, state):
+    if _handle_dotenvx_relabel(file, content, context, state):
         return True
     if _handle_dotenvx_key_mismatch(file, content, context, state):
         return True

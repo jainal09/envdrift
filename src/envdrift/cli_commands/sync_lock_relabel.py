@@ -56,6 +56,7 @@ class RelabelOutcome:
     action: RelabelAction
     old_name: str | None = None
     message: str = ""
+    key_value: str | None = None
 
 
 def _read_text(path: Path) -> str | None:
@@ -239,7 +240,7 @@ def _apply(relabel: _Relabel, keys_text: str, env_text: str) -> RelabelOutcome:
         )
     if problem is not None:
         return RelabelOutcome("failed", old_name=relabel.old_name, message=problem)
-    return RelabelOutcome("relabeled", old_name=relabel.old_name)
+    return RelabelOutcome("relabeled", old_name=relabel.old_name, key_value=relabel.value)
 
 
 def relabel_dotenvx_key(
@@ -258,5 +259,5 @@ def relabel_dotenvx_key(
         return found
     relabel, keys_text, env_text = found
     if not apply:
-        return RelabelOutcome("planned", old_name=relabel.old_name)
+        return RelabelOutcome("planned", old_name=relabel.old_name, key_value=relabel.value)
     return _apply(relabel, keys_text, env_text)

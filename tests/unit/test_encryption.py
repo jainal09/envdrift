@@ -658,3 +658,35 @@ class TestSplitAndContinuationAssignments:
         assert result.exit_code == 1
         assert "API_KEY" in normalized
         assert "dotenvx loads" not in normalized
+
+    @pytest.mark.parametrize(
+        ("content", "owner_name", "secret_name"),
+        [
+            ("DATABASE:\nDB_PASSWORD=hunter2\n", "DATABASE", "DB_PASSWORD"),
+            ("NOTE=\n`start\nAPI_KEY=plain_secret\nend`\n", "NOTE", "API_KEY"),
+        ],
+        ids=["colon-continuation-secret", "multiline-backtick-continuation-secret"],
+    )
+    def test_dropped_continuation_binding_keeps_counts_clean_but_blocks_plaintext_secret(
+        self, tmp_path, monkeypatch, content: str, owner_name: str, secret_name: str
+    ):
+        """Dropped continuation bindings stay out of counts while blocking ``encrypt --check``."""
+        monkeypatch.chdir(tmp_path)
+        parser = EnvParser()
+        detector = EncryptionDetector()
+
+        filtered = without_continuation_lines(parser.parse_string(content, lenient=True), content)
+        report = detector.analyze(filtered)
+        detector.add_colon_assignments(report, content)
+
+        assert report.total_vars == 1
+        assert report.plaintext_vars == {owner_name}
+        assert secret_name in report.plaintext_secrets
+        assert detector.should_block_commit(report) is True
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(content, encoding="utf-8")
+        cli_res = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+        normalized = " ".join(cli_res.output.split())
+        assert cli_res.exit_code == 1
+        assert secret_name in normalized

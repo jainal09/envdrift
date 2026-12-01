@@ -18,7 +18,11 @@ from envdrift.core.env_semantics import (
 )
 from envdrift.core.parser import EnvFile
 from envdrift.core.schema import FieldMetadata, SchemaMetadata
-from envdrift.core.validator import _field_lookup_keys, _normalize_env_name
+from envdrift.core.validator import (
+    _field_lookup_keys,
+    _normalize_env_name,
+    _sensitive_nested_prefixes,
+)
 
 _BOOL_RE = re.compile(r"^(true|false|yes|no|on|off|1|0)$", re.IGNORECASE)
 _BOOL_TRUTHY = {"true", "yes", "on", "1"}
@@ -152,6 +156,7 @@ class _SchemaFields:
         # its values differ if any one of them reads them differently.
         self._other_fields: dict[str, tuple[FieldMetadata, ...]] = {}
         self._sensitive_env_names: set[str] = set()
+        self._sensitive_nested_prefixes = _sensitive_nested_prefixes(schema)
         for field_meta in schema.fields.values():
             for key in _field_lookup_keys(field_meta, schema.case_sensitive):
                 if self._by_env_name.setdefault(key, field_meta) is not field_meta:
@@ -168,7 +173,14 @@ class _SchemaFields:
         bound = self._by_env_name.get(key)
         field_meta = bound if bound is not None else self._schema.fields.get(var_name)
         others = self._other_fields.get(key, ()) if self._other_fields else ()
-        sensitive = var_name in self._sensitive_names or key in self._sensitive_env_names
+        sensitive = (
+            var_name in self._sensitive_names
+            or key in self._sensitive_env_names
+            or (
+                bool(self._sensitive_nested_prefixes)
+                and key.startswith(self._sensitive_nested_prefixes)
+            )
+        )
         return field_meta, others, sensitive
 
 

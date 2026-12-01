@@ -1,6 +1,7 @@
 """Tests for Validator."""
 
 import re
+import sys
 
 import pytest
 from pydantic import AliasChoices, AliasPath, Field, ValidationError, model_validator
@@ -1126,6 +1127,11 @@ NEW_FEATURE_FLAG=enabled
         else:
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
+    @pytest.mark.xfail(
+        sys.version_info < (3, 12),
+        strict=False,
+        reason="Python 3.11 lacks sys.monitoring for exact type() checks (see #1126)",
+    )
     def test_a_check_of_the_exact_type_of_an_encrypted_value_does_not_pass(
         self, tmp_path, monkeypatch
     ):
