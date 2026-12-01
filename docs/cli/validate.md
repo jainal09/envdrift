@@ -45,10 +45,11 @@ Type validation mirrors what the real app does at startup:
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- A schema's model validators (of any mode), `model_post_init` and the field validators of
-  other fields (through `info.data`) see a stand-in for each encrypted value, which no check
-  can read, since envdrift does not have its plaintext (a `SecretStr` field gets a `SecretStr`
-  that holds the stand-in). An encrypted field's own validators run on its ciphertext instead,
+- A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
+  encrypted value, and a field validator sees one for each encrypted field declared before
+  its own, the fields `info.data` holds. No check can read a stand-in, since envdrift does not
+  have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
+  encrypted field's own validators run on its ciphertext instead,
   as its constraints do, and a validation error from them is not used: a validator of an
   encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skips that check, and
   the file passes ([#1127](https://github.com/jainal09/envdrift/issues/1127)). Validate the
@@ -63,7 +64,8 @@ Type validation mirrors what the real app does at startup:
   `disabled`, which its validator makes `None`. So is every encrypted value when the schema
   sets `env_parse_none_str`: pydantic-settings makes `None` of that text for any field,
   whatever its type, before any validator runs, so the `mode="before"` validators see it
-  too. A field that cannot be `None` then fails its own check of it, which, like its
+  too. Where a field's own checks reject that `None` (its type does, for a field that cannot
+  be `None`, unless a validator of its own makes a value of it), the rejection, like its
   constraints, says nothing about the file, so only the model's checks judge it there. Each
   of these runs gets its own copy of the values, so a validator that changes a list in
   place does not change the next run's. A check that reads an encrypted
