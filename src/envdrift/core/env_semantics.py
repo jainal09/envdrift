@@ -27,6 +27,7 @@ from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, Json, RootModel, TypeAdapter, ValidationError
+from pydantic_settings import ForceDecode, NoDecode
 from typing_inspection import typing_objects
 
 #: Coercion verdicts. ``ok``: the real app accepts the value (``value`` holds
@@ -153,8 +154,32 @@ def _first_error_msg(exc: ValidationError) -> str:
     return str(errors[0].get("msg", "invalid value")) if errors else "invalid value"
 
 
+def decoding_disabled(metadata: Sequence[Any] = (), enable_decoding: bool = True) -> bool:
+    """Whether pydantic-settings skips JSON decoding for a complex field."""
+    if any(md is NoDecode or isinstance(md, NoDecode) for md in metadata):
+        return True
+    if not enable_decoding:
+        return not any(md is ForceDecode or isinstance(md, ForceDecode) for md in metadata)
+    return False
+
+
+def _validate_python_value(adapter: TypeAdapter[Any], parsed: Any) -> CoercionResult:
+    """Validate an already-decoded Python value against ``adapter``."""
+    try:
+        return CoercionResult("ok", value=adapter.validate_python(parsed))
+    except ValidationError as exc:
+        return CoercionResult("fail", error=_first_error_msg(exc))
+    except Exception:
+        # A custom type's validation can raise arbitrarily; no verdict.
+        return CoercionResult("skip")
+
+
 def _coerce_complex(
-    adapter: TypeAdapter[Any], raw: str, allow_parse_failure: bool
+    adapter: TypeAdapter[Any],
+    raw: str,
+    allow_parse_failure: bool,
+    *,
+    skip_post_decode: bool = False,
 ) -> CoercionResult:
     """Complex-field path: JSON-decode like the env source, then validate.
 
@@ -170,16 +195,20 @@ def _coerce_complex(
                 "fail", error=f"Expected valid JSON for complex type, got '{raw}'"
             )
         parsed = raw
-    try:
-        return CoercionResult("ok", value=adapter.validate_python(parsed))
-    except ValidationError as exc:
-        return CoercionResult("fail", error=_first_error_msg(exc))
-    except Exception:
-        # A custom type's validation can raise arbitrarily; no verdict.
-        return CoercionResult("skip")
+    if skip_post_decode:
+        return CoercionResult("ok", value=parsed)
+    return _validate_python_value(adapter, parsed)
 
 
-def coerce_env_value(tp: Any, raw: str, metadata: Sequence[Any] = ()) -> CoercionResult:
+def coerce_env_value(
+    tp: Any,
+    raw: str,
+    metadata: Sequence[Any] = (),
+    *,
+    enable_decoding: bool = True,
+    parse_none_str: str | None = None,
+    skip_post_decode: bool = False,
+) -> CoercionResult:
     """Coerce a raw .env string exactly the way pydantic-settings would.
 
     ``metadata`` is the field's ``FieldInfo.metadata``; a ``pydantic.Json``
@@ -197,9 +226,21 @@ def coerce_env_value(tp: Any, raw: str, metadata: Sequence[Any] = ()) -> Coercio
     if adapter is None:
         return CoercionResult("skip")
 
+    if parse_none_str is not None and raw == parse_none_str:
+        if skip_post_decode:
+            return CoercionResult("ok", value=None)
+        return _validate_python_value(adapter, None)
+
     is_complex, allow_parse_failure = field_complexity(tp, metadata)
     if is_complex:
-        return _coerce_complex(adapter, raw, allow_parse_failure)
+        if decoding_disabled(metadata, enable_decoding):
+            if skip_post_decode:
+                return CoercionResult("ok", value=raw)
+            return _validate_python_value(adapter, raw)
+        return _coerce_complex(adapter, raw, allow_parse_failure, skip_post_decode=skip_post_decode)
+
+    if skip_post_decode:
+        return CoercionResult("ok", value=raw)
 
     try:
         return CoercionResult("ok", value=adapter.validate_strings(raw))

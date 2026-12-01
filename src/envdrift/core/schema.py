@@ -40,31 +40,53 @@ def _prefix_for_target(
     return env_prefix if target in targets else ""
 
 
+def _allows_field_name_binding(model_config: Any) -> tuple[bool, bool]:
+    """Return ``(validate_by_alias, validate_by_name)`` matching pydantic-settings."""
+    validate_by_alias = _config_value(model_config, "validate_by_alias", None) is not False
+    raw_vbn = _config_value(model_config, "validate_by_name", None)
+    if raw_vbn is not None:
+        validate_by_name = bool(raw_vbn)
+    else:
+        raw_pbn = _config_value(model_config, "populate_by_name", None)
+        validate_by_name = bool(raw_pbn) if raw_pbn is not None else not validate_by_alias
+    return validate_by_alias, validate_by_name
+
+
 def _effective_env_binding(
     field_name: str,
     field_info: FieldInfo,
     raw_env_prefix: Any,
     env_prefix_target: Any = "variable",
+    *,
+    validate_by_alias: bool = True,
+    validate_by_name: bool = False,
 ) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
     """Return the model input alias, ordered environment bindings, and model input keys."""
+    var_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("variable", "all"))
+    if not validate_by_alias:
+        return None, (f"{var_prefix}{field_name}",), (field_name,)
+
     alias_candidate = field_info.validation_alias or field_info.alias
     alias_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("alias", "all"))
 
+    raw_aliases: tuple[str, ...] = ()
     if isinstance(alias_candidate, AliasChoices):
         raw_aliases = tuple(
             alias_name
             for choice in alias_candidate.choices
             if (alias_name := _alias_binding_name(choice)) is not None
         )
-        if raw_aliases:
-            binding_names = tuple(f"{alias_prefix}{name}" for name in raw_aliases)
-            return raw_aliases[0], binding_names, raw_aliases
+    elif (alias_name := _alias_binding_name(alias_candidate)) is not None:
+        raw_aliases = (alias_name,)
 
-    alias_name = _alias_binding_name(alias_candidate)
-    if alias_name is not None:
-        return alias_name, (f"{alias_prefix}{alias_name}",), (alias_name,)
+    if raw_aliases:
+        pairs: dict[str, str] = {}
+        for name in raw_aliases:
+            pairs.setdefault(f"{alias_prefix}{name}", name)
+        if validate_by_name:
+            pairs.setdefault(f"{var_prefix}{field_name}", field_name)
+        return raw_aliases[0], tuple(pairs.keys()), tuple(pairs.values())
 
-    var_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("variable", "all"))
     return None, (f"{var_prefix}{field_name}",), (field_name,)
 
 
@@ -84,6 +106,10 @@ def _nested_binding_names(
     case_sensitive: bool,
     raw_env_prefix: Any = "",
     env_prefix_target: Any = "variable",
+    *,
+    validate_by_alias: bool = True,
+    validate_by_name: bool = False,
+    field_name: str = "",
 ) -> tuple[str, ...]:
     """The binding names that hold the field only inside their JSON value.
 
@@ -94,6 +120,8 @@ def _nested_binding_names(
     case-sensitive: after a plain ``"PAYLOAD"`` the field holds the whole value, and the
     name is not one of these; after a nested ``PAYLOAD``, ``payload`` is.
     """
+    if not validate_by_alias:
+        return ()
     alias_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("alias", "all"))
     alias_candidate = field_info.validation_alias or field_info.alias
     if isinstance(alias_candidate, AliasChoices):
@@ -107,6 +135,9 @@ def _nested_binding_names(
     named = [
         (name, choice) for name, choice in zip(names, choices, strict=True) if name is not None
     ]
+    if validate_by_name and field_name:
+        var_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("variable", "all"))
+        named.append((f"{var_prefix}{field_name}", field_name))
     first_choices: dict[str, Any] = {}
     for name, choice in named:
         first_choices.setdefault(_read_as(name, case_sensitive), choice)
@@ -185,6 +216,9 @@ def _extract_field_metadata(
     raw_env_prefix: Any,
     case_sensitive: bool,
     env_prefix_target: Any = "variable",
+    *,
+    validate_by_alias: bool = True,
+    validate_by_name: bool = False,
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -196,7 +230,6 @@ def _extract_field_metadata(
         is_sensitive = raw_sensitive if isinstance(raw_sensitive, bool) else False
 
     annotation = field_info.annotation
-    has_constraints = bool(field_info.metadata) or annotation not in _PLAIN_SCALARS
     if annotation is None:
         type_str = "Any"
     elif hasattr(annotation, "__name__"):
@@ -207,7 +240,24 @@ def _extract_field_metadata(
     # Keep model-validation input separate from environment binding: env_prefix
     # applies to field names, aliases, or both according to env_prefix_target.
     field_alias, binding_names, input_keys = _effective_env_binding(
-        field_name, field_info, raw_env_prefix, env_prefix_target
+        field_name,
+        field_info,
+        raw_env_prefix,
+        env_prefix_target,
+        validate_by_alias=validate_by_alias,
+        validate_by_name=validate_by_name,
+    )
+    nested_names = _nested_binding_names(
+        field_info,
+        case_sensitive,
+        raw_env_prefix,
+        env_prefix_target,
+        validate_by_alias=validate_by_alias,
+        validate_by_name=validate_by_name,
+        field_name=field_name,
+    )
+    has_constraints = (
+        bool(field_info.metadata) or annotation not in _PLAIN_SCALARS or bool(nested_names)
     )
 
     return (
@@ -223,9 +273,7 @@ def _extract_field_metadata(
             env_name=binding_names[0],
             binding_names=binding_names,
             input_keys=input_keys,
-            nested_binding_names=_nested_binding_names(
-                field_info, case_sensitive, raw_env_prefix, env_prefix_target
-            ),
+            nested_binding_names=nested_names,
             type_metadata=tuple(field_info.metadata),
         ),
         has_constraints,
@@ -235,6 +283,7 @@ def _extract_field_metadata(
 _VALIDATOR_FUNCTIONS = frozenset(
     ("function-before", "function-after", "function-wrap", "function-plain")
 )
+_PRE_TYPE_VALIDATOR_FUNCTIONS = frozenset(("function-before", "function-wrap", "function-plain"))
 
 
 def _model_fields_core_schema(model_class: object) -> Mapping[str, Any] | None:
@@ -289,6 +338,11 @@ def _runs_a_user_function_with_info(node: Mapping[str, Any]) -> bool:
     )
 
 
+def _runs_a_pre_type_user_function(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` runs a user ``before``/``wrap``/``plain`` validator before type parsing."""
+    return node.get("type") in _PRE_TYPE_VALIDATOR_FUNCTIONS and _runs_a_user_function(node)
+
+
 @dataclass
 class SchemaMetadata:
     """Complete schema metadata."""
@@ -314,6 +368,12 @@ class SchemaMetadata:
     # Mirrors SettingsConfigDict(case_sensitive=...). Environment binding names
     # are folded only when False, the pydantic-settings default.
     case_sensitive: bool = False
+    # Mirrors SettingsConfigDict(env_nested_delimiter / env_nested_max_split /
+    # env_parse_none_str / enable_decoding) (#953).
+    env_nested_delimiter: str | None = None
+    env_nested_max_split: int | None = None
+    env_parse_none_str: str | None = None
+    enable_decoding: bool = True
 
     @property
     def required_fields(self) -> list[str]:
@@ -395,7 +455,23 @@ class SchemaMetadata:
         if fields is None:
             return True
         entries = (fields.get("fields") or {}).values()
-        return any(_schema_has(entry, _runs_a_user_function) for entry in entries)
+        if any(_schema_has(entry, _runs_a_user_function) for entry in entries):
+            return True
+        root = getattr(self.model_class, "__pydantic_core_schema__", None)
+        definitions = root.get("definitions") if isinstance(root, Mapping) else None
+        return bool(definitions) and _schema_has(definitions, _runs_a_user_function)
+
+    def has_pre_type_validator(self, field_name: str) -> bool:
+        """Whether ``field_name`` can be transformed by a user validator before type parsing."""
+        decorators = getattr(self.model_class, "__pydantic_decorators__", None)
+        model_validators = [
+            *(getattr(decorators, "model_validators", None) or {}).values(),
+            *(getattr(decorators, "root_validators", None) or {}).values(),
+        ]
+        if any(getattr(v.info, "mode", "before") in ("before", "wrap") for v in model_validators):
+            return True
+        entry = self._field_core_schema(field_name)
+        return entry is None or _schema_has(entry, _runs_a_pre_type_user_function)
 
     def none_from_validators(self, field_name: str) -> bool:
         """Whether a validator of ``field_name``'s own can make its value None.
@@ -415,6 +491,8 @@ class SchemaMetadata:
         It does so for any field, whatever its type, before any validator runs, so a
         ``mode="before"`` model validator sees None even for a field that cannot be None.
         """
+        if self.env_parse_none_str is not None:
+            return True
         config = getattr(self.model_class, "model_config", None) or {}
         return config.get("env_parse_none_str") is not None
 
@@ -598,19 +676,45 @@ class SchemaLoader:
         ignore_empty = _config_value(model_config, "env_ignore_empty", False)
         schema.env_ignore_empty = bool(ignore_empty)
 
+        raw_delim = _config_value(model_config, "env_nested_delimiter", None)
+        schema.env_nested_delimiter = (
+            raw_delim if isinstance(raw_delim, str) and raw_delim != "" else None
+        )
+        raw_max_split = _config_value(model_config, "env_nested_max_split", None)
+        schema.env_nested_max_split = (
+            raw_max_split
+            if isinstance(raw_max_split, int) and not isinstance(raw_max_split, bool)
+            else None
+        )
+        raw_none_str = _config_value(model_config, "env_parse_none_str", None)
+        schema.env_parse_none_str = raw_none_str if isinstance(raw_none_str, str) else None
+        schema.enable_decoding = _config_value(model_config, "enable_decoding", True) is not False
+        validate_by_alias, validate_by_name = _allows_field_name_binding(model_config)
+
         # Track whether any field needs real Pydantic validation (a constraint, a
         # non-plain-scalar type such as Literal/EmailStr/a nested model, or a
         # custom validator). Model-config string limits also need this pass even
         # when every field is a plain scalar (#952).
-        has_constraints = any(
-            _config_value(model_config, option) is not None
-            for option in ("str_min_length", "str_max_length")
+        has_constraints = (
+            any(
+                _config_value(model_config, option) is not None
+                for option in ("str_min_length", "str_max_length")
+            )
+            or schema.env_nested_delimiter is not None
+            or schema.env_parse_none_str is not None
+            or not schema.enable_decoding
         )
 
         # Extract field metadata
         for field_name, field_info in settings_cls.model_fields.items():
             field_metadata, field_has_constraints = _extract_field_metadata(
-                field_name, field_info, raw_env_prefix, schema.case_sensitive, env_prefix_target
+                field_name,
+                field_info,
+                raw_env_prefix,
+                schema.case_sensitive,
+                env_prefix_target,
+                validate_by_alias=validate_by_alias,
+                validate_by_name=validate_by_name,
             )
             schema.fields[field_name] = field_metadata
             has_constraints = has_constraints or field_has_constraints

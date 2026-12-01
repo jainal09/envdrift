@@ -14,8 +14,12 @@ from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
+from pydantic_settings import DotEnvSettingsSource, SettingsError
+from pydantic_settings.sources.types import EnvNoneType
+from pydantic_settings.sources.utils import parse_env_vars
+
 from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
-from envdrift.core.env_semantics import coerce_env_value, field_complexity
+from envdrift.core.env_semantics import coerce_env_value, decoding_disabled, field_complexity
 from envdrift.core.parser import (
     EncryptionStatus,
     EnvFile,
@@ -161,6 +165,71 @@ def _bound_env_var(
     return binding[1] if binding is not None else None
 
 
+def _nested_prefixes_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> tuple[str, ...]:
+    """Normalized ``<binding><delimiter>`` prefixes for a complex field, or ``()``."""
+    delim = schema.env_nested_delimiter
+    if not delim or not field_complexity(fm.field_type, fm.type_metadata)[0]:
+        return ()
+    norm_delim = _normalize_env_name(delim, schema.case_sensitive)
+    return tuple(
+        f"{lookup_key}{norm_delim}" for lookup_key in _field_lookup_keys(fm, schema.case_sensitive)
+    )
+
+
+def _nested_env_vars_for_field(
+    fm: FieldMetadata,
+    env_by_name: Mapping[str, EnvVar],
+    schema: SchemaMetadata,
+) -> list[EnvVar]:
+    """Env vars matching ``fm`` via ``env_nested_delimiter`` (respecting ``env_ignore_empty``)."""
+    prefixes = _nested_prefixes_for_field(fm, schema)
+    if not prefixes:
+        return []
+    return [
+        ev
+        for norm_name, ev in env_by_name.items()
+        if norm_name.startswith(prefixes) and not (schema.env_ignore_empty and ev.value == "")
+    ]
+
+
+class _ParsedDotEnvSource(DotEnvSettingsSource):
+    """In-memory ``DotEnvSettingsSource`` over envdrift's already-parsed variables."""
+
+    def __init__(
+        self, settings_cls: type[BaseSettings], raw_vars: Mapping[str, str | None]
+    ) -> None:
+        self._raw_vars = raw_vars
+        super().__init__(settings_cls, env_file=None)
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        return parse_env_vars(
+            self._raw_vars,
+            self.case_sensitive,
+            self.env_ignore_empty,
+            self.env_parse_none_str,
+        )
+
+    def resolve_field(self, field_name: str) -> tuple[bool, str, Any]:
+        """Resolve one field exactly as ``PydanticBaseEnvSettingsSource.__call__`` does."""
+        field_info = self.settings_cls.model_fields[field_name]
+        field_value, field_key, value_is_complex = self._get_resolved_field_value(
+            field_info, field_name
+        )
+        field_value = self.prepare_field_value(
+            field_name, field_info, field_value, value_is_complex
+        )
+        if field_value is None:
+            return False, field_key, None
+        if self.env_parse_none_str is not None:
+            if isinstance(field_value, dict):
+                field_value = self._replace_env_none_type_values(field_value)
+            elif isinstance(field_value, EnvNoneType):
+                field_value = None
+        if not self.case_sensitive and isinstance(field_value, dict):
+            field_value = self._replace_field_names_case_insensitively(field_info, field_value)
+        return True, field_key, field_value
+
+
 # The line ends the parser splits a file at, as python-dotenv does; other Unicode line
 # boundaries are part of a line.
 _LINE_ENDS = re.compile(r"\r\n|\r|\n")
@@ -301,13 +370,21 @@ def _check_extra_vars(
     dotenvx's DOTENV_PUBLIC_KEY* artifact is exempt: every dotenvx-encrypted
     file carries it, so flagging it would fail the documented
     init -> encrypt -> validate loop on an extra="forbid" schema (#472).
+    Empty-valued unassigned variables are also skipped, matching
+    ``DotEnvSettingsSource`` (#953), as are exploded ``env_nested_delimiter``
+    variables consumed by complex fields.
     """
-    extra = {
-        name
-        for name in env_file.variables
-        if _normalize_env_name(name, schema.case_sensitive) not in schema_names
-        and not is_dotenvx_public_key_var(name)
-    }
+    nested_prefixes = tuple(
+        prefix for fm in schema.fields.values() for prefix in _nested_prefixes_for_field(fm, schema)
+    )
+    extra: set[str] = set()
+    for name, env_var in env_file.variables.items():
+        if env_var.value == "" or is_dotenvx_public_key_var(name):
+            continue
+        norm_name = _normalize_env_name(name, schema.case_sensitive)
+        if norm_name in schema_names or (nested_prefixes and norm_name.startswith(nested_prefixes)):
+            continue
+        extra.add(name)
     if not extra:
         return
     if schema.extra_policy == "forbid":
@@ -357,49 +434,72 @@ def _bound_values(
 _NOT_FED = object()
 
 
-def _input_value(field_meta: FieldMetadata, value: str) -> Any:
+def _input_value(
+    field_meta: FieldMetadata,
+    model_input_key: str,
+    value: str,
+    schema: SchemaMetadata,
+) -> Any:
     """The value the env source feeds the model for ``value``, or ``_NOT_FED``.
 
-    Mirrors the env source: complex values are JSON-decoded, and a union with a complex
+    Mirrors the env source: ``env_parse_none_str`` becomes ``None`` first, complex
+    values (unless ``NoDecode`` / ``enable_decoding=False`` disables decoding) and
+    multi-part ``AliasPath`` bindings are JSON-decoded, and a union with a complex
     member falls back to the raw string. A plain complex field with invalid JSON was
     already reported by the base check, so it is not fed.
     """
+    if schema.env_parse_none_str is not None and value == schema.env_parse_none_str:
+        return None
     is_complex, allow_parse_failure = field_complexity(
         field_meta.field_type, field_meta.type_metadata
     )
-    if not is_complex:
+    nested_alias = _nested_binding_for_input_key(field_meta, model_input_key) is not None
+    if not is_complex and not nested_alias:
+        return value
+    if is_complex and decoding_disabled(field_meta.type_metadata, schema.enable_decoding):
         return value
     try:
         return json.loads(value)
     except ValueError:
-        return value if allow_parse_failure else _NOT_FED
+        return value if (is_complex and allow_parse_failure) else _NOT_FED
+
+
+def _encrypted_nested_path(
+    var_name: str, prefixes: tuple[str, ...], schema: SchemaMetadata
+) -> tuple[str, ...]:
+    """Normalized relative key path inside a nested field for an encrypted delimiter var."""
+    norm_name = _normalize_env_name(var_name, schema.case_sensitive)
+    delim = _normalize_env_name(schema.env_nested_delimiter or "", schema.case_sensitive)
+    for prefix in prefixes:
+        if norm_name.startswith(prefix):
+            rest = norm_name[len(prefix) :]
+            max_split = schema.env_nested_max_split
+            # env_nested_max_split bounds the total splits including the top-level field;
+            # the prefix already consumed the first split.
+            sub_splits = -1 if max_split is None else max(max_split - 1, 0)
+            parts = rest.split(delim, sub_splits) if sub_splits != 0 else [rest]
+            return tuple(part for part in parts if part)
+    return ()
 
 
 def _collect_constraint_values(
-    schema: SchemaMetadata, env_by_name: dict[str, EnvVar]
+    schema: SchemaMetadata,
+    env_by_name: dict[str, EnvVar],
+    result: ValidationResult | None = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
     """Assemble the values dict the constraint pass feeds to the live model.
 
     Mirrors how pydantic-settings feeds the env source: raw strings for
-    scalar fields, JSON-decoded values for complex fields (#472), skipping
-    only ciphertext (and empties when env_ignore_empty says they're unset).
-
-    Also returns the fields skipped as ciphertext, each with the key the model
-    reads its value by and the ciphertext. Their plaintext is not known here: a
-    field left out is validated by its default, and an error about a default is
-    not one about the file (``_record_constraint_errors``), or it gets a stand-in
-    (``_stand_in_model``).
-
-    pydantic-settings writes each field's value under that key in the order the fields
-    are declared, so every field that reads a key gets the value of the last one bound to
-    it. When that is a ciphertext, a field whose own variable holds plaintext reads the
-    encrypted value too, and is skipped with it: its plaintext judged the check, and a
-    file passed whose decrypted value the app rejects.
+    scalar fields, JSON-decoded values for complex fields (#472), and ``None``
+    for ``env_parse_none_str``, skipping ciphertext (and empties when
+    ``env_ignore_empty`` says they're unset).
     """
     bound = _bound_values(schema, env_by_name)
     read_by_key = {key: value for _, _, key, value in bound}
     values: dict[str, Any] = {}
     ciphertext_fields: dict[str, tuple[str, str]] = {}
+    already_failed = result.type_errors if result is not None else {}
+
     for field_name, field_meta, model_input_key, value in bound:
         read = read_by_key[model_input_key]
         if _is_ciphertext(value) or _is_ciphertext(read):
@@ -408,10 +508,69 @@ def _collect_constraint_values(
                 value if _is_ciphertext(value) else read,
             )
             continue
-        fed = _input_value(field_meta, value)
+        if field_name in already_failed:
+            continue
+        fed = _input_value(field_meta, model_input_key, value, schema)
         if fed is not _NOT_FED:
             values[model_input_key] = fed
+
     return values, ciphertext_fields
+
+
+def _collect_nested_constraint_values(
+    schema: SchemaMetadata,
+    env_by_name: dict[str, EnvVar],
+    values: dict[str, Any],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    result: ValidationResult,
+) -> tuple[set[str], set[tuple[str, tuple[str, ...]]]]:
+    """Populate exploded ``env_nested_delimiter`` inputs into ``values``."""
+    extra_left_out: set[str] = {
+        field_name for field_name in schema.fields if field_name in result.type_errors
+    }
+    encrypted_nested_locs: set[tuple[str, tuple[str, ...]]] = set()
+    if not schema.env_nested_delimiter or schema.model_class is None:
+        return extra_left_out, encrypted_nested_locs
+
+    dotenv_source: _ParsedDotEnvSource | None = None
+    for field_name, field_meta in schema.fields.items():
+        if field_name in ciphertext_fields or field_name in result.type_errors:
+            continue
+        nested_vars = _nested_env_vars_for_field(field_meta, env_by_name, schema)
+        if not nested_vars:
+            continue
+        prefixes = _nested_prefixes_for_field(field_meta, schema)
+        enc_vars = [ev for ev in nested_vars if _is_ciphertext(ev.value)]
+        for ev in enc_vars:
+            rel_path = _encrypted_nested_path(ev.name, prefixes, schema)
+            if rel_path:
+                encrypted_nested_locs.add((field_name, rel_path))
+        if enc_vars and schema.has_own_checks:
+            names = ", ".join(sorted(ev.name for ev in enc_vars))
+            result.type_errors.setdefault(
+                field_name,
+                f"encrypted nested variable(s) ({names}), where envdrift cannot stand "
+                "in for the value inside the nested model, so the model's own validators "
+                "could not run",
+            )
+        if dotenv_source is None:
+            plaintext_raw = {
+                ev.name: ev.value for ev in env_by_name.values() if not _is_ciphertext(ev.value)
+            }
+            dotenv_source = _ParsedDotEnvSource(schema.model_class, plaintext_raw)
+        try:
+            found, field_key, prepared = dotenv_source.resolve_field(field_name)
+        except (SettingsError, ValueError) as exc:
+            cause = exc.__cause__ or exc
+            result.type_errors.setdefault(field_name, str(cause))
+            extra_left_out.add(field_name)
+            continue
+        if found:
+            values[field_key] = prepared
+        elif enc_vars:
+            extra_left_out.add(field_name)
+
+    return extra_left_out, encrypted_nested_locs
 
 
 def _constraint_error_entry(
@@ -428,7 +587,11 @@ def _constraint_error_entry(
     field_name = alias_to_field.get(key, key)
     if field_name not in schema.fields:
         return None
-    return field_name, err.get("msg", "invalid value")
+    msg = str(err.get("msg", "invalid value"))
+    if len(loc) > 1:
+        nested_path = ".".join(str(part) for part in loc[1:])
+        msg = f"{nested_path}: {msg}"
+    return field_name, msg
 
 
 def _stand_in_note(stand_ins: Collection[str]) -> str:
@@ -927,12 +1090,29 @@ def _model_with_stand_ins(
         return model_class, set()
 
 
+def _is_encrypted_nested_loc(
+    field_name: str,
+    loc: tuple[Any, ...],
+    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]],
+    case_sensitive: bool,
+) -> bool:
+    """Whether ``loc`` points at a nested attribute whose .env leaf value was ciphertext."""
+    if not encrypted_nested_locs or len(loc) <= 1:
+        return False
+    norm_tail = tuple(_normalize_env_name(str(part), case_sensitive) for part in loc[1:])
+    for enc_field, enc_path in encrypted_nested_locs:
+        if enc_field == field_name and norm_tail[: len(enc_path)] == enc_path:
+            return True
+    return False
+
+
 def _record_constraint_errors(
     schema: SchemaMetadata,
     exc: ValidationError,
     result: ValidationResult,
     ciphertext_fields: Collection[str] = (),
     stand_ins: Collection[str] = (),
+    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]] = (),
 ) -> None:
     """Map a constraint-pass ValidationError onto field or model type_errors.
 
@@ -955,7 +1135,14 @@ def _record_constraint_errors(
         entry = _constraint_error_entry(schema, alias_to_field, err)
         if entry is None:
             continue
-        message = _constraint_message(err, entry, stand_ins, ciphertext_fields)
+        message = _constraint_message(
+            err,
+            entry,
+            stand_ins,
+            ciphertext_fields,
+            encrypted_nested_locs=encrypted_nested_locs,
+            case_sensitive=schema.case_sensitive,
+        )
         if message is not None:
             # Don't override a base-type message the heuristic already set.
             result.type_errors.setdefault(entry[0], message)
@@ -966,21 +1153,28 @@ def _constraint_message(
     entry: tuple[str, str],
     stand_ins: Collection[str],
     left_out: Collection[str],
+    *,
+    encrypted_nested_locs: Collection[tuple[str, tuple[str, ...]]] = (),
+    case_sensitive: bool = False,
 ) -> str | None:
     """What to record for ``err`` of the constraint pass, ``entry`` mapped: None for nothing.
 
-    missing and extra are reported via missing_required / extra_vars. But the file has the
-    value of a field with a stand-in: reported missing, it lost its stand-in to a validator,
-    so the checks that run once every field is valid did not run. A model-level error with a
-    stand-in in place may be about it rather than the file, so it names them. An error of a
-    field in ``left_out`` is about its default (``_record_constraint_errors``).
+    Top-level missing and extra are reported via missing_required / extra_vars; nested ones
+    (``len(loc) > 1``, e.g. under ``env_nested_delimiter`` or ``AliasPath``) are reported here
+    unless the nested leaf was encrypted.
     """
     field_name, message = entry
+    loc = tuple(err.get("loc") or ())
+    if _is_encrypted_nested_loc(field_name, loc, encrypted_nested_locs, case_sensitive):
+        return None
+    is_nested_loc = len(loc) > 1
     kind = err.get("type")
     if kind == "missing":
+        if is_nested_loc:
+            return None if field_name in left_out else message
         return _DROPPED_STAND_IN if field_name in stand_ins else None
     if kind == "extra_forbidden":
-        return None
+        return message if (is_nested_loc and field_name not in left_out) else None
     if field_name == MODEL_ERROR_KEY and stand_ins:
         return f"{message} ({_stand_in_note(stand_ins)})"
     return None if field_name in left_out else message
@@ -1091,7 +1285,7 @@ class Validator:
                 schema.case_sensitive,
                 ignore_empty=schema.env_ignore_empty,
             )
-            if env_var is None:
+            if env_var is None and not _nested_env_vars_for_field(field_meta, env_by_name, schema):
                 result.missing_required.add(field_name)
 
         for field_name, field_meta in schema.fields.items():
@@ -1101,7 +1295,11 @@ class Validator:
                 schema.case_sensitive,
                 ignore_empty=schema.env_ignore_empty,
             )
-            if not field_meta.required and env_var is None:
+            if (
+                not field_meta.required
+                and env_var is None
+                and not _nested_env_vars_for_field(field_meta, env_by_name, schema)
+            ):
                 result.missing_optional.add(field_name)
 
     def _check_sensitive_encryption(
@@ -1175,8 +1373,16 @@ class Validator:
             if env_var is None:
                 continue
 
+            skip_post_decode = schema.model_class is not None and schema.has_pre_type_validator(
+                field_name
+            )
             type_error = self._check_type(
-                env_var.value, field_meta.field_type, field_meta.type_metadata
+                env_var.value,
+                field_meta.field_type,
+                field_meta.type_metadata,
+                enable_decoding=schema.enable_decoding,
+                parse_none_str=schema.env_parse_none_str,
+                skip_post_decode=skip_post_decode,
             )
             if type_error:
                 result.type_errors[field_name] = type_error
@@ -1201,18 +1407,28 @@ class Validator:
 
         from pydantic import ValidationError
 
-        values, ciphertext_fields = _collect_constraint_values(schema, env_by_name)
+        values, ciphertext_fields = _collect_constraint_values(schema, env_by_name, result)
+        extra_left_out, encrypted_nested_locs = _collect_nested_constraint_values(
+            schema, env_by_name, values, ciphertext_fields, result
+        )
         model, stand_ins = _model_with_stand_ins(schema, model_class, ciphertext_fields, result)
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
         _report_own_checks_with_info(schema, placed, result)
-        left_out = ciphertext_fields.keys() - stand_ins
+        left_out = (ciphertext_fields.keys() - stand_ins) | extra_left_out
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
             with _guard_stand_in_type(model_class, bool(placed)):
                 built = model.model_validate(values)
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
-            _record_constraint_errors(schema, exc, result, left_out, stand_ins)
+            _record_constraint_errors(
+                schema,
+                exc,
+                result,
+                left_out,
+                stand_ins,
+                encrypted_nested_locs=encrypted_nested_locs,
+            )
         except _EncryptedValueReadError as exc:
             result.type_errors.setdefault(
                 MODEL_ERROR_KEY,
@@ -1260,26 +1476,24 @@ class Validator:
         return False
 
     def _check_type(
-        self, value: str, expected_type: type, metadata: tuple[Any, ...] = ()
+        self,
+        value: str,
+        expected_type: Any,
+        metadata: tuple[Any, ...] = (),
+        *,
+        enable_decoding: bool = True,
+        parse_none_str: str | None = None,
+        skip_post_decode: bool = False,
     ) -> str | None:
         """
-        Validate a plaintext .env value the way pydantic-settings would (#472).
+        Validate a plaintext .env value the way pydantic-settings would (#472, #953).
 
         Coercion is delegated to :mod:`envdrift.core.env_semantics` (shared with
         diff): scalars are validated with pydantic's lax string rules (the full
         bool alias set, ASCII-only int parsing, ...) and complex types are
-        JSON-decoded first, exactly like the real env source. Encrypted values
-        and uncheckable annotations are skipped.
-
-        Parameters:
-            value (str): The raw value read from a .env file.
-            expected_type (type): The field's annotation (e.g., int, bool, list[str]).
-            metadata (tuple): The field's ``FieldInfo.metadata`` (e.g. a
-                ``pydantic.Json`` marker, which makes the field non-complex).
-
-        Returns:
-            str | None: An error message describing the mismatch, or `None` if the
-            value is acceptable or no check was performed.
+        JSON-decoded first unless disabled by ``NoDecode`` / ``enable_decoding``,
+        exactly like the real env source. Encrypted values and uncheckable
+        annotations are skipped.
         """
         if expected_type is None or expected_type is type(None):
             return None
@@ -1290,7 +1504,14 @@ class Validator:
         if _is_ciphertext(value):
             return None
 
-        coerced = coerce_env_value(expected_type, value, metadata)
+        coerced = coerce_env_value(
+            expected_type,
+            value,
+            metadata,
+            enable_decoding=enable_decoding,
+            parse_none_str=parse_none_str,
+            skip_post_decode=skip_post_decode,
+        )
         if coerced.status != "fail":
             return None
 

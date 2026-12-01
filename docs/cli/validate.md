@@ -34,9 +34,22 @@ Type validation mirrors what the real app does at startup:
   several choices are present, the first declared choice supplies the value; every choice
   is still recognized as a schema variable and, for sensitive fields, as sensitive.
   `case_sensitive=True` requires each binding's casing to match exactly.
+  `populate_by_name=True` and `validate_by_name=True` also accept the field's own name
+  alongside an alias, and `validate_by_alias=False` binds only the field's name. Empty
+  unassigned variables (`LEGACY_FLAG=`) are ignored as extras even under `extra="forbid"`,
+  matching `DotEnvSettingsSource`.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
-  while `TAGS=["a","b","c"]` passes.
+  while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
+  `SettingsConfigDict(enable_decoding=False)` are respected so custom `mode="before"`
+  validators receive raw strings when decoding is disabled.
+- `SettingsConfigDict(env_nested_delimiter="__")` (and `env_nested_max_split`) explodes
+  nested variables (`DATABASE__URL`, `DATABASE__POOL_SIZE`) into complex fields, satisfying
+  required nested models without flagging the exploded names as extra variables and
+  validating nested field types and constraints.
+- `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
+  before validation, so non-nullable fields reject that literal and nullable fields accept
+  it.
 - Integer parsing is ASCII-only, matching Pydantic (fullwidth digits are rejected).
 - Model-level `SettingsConfigDict(str_min_length=..., str_max_length=...)` limits
   are enforced even when string fields have no individual `Field` constraints.

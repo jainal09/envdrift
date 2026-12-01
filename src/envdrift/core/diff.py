@@ -226,10 +226,10 @@ class DiffEngine:
                 diff_type = DiffType.ADDED
             elif in_env1 and not in_env2:
                 diff_type = DiffType.REMOVED
-            elif not self._values_equal(value1, value2, field_meta, normalize):
+            elif not self._values_equal(value1, value2, field_meta, normalize, schema):
                 diff_type = DiffType.CHANGED
             elif other_fields and not all(
-                self._values_equal(value1, value2, f, normalize) for f in other_fields
+                self._values_equal(value1, value2, f, normalize, schema) for f in other_fields
             ):
                 # A name several fields share differs if any one of them reads it differently.
                 diff_type = DiffType.CHANGED
@@ -258,6 +258,7 @@ class DiffEngine:
         value2: str | None,
         field_meta: FieldMetadata | None,
         normalize: bool,
+        schema: SchemaMetadata | None = None,
     ) -> bool:
         """Compare two parsed env values, optionally with schema/universal normalization."""
         if not normalize:
@@ -277,13 +278,27 @@ class DiffEngine:
         # failure skips the bool-alias step: under a non-bool schema those
         # aliases are just two invalid strings.
         typed_coercion_failed = False
+        enable_decoding = schema.enable_decoding if schema is not None else True
+        parse_none_str = schema.env_parse_none_str if schema is not None else None
         if (
             field_meta is not None
             and field_meta.field_type is not None
             and field_meta.field_type is not Any
         ):
-            coerced1 = coerce_env_value(field_meta.field_type, value1, field_meta.type_metadata)
-            coerced2 = coerce_env_value(field_meta.field_type, value2, field_meta.type_metadata)
+            coerced1 = coerce_env_value(
+                field_meta.field_type,
+                value1,
+                field_meta.type_metadata,
+                enable_decoding=enable_decoding,
+                parse_none_str=parse_none_str,
+            )
+            coerced2 = coerce_env_value(
+                field_meta.field_type,
+                value2,
+                field_meta.type_metadata,
+                enable_decoding=enable_decoding,
+                parse_none_str=parse_none_str,
+            )
             if coerced1.status == "ok" and coerced2.status == "ok":
                 if coerced1.value == coerced2.value:
                     return True
@@ -303,8 +318,10 @@ class DiffEngine:
         if not typed_coercion_failed and _BOOL_RE.match(stripped1) and _BOOL_RE.match(stripped2):
             return (stripped1.lower() in _BOOL_TRUTHY) == (stripped2.lower() in _BOOL_TRUTHY)
 
-        if self._looks_like_json_collection(stripped1) and self._looks_like_json_collection(
-            stripped2
+        if (
+            not typed_coercion_failed
+            and self._looks_like_json_collection(stripped1)
+            and self._looks_like_json_collection(stripped2)
         ):
             parsed1 = self._loose_parse(stripped1)
             parsed2 = self._loose_parse(stripped2)
