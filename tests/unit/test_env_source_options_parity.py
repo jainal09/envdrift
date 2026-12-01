@@ -1113,3 +1113,61 @@ class TestDecodeAndBindingOptionsParity:
         assert real_typo is False
         assert res_typo.valid is False
         assert "port" in res_typo.type_errors
+
+    def test_callable_generic_alias_coerced_type_diff_dict_min_length_and_trailing_newline(self):
+        """Callable[[T], int] PEP 695 alias, int|bool diff, dict min_length=2, trailing newline."""
+        from collections.abc import Callable
+
+        from envdrift.core.diff import DiffEngine
+        from envdrift.core.parser import EncryptionStatus
+
+        ns: dict[str, object] = {"Callable": Callable, "BaseSettings": BaseSettings}
+        exec(  # noqa: S102
+            "type Cb[T] = Callable[[T], int]\n"
+            "class CbSettings(BaseSettings):\n"
+            "    cb: Cb[str] | None = None\n"
+            "    flag: int | bool = 0\n",
+            ns,
+        )
+        cb_cls = ns["CbSettings"]
+        schema = SchemaLoader().extract_metadata(cb_cls)  # type: ignore[arg-type]
+
+        # 1. Callable[[T], int] generic alias does not crash on unhashable [T] arg list.
+        res_cb = Validator().validate(EnvParser().parse_string(""), schema, check_encryption=False)
+        assert res_cb.valid is True
+
+        # 2. 1 (int) vs true (bool) on int | bool has distinct coerced types -> drift.
+        diff_res = DiffEngine().diff(
+            EnvParser().parse_string("FLAG=1\n"),
+            EnvParser().parse_string("FLAG=true\n"),
+            schema=schema,
+        )
+        assert diff_res.has_drift is True
+
+        # 3. min_length=2 on dict fails with only 1 encrypted leaf and passes with 2.
+        cipher = "encrypted:BD" + "4" * 34
+
+        class MinTwoDictSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            labels: Annotated[dict[str, str], Field(min_length=2)]
+
+        min2_schema = SchemaLoader().extract_metadata(MinTwoDictSettings)
+        res_one = Validator().validate(
+            EnvParser().parse_string(f"LABELS__A={cipher}\n"),
+            min2_schema,
+            check_encryption=False,
+        )
+        assert res_one.valid is False
+        assert "labels" in res_one.type_errors
+
+        res_two = Validator().validate(
+            EnvParser().parse_string(f"LABELS__A={cipher}\nLABELS__B={cipher}\n"),
+            min2_schema,
+            check_encryption=False,
+        )
+        assert res_two.valid is True, res_two.type_errors
+
+        # 4. Newline after closing backtick (`encrypted:abc`\n#x) classifies as PLAINTEXT.
+        status, backend = EnvParser()._detect_encryption_status("`encrypted:abc`\n#x")
+        assert status == EncryptionStatus.PLAINTEXT
+        assert backend is None

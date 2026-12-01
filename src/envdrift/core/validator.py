@@ -186,6 +186,19 @@ class _EffectiveFieldBinding(NamedTuple):
     raw_only: bool
 
 
+def _uses_preferred_input_key(
+    fm: FieldMetadata,
+    binding_name: str,
+    model_input_key: str,
+    input_keys: tuple[str, ...],
+    preferred_is_nested: bool,
+) -> bool:
+    """Whether ``binding_name`` populates ``input_keys[0]`` rather than ``model_input_key``."""
+    if binding_name in fm.nested_binding_names or preferred_is_nested or not input_keys:
+        return False
+    return not (model_input_key == fm.name and len(set(input_keys)) > 1 and fm.alias is not None)
+
+
 def _effective_field_entries(
     fm: FieldMetadata,
     env_by_name: Mapping[str, EnvVar],
@@ -203,16 +216,13 @@ def _effective_field_entries(
         if _env_var_is_unset(env_var, ignore_empty):
             continue
         assert env_var is not None  # nosec B101
-        resolved_key = model_input_key
-        if (
-            binding_name not in fm.nested_binding_names
-            and not preferred_is_nested
-            and input_keys
-            and not (
-                model_input_key == fm.name and len(set(input_keys)) > 1 and fm.alias is not None
+        resolved_key = (
+            input_keys[0]
+            if _uses_preferred_input_key(
+                fm, binding_name, model_input_key, input_keys, preferred_is_nested
             )
-        ):
-            resolved_key = input_keys[0]
+            else model_input_key
+        )
         entries[resolved_key] = _EffectiveFieldBinding(binding_name, resolved_key, env_var, False)
         break
     if fm.dotenv_fallback_bindings:
@@ -1526,8 +1536,41 @@ def _record_constraint_errors(
             result.type_errors.setdefault(entry[0], message)
 
 
+def _encrypted_children_cover_too_short(
+    err: Mapping[str, Any],
+    field_name: str,
+    norm_tail: tuple[str, ...],
+    ns: _NestedConstraintState,
+    case_sensitive: bool,
+) -> bool:
+    """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check."""
+    if err.get("type") != "too_short":
+        return False
+    err_input = err.get("input")
+    err_ctx = err.get("ctx")
+    if not isinstance(err_input, Mapping) or not isinstance(err_ctx, Mapping):
+        return False
+    min_len = err_ctx.get("min_length")
+    actual_len = err_ctx.get("actual_length", len(err_input))
+    if not isinstance(min_len, int) or not isinstance(actual_len, int):
+        return False
+    existing = {_normalize_env_name(str(k), case_sensitive) for k in err_input}
+    depth = len(norm_tail)
+    extra_encrypted_keys = {
+        rel_path[depth]
+        for f_name, rel_path, is_enc in ns.nested_var_order
+        if (
+            f_name == field_name
+            and is_enc
+            and len(rel_path) > depth
+            and rel_path[:depth] == norm_tail
+        )
+    } - existing
+    return actual_len + len(extra_encrypted_keys) >= min_len
+
+
 def _is_suppressed_nested_loc(
-    err_type: Any,
+    err: Mapping[str, Any],
     field_name: str,
     loc: tuple[Any, ...],
     ns: _NestedConstraintState,
@@ -1544,14 +1587,11 @@ def _is_suppressed_nested_loc(
         return covering[-1]
     if field_name in ctx.left_out:
         return True
-    return err_type == "too_short" and any(
-        f_name == field_name and is_enc and rel_path[: len(norm_tail)] == norm_tail
-        for f_name, rel_path, is_enc in ns.nested_var_order
-    )
+    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.case_sensitive)
 
 
 def _suppress_for_encryption(
-    err_type: Any,
+    err: Mapping[str, Any],
     field_name: str,
     loc: tuple[Any, ...],
     ctx: _ConstraintErrorContext,
@@ -1560,12 +1600,12 @@ def _suppress_for_encryption(
     ns = ctx.nested_state
     if ns is not None:
         if len(loc) > 1:
-            return _is_suppressed_nested_loc(err_type, field_name, loc, ns, ctx)
+            return _is_suppressed_nested_loc(err, field_name, loc, ns, ctx)
         if (
             len(loc) == 1
             and field_name in ns.encrypted_nested_fields
             and field_name in ns.seeded_dict_fields
-            and err_type == "too_short"
+            and _encrypted_children_cover_too_short(err, field_name, (), ns, ctx.case_sensitive)
         ):
             return True
     return field_name in ctx.left_out
@@ -1602,7 +1642,7 @@ def _constraint_message(
     field_name, message = entry
     loc = tuple(err.get("loc") or ())
     err_type = err.get("type")
-    if _suppress_for_encryption(err_type, field_name, loc, ctx):
+    if _suppress_for_encryption(err, field_name, loc, ctx):
         return None
     handled, special_msg = _missing_or_extra_message(
         err_type, field_name, message, len(loc) > 1, ctx

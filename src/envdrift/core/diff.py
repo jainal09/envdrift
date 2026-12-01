@@ -58,12 +58,10 @@ def _compare_with_schema(
     coerced2 = coerce_env_value(field_meta.field_type, value2, field_meta.type_metadata, options)
     statuses = (coerced1.status, coerced2.status)
     if statuses == ("ok", "ok"):
+        if type(coerced1.value) is not type(coerced2.value):
+            return False, False
         if coerced1.value == coerced2.value:
             return True, False
-        if (coerced1.value is None) != (coerced2.value is None) or (
-            type(coerced1.value) is not type(coerced2.value)
-        ):
-            return False, False
     if statuses == ("fail", "fail"):
         return None, True
     if "fail" in statuses:

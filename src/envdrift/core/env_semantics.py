@@ -107,8 +107,13 @@ def _annotation_is_complex_inner(tp: Any) -> bool:
 
 def _substitute_type_params(tp_node: Any, mapping: Mapping[Any, Any]) -> Any:
     """Substitute PEP 695 generic type parameters within ``tp_node``."""
-    if tp_node in mapping:
-        return mapping[tp_node]
+    if isinstance(tp_node, list):
+        return [_substitute_type_params(item, mapping) for item in tp_node]
+    try:
+        if tp_node in mapping:
+            return mapping[tp_node]
+    except TypeError:
+        return tp_node
     node_origin = get_origin(tp_node)
     node_args = get_args(tp_node)
     if node_origin is None or not node_args:

@@ -947,7 +947,7 @@ class EnvParser:
         if (
             self.DOTENVX_ENCRYPTED_PATTERN.match(inner)
             and "#" not in inner
-            and not any(ch in inner for ch in ("\n", "\r", "\u2028", "\u2029"))
+            and not any(ch in value for ch in ("\n", "\r", "\u2028", "\u2029"))
         ):
             return EncryptionStatus.ENCRYPTED, "dotenvx"
 

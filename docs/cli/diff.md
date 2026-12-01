@@ -147,7 +147,7 @@ When `--schema` is also passed, each value is coerced through the matching
 Pydantic field type (`bool`, `int`, `list[str]`, `Literal[...]`, etc.) using the
 same pydantic-settings semantics `validate` uses, so the two commands always
 agree. Complex types (`list`/`dict`/nested models) are JSON-decoded first, like
-the real env source. Schema coercion is definitive in exactly two cases:
+the real env source. Schema coercion is definitive in exactly three cases:
 
 - Both sides coerce to the **same** value: equal (`PORT=1` vs `PORT=01`).
 - Both sides coerce to values of **different types** (e.g. `None` via

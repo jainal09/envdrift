@@ -119,7 +119,7 @@ def _reclassified_var(item: MultilineAssignment, line_number: int, raw_line: str
     """Build an ``EnvVar`` with its reconstructed dotenvx value and encryption status."""
     status, backend = (
         (EncryptionStatus.PLAINTEXT, None)
-        if item.cut or any(ch.isspace() for ch in item.value) or item.value == "encrypted:"
+        if item.cut or any(ch.isspace() for ch in item.value)
         else _PARSER._detect_encryption_status(item.value)
     )
     return EnvVar(
