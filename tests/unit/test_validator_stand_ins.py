@@ -449,6 +449,7 @@ def _typing_optional_probe(value: object) -> bool:
 _PY311_TYPE_GAP = pytest.mark.xfail(
     sys.version_info < (3, 12),
     strict=False,
+    raises=AssertionError,
     reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1138)",
 )
 
@@ -627,6 +628,7 @@ class TestStandInTypeChecks:
 
     @pytest.mark.xfail(
         strict=False,
+        raises=AssertionError,
         reason="C-dispatched map(type, ...) does not emit Python CALL with element (see #1138)",
     )
     def test_c_dispatched_map_type_probe_fails_closed(self, tmp_path, monkeypatch):

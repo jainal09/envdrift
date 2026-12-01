@@ -1004,58 +1004,43 @@ class TestDecodeAndBindingOptionsParity:
         assert real_te is False
         assert res_te.valid is False
 
-    def test_extra_forbid_dual_binding_fallback_parse_none_and_unknown_prefix_target(
-        self, monkeypatch, tmp_path
+    @pytest.mark.parametrize("case_sensitive", [False, True])
+    @pytest.mark.parametrize(
+        ("content", "expected_valid"),
+        [
+            ("{alias}=1\n", True),
+            ("token=2\n", True),
+            ("APP_{alias}=1\n", True),
+            ("APP_{alias}=1\ntoken=2\n", True),
+            ("APP_{alias}=1\n{alias}=2\n", True),
+            ("{alias}=1\ntoken=2\n", False),
+        ],
+    )
+    def test_extra_forbid_dual_binding_with_populate_by_name(
+        self, monkeypatch, tmp_path, case_sensitive: bool, content: str, expected_valid: bool
     ):
-        """Dual bindings under extra='forbid', raw fallback parse_none_str, and unknown target."""
-        from pydantic import AliasChoices
+        """Dual alias + field-name bindings match pydantic-settings under ``extra='forbid'``."""
+        alias = "TOK" if case_sensitive else "tok"
 
         class DualBindingSettings(BaseSettings):
             model_config = SettingsConfigDict(
                 env_prefix="APP_",
                 env_prefix_target="alias",
                 populate_by_name=True,
+                case_sensitive=case_sensitive,
                 extra="forbid",
             )
-            token: int = Field(alias="tok")
+            token: int = Field(alias=alias)  # pyrefly: ignore[bad-argument-type]
 
-        for content, expected_valid in (
-            ("tok=1\n", True),
-            ("token=2\n", True),
-            ("APP_tok=1\n", True),
-            ("APP_tok=1\ntoken=2\n", True),
-            ("APP_tok=1\ntok=2\n", True),
-            ("tok=1\ntoken=2\n", False),
-        ):
-            res, real_ok = _validate(monkeypatch, tmp_path, DualBindingSettings, content)
-            assert real_ok is expected_valid, content
-            assert res.valid is expected_valid, (content, res.extra_vars, res.type_errors)
-            if not expected_valid:
-                assert "token" in res.extra_vars
+        rendered = content.format(alias=alias)
+        res, real_ok = _validate(monkeypatch, tmp_path, DualBindingSettings, rendered)
+        assert real_ok is expected_valid
+        assert res.valid is expected_valid, (rendered, res.extra_vars, res.type_errors)
+        assert ("token" in res.extra_vars) is (not expected_valid)
 
-        class CaseSensitiveDualSettings(BaseSettings):
-            model_config = SettingsConfigDict(
-                env_prefix="APP_",
-                env_prefix_target="alias",
-                populate_by_name=True,
-                case_sensitive=True,
-                extra="forbid",
-            )
-            token: int = Field(alias="TOK")
-
-        for content, expected_valid in (
-            ("TOK=1\n", True),
-            ("token=2\n", True),
-            ("APP_TOK=1\n", True),
-            ("APP_TOK=1\ntoken=2\n", True),
-            ("APP_TOK=1\nTOK=2\n", True),
-            ("TOK=1\ntoken=2\n", False),
-        ):
-            res_cs, real_cs = _validate(monkeypatch, tmp_path, CaseSensitiveDualSettings, content)
-            assert real_cs is expected_valid, content
-            assert res_cs.valid is expected_valid, (content, res_cs.extra_vars)
-            if not expected_valid:
-                assert "token" in res_cs.extra_vars
+    def test_extra_forbid_dual_binding_with_alias_choices(self, monkeypatch, tmp_path):
+        """``AliasChoices`` primary + raw fallback under ``extra='forbid'`` flags unconsumed key."""
+        from pydantic import AliasChoices
 
         class DualChoicesSettings(BaseSettings):
             model_config = SettingsConfigDict(
@@ -1077,6 +1062,11 @@ class TestDecodeAndBindingOptionsParity:
         assert real_c_bad is False
         assert res_bad.valid is False
         assert "OLD" in res_bad.extra_vars
+
+    def test_raw_fallback_skips_env_parse_none_str_and_preserves_unknown_prefix_target(
+        self, monkeypatch, tmp_path
+    ):
+        """Raw extras fallback skips ``env_parse_none_str``; unknown target stays unprefixed."""
 
         class FallbackNoneStrSettings(BaseSettings):
             model_config = SettingsConfigDict(
@@ -1114,12 +1104,11 @@ class TestDecodeAndBindingOptionsParity:
         assert res_typo.valid is False
         assert "port" in res_typo.type_errors
 
-    def test_callable_generic_alias_coerced_type_diff_dict_min_length_and_trailing_newline(self):
-        """Callable[[T], int] PEP 695 alias, int|bool diff, dict min_length=2, trailing newline."""
+    def test_pep695_callable_generic_alias_and_distinct_coerced_union_types(self):
+        """``Callable[[T], int]`` PEP 695 alias works; ``1`` vs ``true`` on ``int | bool`` drifts."""
         from collections.abc import Callable
 
         from envdrift.core.diff import DiffEngine
-        from envdrift.core.parser import EncryptionStatus
 
         ns: dict[str, object] = {"Callable": Callable, "BaseSettings": BaseSettings}
         exec(  # noqa: S102
@@ -1129,14 +1118,9 @@ class TestDecodeAndBindingOptionsParity:
             "    flag: int | bool = 0\n",
             ns,
         )
-        cb_cls = ns["CbSettings"]
-        schema = SchemaLoader().extract_metadata(cb_cls)  # type: ignore[arg-type]
+        schema = SchemaLoader().extract_metadata(ns["CbSettings"])  # type: ignore[arg-type]
+        assert Validator().validate(EnvParser().parse_string(""), schema, False).valid is True
 
-        # 1. Callable[[T], int] generic alias does not crash on unhashable [T] arg list.
-        res_cb = Validator().validate(EnvParser().parse_string(""), schema, check_encryption=False)
-        assert res_cb.valid is True
-
-        # 2. 1 (int) vs true (bool) on int | bool has distinct coerced types -> drift.
         diff_res = DiffEngine().diff(
             EnvParser().parse_string("FLAG=1\n"),
             EnvParser().parse_string("FLAG=true\n"),
@@ -1144,7 +1128,10 @@ class TestDecodeAndBindingOptionsParity:
         )
         assert diff_res.has_drift is True
 
-        # 3. min_length=2 on dict fails with only 1 encrypted leaf and passes with 2.
+    def test_mapping_min_length_with_encrypted_leaves_and_trailing_newline_status(self):
+        """``dict`` ``min_length=2`` checks encrypted leaf count; trailing newline is plaintext."""
+        from envdrift.core.parser import EncryptionStatus
+
         cipher = "encrypted:BD" + "4" * 34
 
         class MinTwoDictSettings(BaseSettings):
@@ -1153,9 +1140,7 @@ class TestDecodeAndBindingOptionsParity:
 
         min2_schema = SchemaLoader().extract_metadata(MinTwoDictSettings)
         res_one = Validator().validate(
-            EnvParser().parse_string(f"LABELS__A={cipher}\n"),
-            min2_schema,
-            check_encryption=False,
+            EnvParser().parse_string(f"LABELS__A={cipher}\n"), min2_schema, check_encryption=False
         )
         assert res_one.valid is False
         assert "labels" in res_one.type_errors
@@ -1167,7 +1152,6 @@ class TestDecodeAndBindingOptionsParity:
         )
         assert res_two.valid is True, res_two.type_errors
 
-        # 4. Newline after closing backtick (`encrypted:abc`\n#x) classifies as PLAINTEXT.
         status, backend = EnvParser()._detect_encryption_status("`encrypted:abc`\n#x")
         assert status == EncryptionStatus.PLAINTEXT
         assert backend is None

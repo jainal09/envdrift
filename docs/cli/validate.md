@@ -102,12 +102,12 @@ Type validation mirrors what the real app does at startup:
   validate the decrypted file to check it. A value's type is a read too:
   `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read
   `API_KEY`, and on Python 3.12 and later `type(API_KEY)`, `functools.partial(type)(API_KEY)`,
-  and `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; Python
-  3.11 has no `sys.monitoring`, and C-dispatched iterator calls such as `map(type, ...)` do
-  not emit Python `CALL` events with the element without mutating `builtins.type`, as tracked
-  in [#1138](https://github.com/jainal09/envdrift/issues/1138); if all six `sys.monitoring`
-  tool IDs are already occupied on Python 3.12+, `validate` fails closed). Calling `type()`
-  on plaintext fields or unrelated classes continues to work normally.
+  and `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; on Python
+  3.11, which has no `sys.monitoring`, those `type(...)` and `typing.Optional` checks are
+  undetected, as are C-dispatched iterator calls such as `map(type, ...)` on all Python
+  versions — both tracked in [#1138](https://github.com/jainal09/envdrift/issues/1138); if
+  all six `sys.monitoring` tool IDs are already occupied on Python 3.12+, `validate` fails
+  closed). Calling `type()` on plaintext fields or unrelated classes continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
   A plaintext value there is checked against every one of those fields, by the validators of

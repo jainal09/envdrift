@@ -127,4 +127,4 @@ envdrift version
 
 - Python 3.11 or higher
 - pydantic >= 2.0
-- pydantic-settings >= 2.0
+- pydantic-settings >= 2.16

@@ -699,6 +699,17 @@ def _encrypted_nested_path(
     return ()
 
 
+def _merge_unconsumed_plaintext_entries(
+    values: dict[str, Any],
+    schema: SchemaMetadata,
+    env_by_name: dict[str, EnvVar],
+) -> None:
+    """Add unconsumed dual-binding plaintext inputs so ``extra='forbid'`` rejects them."""
+    for entry in _unconsumed_field_entries(schema, env_by_name):
+        if entry.input_key not in values and not _is_ciphertext(entry.env_var.value):
+            values[entry.input_key] = entry.env_var.value
+
+
 def _collect_constraint_values(
     schema: SchemaMetadata,
     env_by_name: dict[str, EnvVar],
@@ -734,10 +745,7 @@ def _collect_constraint_values(
             if key_owners is not None:
                 key_owners.setdefault(model_input_key, set()).add(field_name)
 
-    for entry in _unconsumed_field_entries(schema, env_by_name):
-        if entry.input_key not in values and not _is_ciphertext(entry.env_var.value):
-            values[entry.input_key] = entry.env_var.value
-
+    _merge_unconsumed_plaintext_entries(values, schema, env_by_name)
     return values, ciphertext_fields
 
 
