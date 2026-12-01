@@ -45,17 +45,20 @@ Type validation mirrors what the real app does at startup:
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
-  encrypted value, which no check can read, since envdrift does not have its plaintext (a
-  `SecretStr` field gets a `SecretStr` that holds the stand-in). Left out, a required value
-  stopped the `mode="after"` validators, `model_post_init` and the part of a `mode="wrap"`
-  validator after its handler, which run only once every field is valid, and an optional
-  value was judged by its default. With the stand-in they run on every plaintext value:
-  `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY` is not `None`
-  passes. A value that a validator of the field's own, or `env_parse_none_str`, can make
-  `None` is checked a second time as `None`, and validation fails if the checks then judge
-  the file otherwise: a check of `PORT` run only without a key passed a file whose key
-  decrypts to `disabled`, which its validator makes `None`. A check that reads an encrypted
+- A schema's validators (its model validators, of any mode, and its field validators) and
+  `model_post_init` see a stand-in for each encrypted value, which no check can read, since
+  envdrift does not have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the
+  stand-in). Left out, a required value stopped the `mode="after"` validators,
+  `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
+  only once every field is valid, and an optional value was judged by its default, also
+  where a field validator read it through `info.data`. With the stand-in they run on every
+  plaintext value: `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY`
+  is not `None` passes. A value that a validator of the field's own, or
+  `env_parse_none_str`, can make `None` is checked a second time as `None`, and validation
+  fails if the checks then judge the file otherwise: a check of `PORT` run only without a
+  key passed a file whose key decrypts to `disabled`, which its validator makes `None`. The
+  `None` that `env_parse_none_str` makes is there before any validator runs, so the
+  `mode="before"` validators see it too. A check that reads an encrypted
   value, by comparing it, testing whether it is true, calling one of its methods or using it
   any other way, a field validator's read through `info.data` included, fails validation,
   saying it read that value: run on the ciphertext, a check that tests `PORT` only when
@@ -76,14 +79,14 @@ Type validation mirrors what the real app does at startup:
   variable holds is not checked in its place. When the validators raise anything other than
   a validation error with a stand-in in place, or remove or replace a stand-in (an optional
   field then takes its default), validation fails and says the checks did not finish or
-  could not run. An
-  encrypted value that its field reads from inside a JSON value (an `AliasPath` with more
-  than one component, as the first alias choice that names the variable, in any case unless
-  the schema is case-sensitive) gets no stand-in, since none reaches the field there, and
-  neither does any encrypted value when envdrift cannot build the model the stand-ins need.
-  Such a value fails validation, saying the model's validators could not run: its default,
-  even a valid one, is not the value the app reads. `validate` never reports `PASSED` for
-  checks that did not run.
+  could not run. When the schema has validators of its own, an encrypted value that its
+  field reads from inside a JSON value (an `AliasPath` with more than one component, as the
+  first alias choice that names the variable, in any case unless the schema is
+  case-sensitive) gets no stand-in, since none reaches the field there, and neither does any
+  encrypted value when envdrift cannot build the model the stand-ins need. Such a value
+  fails validation, saying the model's validators could not run: its default, even a valid
+  one, is not the value the app reads. `validate` never reports `PASSED` for checks that did
+  not run.
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead

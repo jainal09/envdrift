@@ -277,14 +277,16 @@ def test_a_mapping_with_no_env_file_to_validate_is_reported_not_validated(
     assert "Schema Validation: Valid: 0 Invalid: 0 Not validated: 1" in out
 
 
+@pytest.mark.parametrize("given", ["module", "empty"])
 def test_a_schema_without_validate_schema_is_refused_before_anything_runs(
-    project: Path, vault: _Vault
+    project: Path, vault: _Vault, given: str
 ) -> None:
     """The #1088 repro: ``--schema`` alone synced, validated nothing and said nothing.
 
-    The env file fails the schema, so the run passed a check it never ran.
+    The env file fails the schema, so the run passed a check it never ran. An empty
+    ``--schema ""`` passed the check, for it is false.
     """
-    schema = _schema(project, "g4_unused_settings")
+    schema = _schema(project, "g4_unused_settings") if given == "module" else ""
 
     result, out = _sync("--force", "--ci", "--schema", schema, "--service-dir", "svc")
 

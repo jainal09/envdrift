@@ -202,6 +202,9 @@ and `diff` match it: by the field's alias (every `AliasChoices` candidate counts
 its name after the `env_prefix`, in the schema's case policy. So `API_KEY` and `api_key`
 are both the value of a sensitive field `api_key` under the default case-insensitive
 matching, and `MYAPP_DB_PASSWORD` is the value of `DB_PASSWORD` under `env_prefix="MYAPP_"`.
+A variable named exactly like a sensitive field (`DB_PASSWORD` there) is checked as well,
+even though the app does not read it under that prefix: by its name it holds that secret,
+so `--check` does not let it stay in plaintext.
 
 With `--check`, a schema that cannot be imported fails the check with exit code 1 and
 `Could not load schema: …`: without it the check cannot tell which values the schema

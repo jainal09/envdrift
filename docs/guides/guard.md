@@ -277,11 +277,14 @@ Common rule IDs:
 > `git --literal-pathspecs rm --cached 'my svc/.env.keys'`, so it runs as printed from
 > where guard ran; `--literal-pathspecs` keeps git from reading a `*` in the path as a
 > pattern that names other files too. The `unencrypted-env-file` finding names its file
-> the same way in `envdrift encrypt <path>`. A key file that is a symlink is different:
-> git tracks the file the link leads to, not the link, so the command names that file
-> and runs git in its folder, such as
-> `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a link to
-> `my svc/.env.keys`. On Windows, a path that cmd.exe or PowerShell would still
+> the same way in `envdrift encrypt <path>`. git tracks a symlink under its own path,
+> apart from the file it leads to. For a key file that is a symlink, guard follows the link
+> to the file git tracks, so the command names that file and runs git in its folder, such
+> as `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a link to
+> `my svc/.env.keys`. If git tracks the link too, untrack it as well
+> (`git --literal-pathspecs rm --cached <link>`): in a clone without the key file the link
+> is broken, and dotenvx replaces it with a file that holds a new key, which
+> `git commit -a` then commits. On Windows, a path that cmd.exe or PowerShell would still
 > change inside double quotes comes with a note (see
 > [Output Streams](../cli/index.md#output-streams)).
 

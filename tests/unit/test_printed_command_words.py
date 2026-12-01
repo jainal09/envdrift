@@ -161,6 +161,16 @@ def test_a_double_quote_in_a_windows_word_comes_with_the_note(windows: bool) -> 
     assert not shell.expansion_note(shell.shell_word("my dir/.env"))
 
 
+def test_a_backslash_before_a_double_quote_is_doubled_too() -> None:
+    """A Windows program reads a backslash before a double quote as escaping it.
+
+    ``a\\"b`` came out as ``"a\\""b"``, which a program reads as ``a"b``. Doubled, two
+    backslashes and ``""`` read as one backslash and one double quote.
+    """
+    assert shell.windows_word('a\\"b') == '"a\\\\""b"'
+    assert shell.windows_word('a\\\\"b') == '"a\\\\\\\\""b"'
+
+
 def test_the_double_quote_note_says_what_windows_powershell_5_1_needs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

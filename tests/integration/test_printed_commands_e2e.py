@@ -174,6 +174,10 @@ def test_guard_advice_runs_on_the_files_it_names(project: Path, shell_env: dict[
     assert (project / "my svc" / ".env.keys").exists()
 
 
+class _PathThroughTheLinkedFolderError(AssertionError):
+    """#1122: guard's command names the key file through the linked folder, and git fails."""
+
+
 @needs_git
 @pytest.mark.parametrize(
     "through",
@@ -182,7 +186,9 @@ def test_guard_advice_runs_on_the_files_it_names(project: Path, shell_env: dict[
         pytest.param(
             "linked folder",
             marks=pytest.mark.xfail(
-                strict=False, reason="names the path through the link (see #1122)"
+                raises=_PathThroughTheLinkedFolderError,
+                strict=False,
+                reason="names the path through the link (see #1122)",
             ),
         ),
     ],
@@ -208,6 +214,8 @@ def test_guard_untrack_advice_runs_through_a_symlink(
     untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
     untracked = _paste(untrack, shell_env, project)
 
+    if through == "linked folder" and untracked.returncode != 0:  # only this fails as expected
+        raise _PathThroughTheLinkedFolderError(untracked.stdout + untracked.stderr)
     assert untracked.returncode == 0, untracked.stdout + untracked.stderr
     assert _git(project, "ls-files").stdout == ""
     assert keys.exists()

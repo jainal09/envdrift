@@ -1323,6 +1323,117 @@ NEW_FEATURE_FLAG=enabled
         assert result.valid is True
         assert result.type_errors == {}
 
+    @pytest.mark.parametrize(("port", "valid"), [("0", False), ("8080", True)])
+    def test_a_before_validator_sees_the_none_env_parse_none_str_makes(
+        self, tmp_path, monkeypatch, port, valid
+    ):
+        """``env_parse_none_str`` makes ``null`` None before any validator runs.
+
+        A ``mode="before"`` model validator that checks ``PORT`` only without a key saw the
+        stand-in in both runs, and validate passed ``PORT=0``, which the app, given the
+        decrypted ``null``, rejects. With ``PORT=8080`` the check passes either way.
+        """
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_parse_none_str="null")
+
+            API_KEY: str | None = None
+            PORT: int = 8080
+
+            @model_validator(mode="before")
+            @classmethod
+            def port_without_a_key(cls, data):
+                if data.get("API_KEY") is None and int(data.get("PORT", 1)) <= 0:
+                    raise ValueError("PORT must be positive without a key")
+                return data
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text(f"API_KEY=null\nPORT={port}\n")
+        if valid:
+            Settings(_env_file=decrypted)  # the app accepts the file with its value decrypted
+        else:
+            with pytest.raises(ValidationError, match="PORT must be positive"):
+                Settings(_env_file=decrypted)  # the app rejects it
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(4)}\nPORT={port}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid
+        if not valid:
+            assert "encrypted API_KEY is None" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_a_field_validator_that_reads_an_encrypted_value_does_not_pass(
+        self, tmp_path, monkeypatch
+    ):
+        """``PORT``'s validator checks it only when ``POLICY`` is ``strict``; the model has no other check.
+
+        Only a model-level check gave encrypted values stand-ins, so ``info.data`` held
+        ``POLICY``'s default, ``relaxed``, and validate passed a file the app, given the
+        decrypted ``strict``, rejects.
+        """
+        from pydantic import field_validator
+
+        class Settings(BaseSettings):
+            POLICY: str = "relaxed"
+            PORT: int = 8080
+
+            @field_validator("PORT")
+            @classmethod
+            def strict_port(cls, value, info):
+                if info.data.get("POLICY") == "strict" and value <= 0:
+                    raise ValueError("PORT must be positive under the strict policy")
+                return value
+
+        _without_env(monkeypatch, "POLICY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("POLICY=strict\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)  # the app, given the file with its value decrypted
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"POLICY={_dotenvx_ciphertext(6)}\nPORT=0\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is False
+        assert "read the encrypted POLICY" in result.type_errors[MODEL_ERROR_KEY]
+
+    @pytest.mark.parametrize(("port", "valid"), [("0", False), ("8080", True)])
+    def test_a_field_validator_that_reads_only_plaintext_still_judges_the_file(
+        self, tmp_path, port, valid
+    ):
+        """With a stand-in for the encrypted, required ``API_KEY``, ``PORT``'s own check runs."""
+        from pydantic import field_validator
+
+        class Settings(BaseSettings):
+            API_KEY: str
+            PORT: int = 8080
+
+            @field_validator("PORT")
+            @classmethod
+            def positive(cls, value):
+                if value <= 0:
+                    raise ValueError("PORT must be positive")
+                return value
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(8)}\nPORT={port}\n")
+
+        env = EnvParser().parse(env_file)
+        schema = SchemaLoader().extract_metadata(Settings)
+        result = Validator().validate(env, schema, check_encryption=False)
+
+        assert result.valid is valid
+        if valid:
+            assert result.type_errors == {}
+        else:
+            assert "PORT must be positive" in result.type_errors["PORT"]
+
     @pytest.mark.parametrize("name", ["PORT", "port", "Port"])
     def test_a_control_is_kept_from_an_exported_variable_of_any_case(
         self, tmp_path, monkeypatch, name

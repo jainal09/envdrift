@@ -12,6 +12,7 @@ printed every value and both exited 0.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -110,6 +111,18 @@ class TestEncryptCheckBindings:
                 report.warnings
             )
 
+    def test_a_sensitive_fields_own_name_stays_sensitive_under_a_prefix(
+        self, project: Path
+    ) -> None:
+        """The app reads ``MYAPP_DB_PW``, not ``db_pw``, but by its name ``db_pw`` holds that secret.
+
+        Before #951 the check matched only a field's own name, so it is kept: a name the
+        check flagged is never let through in plaintext.
+        """
+        report = _report(project, "db_pw=plainvalue\n", "Prefixed")
+
+        assert report.plaintext_secrets == {"db_pw"}
+
     def test_a_colon_assignment_of_a_bound_name_is_sensitive(self, project: Path) -> None:
         """dotenvx loads ``DB_PW: value`` and never encrypts it (#1050)."""
         report = _report(project, f"DB_PW: {_PROD_PW}\n", "Settings")
@@ -196,8 +209,14 @@ class TestFixTemplateBindings:
         assert 'NEW_PW="encrypted:YOUR_VALUE_HERE"' in template
         assert "# MYAPP_OPT=hi" in template
 
-    def test_the_filled_template_satisfies_every_required_field(self, project: Path) -> None:
-        """Pasted into the file, the template's names bind, so nothing is missing."""
+    def test_the_filled_template_satisfies_every_required_field(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pasted into the file, the template's names bind, so nothing is missing.
+
+        validate and the template share envdrift's binding rules, so pydantic-settings loads
+        the file too: each value reaches its field through the name the template wrote.
+        """
         env_file = project / ".env"
         env_file.write_text("", encoding="utf-8")
         schema = SchemaLoader().load_and_extract("appsettings_951:Prefixed", project)
@@ -209,3 +228,15 @@ class TestFixTemplateBindings:
 
         assert result.missing_required == set(), result.missing_required
         assert result.valid, (result.type_errors, result.extra_vars)
+        bound = {"MYAPP_DATABASE_URL", "MYAPP_DB_PW", "MYAPP_OPT", "X_TOK", "NEW_PW", "OLD_PW"}
+        for key in [key for key in os.environ if key.upper() in bound]:
+            monkeypatch.delenv(key)  # pydantic-settings reads the environment before the file
+        assert schema.model_class is not None
+        loaded = schema.model_class(_env_file=env_file).model_dump()
+        assert loaded == {
+            "DATABASE_URL": "",
+            "db_pw": "encrypted:YOUR_VALUE_HERE",
+            "token_value": "encrypted:YOUR_VALUE_HERE",
+            "legacy": "encrypted:YOUR_VALUE_HERE",
+            "OPT": "hi",
+        }

@@ -21,7 +21,13 @@ from pydantic import (
 from pydantic.warnings import PydanticDeprecatedSince20
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from envdrift.core.schema import FieldMetadata, SchemaLoader, SchemaLoadError, SchemaMetadata
+from envdrift.core.schema import (
+    FieldMetadata,
+    SchemaLoader,
+    SchemaLoadError,
+    SchemaMetadata,
+    _runs_a_user_function,
+)
 
 
 def test_field_metadata_helpers():
@@ -291,7 +297,7 @@ def test_checks_after_fields_without_a_model_class():
     assert SchemaMetadata(class_name="S", module_path="m").checks_after_fields is False
 
 
-def test_may_become_none_names_the_fields_the_app_can_find_none():
+def test_none_sources_name_the_fields_the_app_can_find_none():
     """A validator of the field's own can make a decrypted value None, and so can
     env_parse_none_str for a nullable field. pydantic's own validators (SecretStr's) cannot.
     """
@@ -314,16 +320,47 @@ def test_may_become_none_names_the_fields_the_app_can_find_none():
         TEXT: str = ""
 
     schema = SchemaLoader().extract_metadata(Settings)
-    can = [name for name in schema.fields if schema.may_become_none(name)]
+    can = [name for name in schema.fields if schema.none_from_validators(name)]
     assert can == ["VALIDATED", "ANNOTATED"]
+    assert not any(schema.none_from_text(name) for name in schema.fields)
+    assert schema.has_field_checks is True
     none_text = SchemaLoader().extract_metadata(NoneText)
-    assert none_text.may_become_none("NULLABLE") is True
-    assert none_text.may_become_none("TEXT") is False
+    assert none_text.none_from_text("NULLABLE") is True
+    assert none_text.none_from_text("TEXT") is False
+    assert none_text.none_from_validators("NULLABLE") is False
+    assert none_text.has_field_checks is False
 
 
-def test_may_become_none_without_a_readable_schema():
-    """What cannot be read is taken as possible: the checks then run with it None too."""
-    assert SchemaMetadata(class_name="S", module_path="m").may_become_none("API_KEY") is True
+def test_none_sources_without_a_readable_schema():
+    """What cannot be read is taken as possible: the checks then run with the value None too."""
+    schema = SchemaMetadata(class_name="S", module_path="m")
+
+    assert schema.none_from_validators("API_KEY") is True
+    assert schema.none_from_text("API_KEY") is False
+    assert schema.has_field_checks is True
+
+
+@pytest.mark.parametrize(
+    ("module", "apps"),
+    [
+        ("pydantic", False),
+        ("pydantic.types", False),
+        ("pydantic_core._pydantic_core", False),
+        ("pydantic_settings.main", False),
+        ("pydantic_app", True),
+        ("myapp.validators", True),
+    ],
+)
+def test_a_validator_of_a_module_named_like_pydantic_is_the_apps(module: str, apps: bool):
+    """``pydantic_app`` is a module of the app's, not pydantic's: its validators can return None."""
+
+    def check(value):
+        return value
+
+    check.__module__ = module
+    node = {"type": "function-after", "function": {"type": "no-info", "function": check}}
+
+    assert _runs_a_user_function(node) is apps
 
 
 def test_extract_metadata_alias_path_uses_first_component_without_prefix():

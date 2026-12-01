@@ -216,14 +216,22 @@ def _schema_has(node: object, found: Callable[[Mapping[str, Any]], bool]) -> boo
     )
 
 
+_PYDANTIC_PACKAGES = frozenset(("pydantic", "pydantic_core", "pydantic_settings"))
+
+
 def _runs_a_user_function(node: Mapping[str, Any]) -> bool:
-    """Whether ``node`` validates with a function of the model's, not of pydantic's own."""
+    """Whether ``node`` validates with a function of the model's, not of pydantic's own.
+
+    pydantic's are those of its packages: a module of the app's own may be named
+    ``pydantic_app``.
+    """
     if node.get("type") not in _VALIDATOR_FUNCTIONS:
         return False
     holder = node.get("function")
     function = holder.get("function") if isinstance(holder, Mapping) else holder
     function = getattr(function, "func", function)  # a functools.partial
-    return not str(getattr(function, "__module__", "") or "").startswith("pydantic")
+    module = str(getattr(function, "__module__", "") or "")
+    return module.partition(".")[0] not in _PYDANTIC_PACKAGES
 
 
 @dataclass
@@ -314,24 +322,51 @@ class SchemaMetadata:
             return True
         return getattr(self.model_class, "__pydantic_post_init__", None) is not None
 
-    def may_become_none(self, field_name: str) -> bool:
-        """Whether the app can find ``field_name`` None though its variable holds text.
+    @property
+    def has_field_checks(self) -> bool:
+        """Whether a field has a validator of the model's own (``field_validator``, ``Annotated``).
 
-        A validator of the field's own can return None, for a value that turns a feature
-        off (``"disabled"``), and ``env_parse_none_str`` makes None of its text. validate
-        cannot tell either from a ciphertext. pydantic's own validators (``SecretStr``'s)
-        return no None for text. True when the model's core schema cannot be read.
+        Such a validator can read another field's value through ``info.data``: given an
+        encrypted field's default, a check of ``PORT`` run only when ``POLICY`` is
+        ``strict`` passed a file whose encrypted ``POLICY`` is. True when the model's core
+        schema cannot be read.
         """
         fields = _model_fields_core_schema(self.model_class)
-        entry = (fields.get("fields") or {}).get(field_name) if fields is not None else None
-        if not isinstance(entry, Mapping):
+        if fields is None:
             return True
-        if _schema_has(entry.get("schema"), _runs_a_user_function):
-            return True
-        none_str = (getattr(self.model_class, "model_config", None) or {}).get("env_parse_none_str")
-        return none_str is not None and _schema_has(
-            entry.get("schema"), lambda node: node.get("type") in ("nullable", "none")
+        entries = (fields.get("fields") or {}).values()
+        return any(_schema_has(entry, _runs_a_user_function) for entry in entries)
+
+    def none_from_validators(self, field_name: str) -> bool:
+        """Whether a validator of ``field_name``'s own can make its value None.
+
+        One can return None for a value that turns a feature off (``"disabled"``), and
+        validate cannot tell that from a ciphertext. pydantic's own validators
+        (``SecretStr``'s) return no None for text. True when the field's schema cannot be
+        read.
+        """
+        entry = self._field_core_schema(field_name)
+        return entry is None or _schema_has(entry, _runs_a_user_function)
+
+    def none_from_text(self, field_name: str) -> bool:
+        """Whether ``env_parse_none_str`` can make ``field_name``'s value None.
+
+        pydantic-settings turns that text into None before any validator runs, so a
+        ``mode="before"`` model validator sees None too.
+        """
+        config = getattr(self.model_class, "model_config", None) or {}
+        entry = self._field_core_schema(field_name)
+        return (
+            config.get("env_parse_none_str") is not None
+            and entry is not None
+            and _schema_has(entry, lambda node: node.get("type") in ("nullable", "none"))
         )
+
+    def _field_core_schema(self, field_name: str) -> Mapping[str, Any] | None:
+        """The ``model-field`` node of ``field_name`` in the model's core schema, or None."""
+        fields = _model_fields_core_schema(self.model_class)
+        entry = (fields.get("fields") or {}).get(field_name) if fields is not None else None
+        return entry if isinstance(entry, Mapping) else None
 
 
 class SchemaLoadError(Exception):

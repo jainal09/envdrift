@@ -73,14 +73,17 @@ def windows_word(text: str) -> str:
     as escaping it: ``"\\\\server\\my share\\"`` ran on into the next word, so a word's trailing
     backslashes are doubled. A Windows file name cannot hold a double quote, but a git ref
     can (``release"blue``): it is doubled, which cmd.exe passes on and PowerShell reads as
-    one double quote, though Windows PowerShell 5.1 then passes it on unescaped. The shells
+    one double quote, though Windows PowerShell 5.1 then passes it on unescaped. The
+    backslashes before one are doubled too, or the program read them as escaping it, and
+    ``a\\"b`` lost its backslash. The shells
     still read ``%``, ``!``, ``$``, a backtick and a curly double quote inside double quotes,
     and no quoting stops both: :func:`expansion_note` warns about those, and about that.
     """
     if re.fullmatch(r"[\w.:\\/-][\w.:\\/~-]*", text):
         return text
     trailing = len(text) - len(text.rstrip("\\"))
-    return '"' + text.replace('"', '""') + "\\" * trailing + '"'
+    doubled = re.sub(r'(\\*)"', lambda quote: quote[1] * 2 + '""', text)
+    return '"' + doubled + "\\" * trailing + '"'
 
 
 def expansion_note(*words: str) -> str:

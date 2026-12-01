@@ -47,6 +47,7 @@ def _envdrift(cwd: Path, *args: str) -> tuple[int, str]:
     """
     env = {k: v for k, v in os.environ.items() if k != "FORCE_COLOR"}
     env.update(PYTHONIOENCODING="utf-8:strict", NO_COLOR="1", COLUMNS="200")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")  # a source checkout
     result = subprocess.run(  # nosec B603
         [sys.executable, "-m", "envdrift", *args],
         cwd=cwd,

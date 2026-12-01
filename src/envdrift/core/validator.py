@@ -308,6 +308,25 @@ def _is_ciphertext(value: str) -> bool:
     return _PARSER._detect_encryption_status(value)[0] is EncryptionStatus.ENCRYPTED
 
 
+def _bound_values(
+    schema: SchemaMetadata, env_by_name: dict[str, EnvVar]
+) -> list[tuple[str, FieldMetadata, str, str]]:
+    """The fields the file binds, in declaration order: name, metadata, model input key, value."""
+    bound: list[tuple[str, FieldMetadata, str, str]] = []
+    for field_name, field_meta in schema.fields.items():
+        binding = _bound_env_binding(
+            field_meta,
+            env_by_name,
+            schema.case_sensitive,
+            ignore_empty=schema.env_ignore_empty,
+        )
+        if binding is not None:
+            binding_name, env_var = binding
+            model_input_key = binding_name if field_meta.alias is not None else field_name
+            bound.append((field_name, field_meta, model_input_key, env_var.value))
+    return bound
+
+
 def _collect_constraint_values(
     schema: SchemaMetadata, env_by_name: dict[str, EnvVar]
 ) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
@@ -329,18 +348,7 @@ def _collect_constraint_values(
     encrypted value too, and is skipped with it: its plaintext judged the check, and a
     file passed whose decrypted value the app rejects.
     """
-    bound: list[tuple[str, FieldMetadata, str, str]] = []
-    for field_name, field_meta in schema.fields.items():
-        binding = _bound_env_binding(
-            field_meta,
-            env_by_name,
-            schema.case_sensitive,
-            ignore_empty=schema.env_ignore_empty,
-        )
-        if binding is not None:
-            binding_name, env_var = binding
-            model_input_key = binding_name if field_meta.alias is not None else field_name
-            bound.append((field_name, field_meta, model_input_key, env_var.value))
+    bound = _bound_values(schema, env_by_name)
     read_by_key = {key: value for _, _, key, value in bound}
     values: dict[str, Any] = {}
     ciphertext_fields: dict[str, tuple[str, str]] = {}
@@ -410,7 +418,7 @@ class _StandIn:
     decrypted ``strict``, rejects. No check can judge a value without its plaintext, so a
     read raises ``_EncryptedValueReadError``, and validation fails, saying so. ``is None`` is
     no read: a value its own validators can make None is checked as None too
-    (``_report_checks_that_find_none``). Whether the value is true is: ``FLAG=false``
+    (``_checks_that_find_none``). Whether the value is true is: ``FLAG=false``
     decrypts as false, dotenvx encrypts an empty ``API_KEY=`` too, and
     ``str_strip_whitespace`` makes ``""`` of spaces. So is its type:
     ``isinstance(API_KEY, str)`` was false of the stand-in, which
@@ -530,38 +538,68 @@ def _stand_in_model(
     )
 
 
-def _report_checks_that_find_none(
+def _checks_that_find_none(
     schema: SchemaMetadata,
-    ciphertexts: Mapping[str, str],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
     placed: Collection[str],
     given: Mapping[str, Any],
-    result: ValidationResult,
-) -> None:
-    """Fail the file when the model's checks judge it otherwise with an encrypted value None.
+) -> dict[str, str]:
+    """The model error when the model's checks judge the file otherwise with a value None.
 
     The stand-in is never None, and ``is None`` asks it nothing. A validator of the field's
-    own can make the decrypted value None (``"disabled"``), as can ``env_parse_none_str``,
-    and a check of ``PORT`` run only without a key passed a file the app rejects. So the
-    checks run again with each such value None (``SchemaMetadata.may_become_none``): a
+    own can make the decrypted value None (``"disabled"``), and a check of ``PORT`` run
+    only without a key passed a file the app rejects: the checks run again with the field
+    None (``SchemaMetadata.none_from_validators``). ``env_parse_none_str`` makes None of
+    the text itself, before any validator, so a ``mode="before"`` model validator sees it:
+    the checks run again with None in the input (``SchemaMetadata.none_from_text``). A
     different verdict means they depend on what envdrift cannot see. Run only once the
-    checks passed with every stand-in kept; ``given`` is the input they were given.
+    checks passed with the fields of ``placed`` holding their stand-ins, from ``given``,
+    the input they were given; an empty dict when no run judges otherwise.
     """
     model_class = schema.model_class
-    if model_class is None or any(name in result.type_errors for name in placed):
-        return
-    for field_name in sorted(name for name in placed if schema.may_become_none(name)):
-        try:
-            _stand_in_model(model_class, ciphertexts, as_none={field_name}).model_validate(
-                dict(given)
-            )
-        except Exception:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"a check of the model judges this file otherwise when the encrypted "
-                f"{field_name} is None, which its own validators or env_parse_none_str can "
-                "make it, so the model's own validators could not judge this file",
-            )
-            return
+    if model_class is None:
+        return {}
+    ciphertexts = {name: ciphertext_fields[name][1] for name in placed}
+    for field_name in sorted(placed):
+        runs: list[tuple[frozenset[str], dict[str, Any]]] = []
+        if schema.none_from_validators(field_name):
+            runs.append((frozenset({field_name}), dict(given)))
+        if schema.none_from_text(field_name):
+            runs.append((frozenset(), {**given, ciphertext_fields[field_name][0]: None}))
+        for as_none, values in runs:
+            try:
+                _stand_in_model(model_class, ciphertexts, as_none).model_validate(values)
+            except Exception:
+                return {
+                    MODEL_ERROR_KEY: f"a check of the model judges this file otherwise when "
+                    f"the encrypted {field_name} is None, which its own validators or "
+                    "env_parse_none_str can make it, so the model's own validators could not "
+                    "judge this file"
+                }
+    return {}
+
+
+def _record_unfinished_checks(
+    exc: Exception, stand_ins: Collection[str], result: ValidationResult
+) -> None:
+    """Record that the model's checks raised ``exc``, no validation error, and did not finish.
+
+    A model-level ``@model_validator`` or ``model_post_init`` can raise one; the base-type
+    check already ran, so a constraint-pass failure must not crash validate (#443 review).
+    With a stand-in in place, it may be the cause (an encrypted int is its ciphertext text
+    here), and either way the checks did not finish, which is no PASS (#1034).
+    """
+    if stand_ins:
+        result.type_errors.setdefault(
+            MODEL_ERROR_KEY,
+            f"the model's validators raised {type(exc).__name__} and did not "
+            f"finish, so they did not check this file ({_stand_in_note(stand_ins)})",
+        )
+    else:
+        result.warnings.append(
+            f"Model-level validation raised {type(exc).__name__}; "
+            "re-run the model directly for details"
+        )
 
 
 def _report_nested_stand_ins(
@@ -595,11 +633,14 @@ def _model_with_stand_ins(
 ) -> tuple[type[BaseSettings], set[str]]:
     """The model the constraint pass validates with, and the fields given a stand-in.
 
-    Every field whose value is encrypted gets one when the model has model-level checks
-    (``SchemaMetadata.has_model_checks``). Left out, a required one was reported missing,
-    which stopped the checks that run once every field is valid (#1034), and an optional
-    one was judged by its default: a validator that requires the value failed a file
-    whose value is only encrypted (#1032).
+    Every field whose value is encrypted gets one when the model has checks of its own:
+    model-level ones (``SchemaMetadata.has_model_checks``) or a field validator, which can
+    read another field through ``info.data`` (``SchemaMetadata.has_field_checks``). Left
+    out, a required one was reported missing, which stopped the checks that run once every
+    field is valid (#1034), and an optional one was judged by its default: a validator that
+    requires the value failed a file whose value is only encrypted (#1032), and one that
+    checks ``PORT`` only when ``POLICY`` is ``strict`` passed a file whose encrypted
+    ``POLICY`` is.
 
     A field that reads its value from inside the JSON value of its variable (an
     ``AliasPath`` with more components) gets none: no ciphertext reaches it there, so the
@@ -608,7 +649,7 @@ def _model_with_stand_ins(
     validation, saying the model's own validators could not run: its default, even a valid
     one, is not the value the app reads.
     """
-    if not ciphertext_fields or not schema.has_model_checks:
+    if not ciphertext_fields or not (schema.has_model_checks or schema.has_field_checks):
         return model_class, set()
     nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
     needed = {name: ciphertext_fields[name][1] for name in ciphertext_fields.keys() - nested}
@@ -916,25 +957,12 @@ class Validator:
                 "model's own validators could not judge this file",
             )
         except Exception as exc:
-            # A model-level @model_validator / model_post_init can raise a
-            # non-ValidationError; the base-type check already ran, so a
-            # constraint-pass failure must not crash validate (#443 review).
-            if stand_ins:
-                # The stand-in may be the cause: an encrypted int is its ciphertext text
-                # here. Either way the checks did not finish, which is no PASS (#1034).
-                result.type_errors.setdefault(
-                    MODEL_ERROR_KEY,
-                    f"the model's validators raised {type(exc).__name__} and did not "
-                    f"finish, so they did not check this file ({_stand_in_note(stand_ins)})",
-                )
-            else:
-                result.warnings.append(
-                    f"Model-level validation raised {type(exc).__name__}; "
-                    "re-run the model directly for details"
-                )
-        else:
-            ciphertexts = {name: ciphertext_fields[name][1] for name in stand_ins}
-            _report_checks_that_find_none(schema, ciphertexts, placed, given, result)
+            _record_unfinished_checks(exc, stand_ins, result)
+        else:  # a field that lost its stand-in already fails the file
+            kept = set(placed) - result.type_errors.keys()
+            result.type_errors.update(
+                _checks_that_find_none(schema, ciphertext_fields, kept, given)
+            )
 
     def is_value_suspicious(self, value: str) -> bool:
         """

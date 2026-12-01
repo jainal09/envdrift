@@ -69,7 +69,7 @@ envdrift diff .env.dev .env.prod -s config.settings:Settings -d /app/backend
 Output format: `table` (default) or `json`. The value is case-insensitive
 (`JSON` is accepted); any other value exits with code 1 instead of silently
 falling back to the table view. In `json` mode, stdout is always pure JSON —
-diagnostics such as a line diff cannot parse are routed to stderr, and **errors
+diagnostics such as a line that `diff` cannot parse are routed to stderr, and **errors
 on the failure path, such as a `--schema` that cannot be loaded, are emitted as a
 clean `{"error": "…"}` object** (no ANSI, no Rich prose, even under `FORCE_COLOR=1`)
 so a `--format json > drift.json` capture stays parseable.
