@@ -804,6 +804,23 @@ class TestDecodeAndBindingOptionsParity:
         assert real_merge is True
         assert res_merge.valid is True, res_merge.type_errors
 
+        class NonNullableDbSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_nested_delimiter="__",
+                env_parse_none_str="NULL",
+            )
+            db: RequiredDb
+
+        res_top_null, real_top_null = _validate(
+            monkeypatch,
+            tmp_path,
+            NonNullableDbSettings,
+            "DB=NULL\nDB__HOST=localhost\n",
+        )
+        assert real_top_null is False
+        assert res_top_null.valid is False
+        assert "db" in res_top_null.type_errors
+
     def test_nested_null_or_non_dict_parent_and_non_dict_target_fail_closed(
         self, monkeypatch, tmp_path
     ):
@@ -986,3 +1003,113 @@ class TestDecodeAndBindingOptionsParity:
         res_te, real_te = _validate(monkeypatch, tmp_path, NestedTypeErrSettings, "DB__PORT=5432\n")
         assert real_te is False
         assert res_te.valid is False
+
+    def test_extra_forbid_dual_binding_fallback_parse_none_and_unknown_prefix_target(
+        self, monkeypatch, tmp_path
+    ):
+        """Dual bindings under extra='forbid', raw fallback parse_none_str, and unknown target."""
+        from pydantic import AliasChoices
+
+        class DualBindingSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                populate_by_name=True,
+                extra="forbid",
+            )
+            token: int = Field(alias="tok")
+
+        for content, expected_valid in (
+            ("tok=1\n", True),
+            ("token=2\n", True),
+            ("APP_tok=1\n", True),
+            ("APP_tok=1\ntoken=2\n", True),
+            ("APP_tok=1\ntok=2\n", True),
+            ("tok=1\ntoken=2\n", False),
+        ):
+            res, real_ok = _validate(monkeypatch, tmp_path, DualBindingSettings, content)
+            assert real_ok is expected_valid, content
+            assert res.valid is expected_valid, (content, res.extra_vars, res.type_errors)
+            if not expected_valid:
+                assert "token" in res.extra_vars
+
+        class CaseSensitiveDualSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                populate_by_name=True,
+                case_sensitive=True,
+                extra="forbid",
+            )
+            token: int = Field(alias="TOK")
+
+        for content, expected_valid in (
+            ("TOK=1\n", True),
+            ("token=2\n", True),
+            ("APP_TOK=1\n", True),
+            ("APP_TOK=1\ntoken=2\n", True),
+            ("APP_TOK=1\nTOK=2\n", True),
+            ("TOK=1\ntoken=2\n", False),
+        ):
+            res_cs, real_cs = _validate(monkeypatch, tmp_path, CaseSensitiveDualSettings, content)
+            assert real_cs is expected_valid, content
+            assert res_cs.valid is expected_valid, (content, res_cs.extra_vars)
+            if not expected_valid:
+                assert "token" in res_cs.extra_vars
+
+        class DualChoicesSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                extra="forbid",
+            )
+            x: int = Field(validation_alias=AliasChoices("main", "old"))
+
+        res_ok, real_c_ok = _validate(
+            monkeypatch, tmp_path, DualChoicesSettings, "APP_OLD=5\nMAIN=6\n"
+        )
+        assert real_c_ok is True
+        assert res_ok.valid is True
+
+        res_bad, real_c_bad = _validate(
+            monkeypatch, tmp_path, DualChoicesSettings, "APP_MAIN=5\nOLD=6\n"
+        )
+        assert real_c_bad is False
+        assert res_bad.valid is False
+        assert "OLD" in res_bad.extra_vars
+
+        class FallbackNoneStrSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                extra="ignore",
+                env_parse_none_str="null",
+            )
+            name: str
+            port: int | None = None
+
+        res_name, real_name = _validate(
+            monkeypatch, tmp_path, FallbackNoneStrSettings, "APP_NAME=null\n"
+        )
+        assert real_name is True
+        assert res_name.valid is True, res_name.type_errors
+
+        res_port, real_port = _validate(
+            monkeypatch, tmp_path, FallbackNoneStrSettings, "APP_NAME=ok\nAPP_PORT=null\n"
+        )
+        assert real_port is False
+        assert res_port.valid is False
+        assert "port" in res_port.type_errors
+
+        class TypoTargetSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="Variable",  # type: ignore[typeddict-item]
+                extra="ignore",
+            )
+            port: int = 8080
+
+        res_typo, real_typo = _validate(monkeypatch, tmp_path, TypoTargetSettings, "PORT=abc\n")
+        assert real_typo is False
+        assert res_typo.valid is False
+        assert "port" in res_typo.type_errors

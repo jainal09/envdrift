@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 import re
 import sys
@@ -524,10 +525,38 @@ def _is_declared_or_exempt_var(
     return bool(nested_prefixes) and norm_name.startswith(nested_prefixes)
 
 
+def _unconsumed_field_entries(
+    schema: SchemaMetadata, env_by_name: Mapping[str, EnvVar]
+) -> list[_EffectiveFieldBinding]:
+    """Input entries written by ``DotEnvSettingsSource`` that no field's winner consumes."""
+    entries_per_field = [
+        _effective_field_entries(
+            fm, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
+        )
+        for fm in schema.fields.values()
+    ]
+    winning_keys: set[str] = set()
+    for fm, entries in zip(schema.fields.values(), entries_per_field, strict=False):
+        if not entries:
+            continue
+        winner = next(
+            (entries[k] for k in dict.fromkeys(_field_input_keys(fm)) if k in entries),
+            next(iter(entries.values())),
+        )
+        winning_keys.add(winner.input_key)
+    return [
+        entry
+        for entries in entries_per_field
+        for key, entry in entries.items()
+        if key not in winning_keys
+    ]
+
+
 def _check_extra_vars(
     env_file: EnvFile,
     schema: SchemaMetadata,
     schema_names: set[str],
+    env_by_name: Mapping[str, EnvVar],
     result: ValidationResult,
 ) -> None:
     """Record variables the schema does not declare.
@@ -545,6 +574,8 @@ def _check_extra_vars(
         for name, env_var in env_file.variables.items()
         if not _is_declared_or_exempt_var(name, env_var, schema, schema_names, nested_prefixes)
     }
+    if schema.extra_policy == "forbid":
+        extra.update(entry.env_var.name for entry in _unconsumed_field_entries(schema, env_by_name))
     if not extra:
         return
     if schema.extra_policy == "forbid":
@@ -624,10 +655,10 @@ def _input_value(
     member falls back to the raw string. A plain complex field with invalid JSON was
     already reported by the base check, so it is not fed.
     """
-    if schema.env_parse_none_str is not None and value == schema.env_parse_none_str:
-        return None
     if raw_only:
         return value
+    if schema.env_parse_none_str is not None and value == schema.env_parse_none_str:
+        return None
     is_complex, allow_parse_failure = field_complexity(
         field_meta.field_type, field_meta.type_metadata
     )
@@ -692,6 +723,10 @@ def _collect_constraint_values(
             values[model_input_key] = fed
             if key_owners is not None:
                 key_owners.setdefault(model_input_key, set()).add(field_name)
+
+    for entry in _unconsumed_field_entries(schema, env_by_name):
+        if entry.input_key not in values and not _is_ciphertext(entry.env_var.value):
+            values[entry.input_key] = entry.env_var.value
 
     return values, ciphertext_fields
 
@@ -1016,6 +1051,21 @@ def _raise_if_stand_in(obj: object) -> None:
         raise _EncryptedValueReadError(obj.names)
 
 
+def _on_monitored_call(_code: Any, _offset: Any, fn: Any, arg0: Any) -> None:
+    if fn is type:
+        _raise_if_stand_in(arg0)
+        return
+    if not isinstance(fn, functools.partial):
+        return
+    bound_args: list[Any] = []
+    target: Any = fn
+    while isinstance(target, functools.partial):
+        bound_args.extend(target.args)
+        target = target.func
+    if target is type:
+        _raise_if_stand_in(bound_args[0] if bound_args else arg0)
+
+
 def _start_type_monitoring() -> tuple[Any, int] | None:
     monitoring = getattr(sys, "monitoring", None)
     if monitoring is None:
@@ -1028,11 +1078,7 @@ def _start_type_monitoring() -> tuple[Any, int] | None:
         except ValueError:
             continue
         try:
-            monitoring.register_callback(
-                tool_id,
-                monitoring.events.CALL,
-                lambda _c, _o, fn, arg0: _raise_if_stand_in(arg0) if fn is type else None,
-            )
+            monitoring.register_callback(tool_id, monitoring.events.CALL, _on_monitored_call)
             monitoring.set_events(tool_id, monitoring.events.CALL)
         except Exception:
             monitoring.register_callback(tool_id, monitoring.events.CALL, None)
@@ -1638,7 +1684,7 @@ class Validator:
 
         self._check_missing(schema, env_by_name, result)
         if check_extra:
-            _check_extra_vars(env_file, schema, schema_names, result)
+            _check_extra_vars(env_file, schema, schema_names, env_by_name, result)
         if check_encryption:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
@@ -1784,11 +1830,11 @@ class Validator:
         )
         raw_options = EnvDecodeOptions(
             enable_decoding=False,
-            parse_none_str=schema.env_parse_none_str,
+            parse_none_str=None,
         )
         raw_skip_options = EnvDecodeOptions(
             enable_decoding=False,
-            parse_none_str=schema.env_parse_none_str,
+            parse_none_str=None,
             skip_post_decode=True,
         )
         for field_name, field_meta in schema.fields.items():

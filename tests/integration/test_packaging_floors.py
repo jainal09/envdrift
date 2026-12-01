@@ -89,7 +89,7 @@ def typer_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _venv_bin(venv, "envdrift")
 
 
-def _run_cli(cli: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(cli: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = _uv_env()
     env["COLUMNS"] = "200"
     return subprocess.run(
@@ -97,6 +97,7 @@ def _run_cli(cli: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
         timeout=_CLI_TIMEOUT,
         check=False,
     )
@@ -122,3 +123,97 @@ def test_cli_version_runs_at_declared_typer_floor(typer_floor_cli: Path) -> None
     )
     assert result.returncode == 0, f"envdrift version crashed at the typer floor: {combined}"
     assert "envdrift" in combined
+
+
+@pytest.fixture(scope="module")
+def pydantic_settings_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Install envdrift with pydantic-settings pinned to its declared floor (#1132)."""
+    if _UV is None:
+        pytest.skip("uv binary not available")
+
+    floor = declared_dependency_floor("pydantic-settings")
+    venv = tmp_path_factory.mktemp("pydantic-settings-floor") / "venv"
+
+    create = subprocess.run(
+        [_UV, "venv", "--python", sys.executable, str(venv)],
+        capture_output=True,
+        text=True,
+        env=_uv_env(),
+        timeout=_INSTALL_TIMEOUT,
+        check=False,
+    )
+    assert create.returncode == 0, f"uv venv failed: {create.stdout}\n{create.stderr}"
+
+    install = subprocess.run(
+        [
+            _UV,
+            "pip",
+            "install",
+            "--python",
+            str(_venv_bin(venv, "python")),
+            str(REPO_ROOT),
+            f"pydantic-settings=={floor}",
+        ],
+        capture_output=True,
+        text=True,
+        env=_uv_env(),
+        timeout=_INSTALL_TIMEOUT,
+        check=False,
+    )
+    assert install.returncode == 0, (
+        f"installing envdrift with pydantic-settings=={floor} (the declared floor) failed: "
+        f"{install.stdout}\n{install.stderr}"
+    )
+    return _venv_bin(venv, "envdrift")
+
+
+def test_validate_parity_at_declared_pydantic_settings_floor(
+    pydantic_settings_floor_cli: Path, tmp_path: Path
+) -> None:
+    """``envdrift validate`` matches ``BaseSettings`` at the declared floor (#1132)."""
+    schema_file = tmp_path / "settings.py"
+    schema_file.write_text(
+        "from typing import Annotated\n"
+        "from pydantic import Field\n"
+        "from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict\n"
+        "type RawTags = Annotated[list[str], NoDecode]\n"
+        "class Settings(BaseSettings):\n"
+        "    model_config = SettingsConfigDict(\n"
+        "        env_prefix='APP_',\n"
+        "        env_prefix_target='alias',\n"
+        "        populate_by_name=True,\n"
+        "        case_sensitive=True,\n"
+        "        extra='forbid',\n"
+        "    )\n"
+        "    token: int = Field(alias='TOK')\n",
+        encoding="utf-8",
+    )
+    env_ok = tmp_path / ".env.ok"
+    env_ok.write_text("APP_TOK=42\n", encoding="utf-8")
+    ok_res = _run_cli(
+        pydantic_settings_floor_cli,
+        "validate",
+        str(env_ok),
+        "--schema",
+        "settings:Settings",
+        "--no-check-encryption",
+        "--ci",
+        cwd=tmp_path,
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+
+    env_bad = tmp_path / ".env.bad"
+    env_bad.write_text("TOK=1\ntoken=2\n", encoding="utf-8")
+    bad_res = _run_cli(
+        pydantic_settings_floor_cli,
+        "validate",
+        str(env_bad),
+        "--schema",
+        "settings:Settings",
+        "--no-check-encryption",
+        "--ci",
+        cwd=tmp_path,
+    )
+    bad_out = " ".join((bad_res.stdout + bad_res.stderr).split())
+    assert bad_res.returncode == 1, bad_out
+    assert "token" in bad_out

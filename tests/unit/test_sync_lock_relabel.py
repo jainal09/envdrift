@@ -230,22 +230,25 @@ def test_a_failed_relabel_puts_back_the_files_symlinks_point_to(
     assert {path: path.read_bytes() for path in before} == before
 
 
-def test_maybe_relabel_mismatched_key_fails_closed_on_concurrent_change(
+def test_maybe_relabel_mismatched_key_handles_concurrent_non_relabel_and_key_swap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """If ``relabel_key(apply=True)`` skips or swaps keys after preview, lock records an error."""
+    """``"none"``/``"no_key"`` return False like ``main``; key swap fails closed; timeout cause."""
+    import subprocess
     from types import SimpleNamespace
 
     import envdrift.cli_commands.sync_lock_helpers as helpers_mod
     from envdrift.cli_commands.sync_lock_helpers import (
         LockRequest,
         _handle_dotenvx_relabel,
+        _key_cannot_decrypt,
         _LockEncryptContext,
         _LockFile,
         _LockState,
     )
     from envdrift.cli_commands.sync_lock_relabel import RelabelOutcome
     from envdrift.encryption import EncryptionProvider
+    from envdrift.integrations.dotenvx import DotenvxError, DotenvxWrapper
 
     monkeypatch.setattr(helpers_mod, "_key_cannot_decrypt", lambda *_a, **_kw: None)
 
@@ -253,15 +256,6 @@ def test_maybe_relabel_mismatched_key_fails_closed_on_concurrent_change(
     keys_file = tmp_path / ".env.keys"
     env_file.write_text("A=encrypted:x\n", encoding="utf-8")
     keys_file.write_text(f"DOTENV_PRIVATE_KEY={K1}\n", encoding="utf-8")
-
-    calls = 0
-
-    def fake_relabel(_env: Path, _keys: Path, _expected: str, *, apply: bool) -> RelabelOutcome:
-        nonlocal calls
-        calls += 1
-        if not apply:
-            return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
-        return RelabelOutcome("none", message="concurrent edit")
 
     request = LockRequest(
         config_file=None,
@@ -276,25 +270,81 @@ def test_maybe_relabel_mismatched_key_fails_closed_on_concurrent_change(
         check_only=False,
         all_files=False,
     )
-    context = _LockEncryptContext(
-        request=request,
-        command=SimpleNamespace(),  # type: ignore[arg-type]
-        encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
-        sops_kwargs={},
-        partial_clear=set(),
-        partial_combined=set(),
-        runtime=SimpleNamespace(relabel_key=fake_relabel),  # type: ignore[arg-type]
-    )
     lock_file = _LockFile(
         mapping=SimpleNamespace(),  # type: ignore[arg-type]
         env_file=env_file,
         keys_file=keys_file,
         environment="production",
     )
-    state = _LockState()
 
-    handled = _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", context, state)
-    assert handled is True
-    assert calls == 2
-    assert state.relabeled == 0
-    assert any("key file changed during relabel" in err for err in state.errors)
+    # 1. Concurrent "none" / "no_key" returns False without reporting a relabel so mismatch runs.
+    for apply_outcome in (
+        RelabelOutcome("none"),
+        RelabelOutcome("no_key", message="keys file has no matching key"),
+    ):
+        calls = 0
+
+        def fake_non_relabel(
+            _env: Path,
+            _keys: Path,
+            _expected: str,
+            *,
+            apply: bool,
+            _out: RelabelOutcome = apply_outcome,
+        ) -> RelabelOutcome:
+            nonlocal calls
+            calls += 1
+            if not apply:
+                return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
+            return _out
+
+        ctx = _LockEncryptContext(
+            request=request,
+            command=SimpleNamespace(),  # type: ignore[arg-type]
+            encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
+            sops_kwargs={},
+            partial_clear=set(),
+            partial_combined=set(),
+            runtime=SimpleNamespace(relabel_key=fake_non_relabel),  # type: ignore[arg-type]
+        )
+        state = _LockState()
+        handled = _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", ctx, state)
+        assert handled is False
+        assert calls == 2
+        assert state.relabeled == 0
+        assert state.errors == []
+        if apply_outcome.action == "no_key":
+            assert any("keys file has no matching key" in w for w in state.warnings)
+
+    # 2. Concurrent key-value swap during relabel fails closed instead of normalizing an unchecked key.
+    def fake_swapped(_env: Path, _keys: Path, _expected: str, *, apply: bool) -> RelabelOutcome:
+        if not apply:
+            return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
+        return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K2)
+
+    swap_ctx = _LockEncryptContext(
+        request=request,
+        command=SimpleNamespace(),  # type: ignore[arg-type]
+        encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
+        sops_kwargs={},
+        partial_clear=set(),
+        partial_combined=set(),
+        runtime=SimpleNamespace(relabel_key=fake_swapped),  # type: ignore[arg-type]
+    )
+    swap_state = _LockState()
+    assert _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", swap_ctx, swap_state) is True
+    assert swap_state.relabeled == 0
+    assert any("key file changed during relabel" in err for err in swap_state.errors)
+
+    # 3. subprocess.TimeoutExpired chained into DotenvxError without "timed out" in str(exc)
+    #    reports "could not check", never "Replace each value ... with its plaintext".
+    def raise_timeout_expired(*_a, **_kw):
+        err = DotenvxError("dotenvx check aborted")
+        err.__cause__ = subprocess.TimeoutExpired(cmd=["dotenvx"], timeout=5)
+        raise err
+
+    monkeypatch.setattr(DotenvxWrapper, "check_decryption", raise_timeout_expired)
+    timeout_state = _LockState()
+    assert _key_cannot_decrypt(lock_file, K1, "A=encrypted:x\n", timeout_state) is True
+    assert any("could not check that" in err for err in timeout_state.errors)
+    assert not any("Replace each value" in err for err in timeout_state.errors)

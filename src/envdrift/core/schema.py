@@ -53,7 +53,7 @@ def _prefix_for_target(binding_cfg: _EnvBindingConfig, targets: tuple[str, ...])
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
     raw_target = binding_cfg.env_prefix_target
-    target = raw_target if raw_target in ("variable", "alias", "all") else "variable"
+    target = "variable" if raw_target is None else raw_target
     return env_prefix if target in targets else ""
 
 
@@ -766,7 +766,7 @@ def _extract_model_config(
     validate_by_alias, validate_by_name = _allows_field_name_binding(model_config)
     binding_cfg = _EnvBindingConfig(
         raw_env_prefix=_config_value(model_config, "env_prefix", ""),
-        env_prefix_target=_config_value(model_config, "env_prefix_target", "variable"),
+        env_prefix_target=_config_value(model_config, "env_prefix_target", None),
         case_sensitive=case_sensitive,
         validate_by_alias=validate_by_alias,
         validate_by_name=validate_by_name,

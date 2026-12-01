@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -351,6 +352,24 @@ def _handle_lock_provider_mismatch(
     return True
 
 
+def _handle_non_relabel_outcome(
+    file: _LockFile, outcome: RelabelOutcome, state: _LockState
+) -> bool | None:
+    """Handle ``"none"``, ``"no_key"``, or ``"failed"`` relabel outcomes like ``main``."""
+    if outcome.action == "none":
+        return False
+    if outcome.action == "no_key":
+        _print_line(
+            "  [yellow]![/yellow] {} [yellow]- warning: {}[/yellow]", file.env_file, outcome.message
+        )
+        state.warnings.append(f"{file.env_file}: {outcome.message}")
+        return False
+    if outcome.action == "failed":
+        _record_lock_key_error(file.env_file, f"cannot re-label its key: {outcome.message}", state)
+        return True
+    return None
+
+
 def _relabel_candidate_key(
     file: _LockFile, preview: Any, state: _LockState
 ) -> tuple[str | None, bool]:
@@ -385,17 +404,9 @@ def _handle_dotenvx_relabel(
         return False
     expected = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
     preview = context.runtime.relabel_key(file.env_file, file.keys_file, expected, apply=False)
-    if preview.action == "none":
-        return False
-    if preview.action == "no_key":
-        _print_line(
-            "  [yellow]![/yellow] {} [yellow]- warning: {}[/yellow]", file.env_file, preview.message
-        )
-        state.warnings.append(f"{file.env_file}: {preview.message}")
-        return False
-    if preview.action == "failed":
-        _record_lock_key_error(file.env_file, f"cannot re-label its key: {preview.message}", state)
-        return True
+    non_relabel = _handle_non_relabel_outcome(file, preview, state)
+    if non_relabel is not None:
+        return non_relabel
     candidate_key, failed = _relabel_candidate_key(file, preview, state)
     if failed or (
         candidate_key is not None
@@ -417,13 +428,13 @@ def _handle_dotenvx_relabel(
         state.encrypted += 1
         return True
     outcome = context.runtime.relabel_key(file.env_file, file.keys_file, expected, apply=True)
-    if outcome.action == "failed":
-        _record_lock_key_error(file.env_file, f"cannot re-label its key: {outcome.message}", state)
-        return True
+    non_relabel = _handle_non_relabel_outcome(file, outcome, state)
+    if non_relabel is not None:
+        return non_relabel
     if outcome.action != "relabeled" or outcome.key_value != preview.key_value:
         _record_lock_key_error(
             file.env_file,
-            f"cannot re-label its key: key file changed during relabel ({outcome.action})",
+            "cannot re-label its key: key file changed during relabel",
             state,
         )
         return True
@@ -582,7 +593,9 @@ def _key_cannot_decrypt(
                 copy, env_keys_file=Path(folder) / ".env.keys", env=env, cwd=folder
             )
     except DotenvxError as exc:
-        if isinstance(exc.__cause__, TimeoutError) or "timed out" in str(exc):
+        if isinstance(exc.__cause__, (TimeoutError, subprocess.TimeoutExpired)) or (
+            "timed out" in str(exc)
+        ):
             problem = (
                 f"could not check that {held} decrypts every value in it: {exc}. Fix that, "
                 "then lock again"

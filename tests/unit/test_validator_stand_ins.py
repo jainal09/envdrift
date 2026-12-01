@@ -449,7 +449,7 @@ def _typing_optional_probe(value: object) -> bool:
 _PY311_TYPE_GAP = pytest.mark.xfail(
     sys.version_info < (3, 12),
     strict=False,
-    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1126)",
+    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1138)",
 )
 
 
@@ -464,6 +464,8 @@ class TestStandInTypeChecks:
             _helper_asks_type,
             _helper_default_type,
             lambda v: _SAVED_TYPE(v) is str,
+            lambda v: __import__("functools").partial(type)(v) is str,
+            lambda v: __import__("functools").partial(type, v)() is str,
             _typing_optional_probe,
         ],
         ids=[
@@ -471,6 +473,8 @@ class TestStandInTypeChecks:
             "helper_in_tuple",
             "helper_default_type",
             "saved_type_ref",
+            "functools_partial_type",
+            "functools_partial_bound_type",
             "typing_optional",
         ],
     )
@@ -620,6 +624,30 @@ class TestStandInTypeChecks:
         assert len(observations) >= 2
         assert all(obs == (True, True, True, True) for obs in observations)
         assert builtins.type is real_type
+
+    @pytest.mark.xfail(
+        strict=False,
+        reason="C-dispatched map(type, ...) does not emit Python CALL with element (see #1138)",
+    )
+    def test_c_dispatched_map_type_probe_fails_closed(self, tmp_path, monkeypatch):
+        """``next(map(type, (self.API_KEY,)))`` invokes ``type`` from C (tracked in #1138)."""
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if next(map(type, (self.API_KEY,))) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
 
     def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):
         """If ``_start_type_monitoring`` raises, active count and thread depth reset cleanly."""
