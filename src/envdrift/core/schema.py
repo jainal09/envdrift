@@ -323,6 +323,11 @@ class SchemaMetadata:
         return getattr(self.model_class, "__pydantic_post_init__", None) is not None
 
     @property
+    def has_own_checks(self) -> bool:
+        """Whether the model has checks of its own: model-level ones or a field validator."""
+        return self.has_model_checks or self.has_field_checks
+
+    @property
     def has_field_checks(self) -> bool:
         """Whether a field has a validator of the model's own (``field_validator``, ``Annotated``).
 
@@ -348,19 +353,15 @@ class SchemaMetadata:
         entry = self._field_core_schema(field_name)
         return entry is None or _schema_has(entry, _runs_a_user_function)
 
-    def none_from_text(self, field_name: str) -> bool:
-        """Whether ``env_parse_none_str`` can make ``field_name``'s value None.
+    @property
+    def parses_none_text(self) -> bool:
+        """Whether the model sets ``env_parse_none_str``, whose text pydantic-settings makes None.
 
-        pydantic-settings turns that text into None before any validator runs, so a
-        ``mode="before"`` model validator sees None too.
+        It does so for any field, whatever its type, before any validator runs, so a
+        ``mode="before"`` model validator sees None even for a field that cannot be None.
         """
         config = getattr(self.model_class, "model_config", None) or {}
-        entry = self._field_core_schema(field_name)
-        return (
-            config.get("env_parse_none_str") is not None
-            and entry is not None
-            and _schema_has(entry, lambda node: node.get("type") in ("nullable", "none"))
-        )
+        return config.get("env_parse_none_str") is not None
 
     def _field_core_schema(self, field_name: str) -> Mapping[str, Any] | None:
         """The ``model-field`` node of ``field_name`` in the model's core schema, or None."""

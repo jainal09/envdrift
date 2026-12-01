@@ -299,7 +299,7 @@ def test_checks_after_fields_without_a_model_class():
 
 def test_none_sources_name_the_fields_the_app_can_find_none():
     """A validator of the field's own can make a decrypted value None, and so can
-    env_parse_none_str for a nullable field. pydantic's own validators (SecretStr's) cannot.
+    env_parse_none_str, for any field. pydantic's own validators (SecretStr's) cannot.
     """
 
     class Settings(BaseSettings):
@@ -322,11 +322,10 @@ def test_none_sources_name_the_fields_the_app_can_find_none():
     schema = SchemaLoader().extract_metadata(Settings)
     can = [name for name in schema.fields if schema.none_from_validators(name)]
     assert can == ["VALIDATED", "ANNOTATED"]
-    assert not any(schema.none_from_text(name) for name in schema.fields)
+    assert schema.parses_none_text is False
     assert schema.has_field_checks is True
     none_text = SchemaLoader().extract_metadata(NoneText)
-    assert none_text.none_from_text("NULLABLE") is True
-    assert none_text.none_from_text("TEXT") is False
+    assert none_text.parses_none_text is True
     assert none_text.none_from_validators("NULLABLE") is False
     assert none_text.has_field_checks is False
 
@@ -336,7 +335,7 @@ def test_none_sources_without_a_readable_schema():
     schema = SchemaMetadata(class_name="S", module_path="m")
 
     assert schema.none_from_validators("API_KEY") is True
-    assert schema.none_from_text("API_KEY") is False
+    assert schema.parses_none_text is False
     assert schema.has_field_checks is True
 
 

@@ -45,20 +45,28 @@ Type validation mirrors what the real app does at startup:
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- A schema's validators (its model validators, of any mode, and its field validators) and
-  `model_post_init` see a stand-in for each encrypted value, which no check can read, since
-  envdrift does not have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the
-  stand-in). Left out, a required value stopped the `mode="after"` validators,
+- A schema's model validators (of any mode), `model_post_init` and the field validators of
+  other fields (through `info.data`) see a stand-in for each encrypted value, which no check
+  can read, since envdrift does not have its plaintext (a `SecretStr` field gets a `SecretStr`
+  that holds the stand-in). An encrypted field's own validators run on its ciphertext instead,
+  as its constraints do, and a validation error from them is not used: a validator of an
+  encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skips that check, and
+  the file passes ([#1127](https://github.com/jainal09/envdrift/issues/1127)). Validate the
+  decrypted file to check it. Left out, a required value stopped the `mode="after"` validators,
   `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
   only once every field is valid, and an optional value was judged by its default, also
   where a field validator read it through `info.data`. With the stand-in they run on every
   plaintext value: `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY`
-  is not `None` passes. A value that a validator of the field's own, or
-  `env_parse_none_str`, can make `None` is checked a second time as `None`, and validation
-  fails if the checks then judge the file otherwise: a check of `PORT` run only without a
-  key passed a file whose key decrypts to `disabled`, which its validator makes `None`. The
-  `None` that `env_parse_none_str` makes is there before any validator runs, so the
-  `mode="before"` validators see it too. A check that reads an encrypted
+  is not `None` passes. A value that a validator of the field's own can make `None` is
+  checked a second time as `None`, and validation fails if the checks then judge the file
+  otherwise: a check of `PORT` run only without a key passed a file whose key decrypts to
+  `disabled`, which its validator makes `None`. So is every encrypted value when the schema
+  sets `env_parse_none_str`: pydantic-settings makes `None` of that text for any field,
+  whatever its type, before any validator runs, so the `mode="before"` validators see it
+  too. A field that cannot be `None` then fails its own check of it, which, like its
+  constraints, says nothing about the file, so only the model's checks judge it there. Each
+  of these runs gets its own copy of the values, so a validator that changes a list in
+  place does not change the next run's. A check that reads an encrypted
   value, by comparing it, testing whether it is true, calling one of its methods or using it
   any other way, a field validator's read through `info.data` included, fails validation,
   saying it read that value: run on the ciphertext, a check that tests `PORT` only when
@@ -77,22 +85,26 @@ Type validation mirrors what the real app does at startup:
   A plaintext value there is checked, against every one of those fields. An encrypted value
   there is what they all read, so they share one stand-in, and the plaintext an earlier field's
   variable holds is not checked in its place. When the validators raise anything other than
-  a validation error with a stand-in in place, or remove or replace a stand-in (an optional
-  field then takes its default), validation fails and says the checks did not finish or
-  could not run. When the schema has validators of its own, an encrypted value that its
+  a validation error with a stand-in in place (an encrypted field's own validators too, and
+  a call that refuses a stand-in it is given through `info.data`, as `re.fullmatch` does
+  with a `TypeError`), or remove or replace a stand-in (an optional field then takes its
+  default), validation fails and says the checks did not finish or could not run. When the
+  schema has validators of its own, an encrypted value that its
   field reads from inside a JSON value (an `AliasPath` with more than one component, as the
   first alias choice that names the variable, in any case unless the schema is
   case-sensitive) gets no stand-in, since none reaches the field there, and neither does any
   encrypted value when envdrift cannot build the model the stand-ins need. Such a value
   fails validation, saying the model's validators could not run: its default, even a valid
-  one, is not the value the app reads. `validate` never reports `PASSED` for checks that did
-  not run.
+  one, is not the value the app reads. With a stand-in in place, `validate` never reports
+  `PASSED` for checks that did not run; with none, a validator that raises anything but a
+  validation error gives a warning instead (below).
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
   of a false pass.
 - If custom validation raises an unexpected non-validation exception, and no stand-in was
-  in place, validation stays crash-safe and reports only the exception type as a warning;
+  in place (one made for a name whose value is another field's plaintext never reaches the
+  model), validation stays crash-safe and reports only the exception type as a warning;
   the exception message is omitted because it may contain setting values.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an

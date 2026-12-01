@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from typer.testing import CliRunner
@@ -23,6 +24,7 @@ from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import Validator
+from tests.validator_helpers import _without_env
 
 runner = CliRunner()
 
@@ -240,3 +242,41 @@ class TestFixTemplateBindings:
             "legacy": "encrypted:YOUR_VALUE_HERE",
             "OPT": "hi",
         }
+
+
+@pytest.mark.xfail(
+    raises=AssertionError,
+    strict=False,
+    reason="env_prefix_target is not read, so an alias is bound without the prefix (see #1128)",
+)
+@pytest.mark.parametrize("target", ["alias", "all"])
+def test_an_alias_takes_the_prefix_that_env_prefix_target_gives_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: Literal["alias", "all"]
+) -> None:
+    """With ``env_prefix_target`` "alias" or "all", the app reads ``UPSTREAM`` as ``APP_UPSTREAM``.
+
+    envdrift bound the alias bare, so validate failed the file the app accepts (``upstream``
+    missing, ``APP_UPSTREAM`` extra), and ``encrypt --check`` let the sensitive value through.
+    """
+    from pydantic import Field
+    from pydantic_settings import BaseSettings, SettingsConfigDict
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target=target)
+
+        upstream: str = Field(alias="UPSTREAM", json_schema_extra={"sensitive": True})
+
+    _without_env(monkeypatch, "APP_UPSTREAM", "UPSTREAM")
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_UPSTREAM=plainvalue\n", encoding="utf-8")
+    loaded = Settings(_env_file=env_file).model_dump()
+    if loaded != {"upstream": "plainvalue"}:  # the app must read it, or the test proves nothing
+        pytest.fail(f"the app did not read APP_UPSTREAM: {loaded}")
+    env = EnvParser().parse(env_file)
+    schema = SchemaLoader().extract_metadata(Settings)
+
+    result = Validator().validate(env, schema, check_encryption=False)
+    report = EncryptionDetector().analyze(env, schema)
+
+    assert (result.missing_required, result.extra_vars) == (set(), set())
+    assert report.plaintext_secrets == {"APP_UPSTREAM"}
