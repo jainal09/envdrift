@@ -228,3 +228,73 @@ def test_a_failed_relabel_puts_back_the_files_symlinks_point_to(
     assert env_link.is_symlink()
     assert keys_link.is_symlink(), "the put-back replaced the keys file's link"
     assert {path: path.read_bytes() for path in before} == before
+
+
+def test_maybe_relabel_mismatched_key_fails_closed_on_concurrent_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If ``relabel_key(apply=True)`` skips or swaps keys after preview, lock records an error."""
+    from types import SimpleNamespace
+
+    import envdrift.cli_commands.sync_lock_helpers as helpers_mod
+    from envdrift.cli_commands.sync_lock_helpers import (
+        LockRequest,
+        _handle_dotenvx_relabel,
+        _LockEncryptContext,
+        _LockFile,
+        _LockState,
+    )
+    from envdrift.cli_commands.sync_lock_relabel import RelabelOutcome
+    from envdrift.encryption import EncryptionProvider
+
+    monkeypatch.setattr(helpers_mod, "_key_cannot_decrypt", lambda *_a, **_kw: None)
+
+    env_file = tmp_path / ".env.production"
+    keys_file = tmp_path / ".env.keys"
+    env_file.write_text("A=encrypted:x\n", encoding="utf-8")
+    keys_file.write_text(f"DOTENV_PRIVATE_KEY={K1}\n", encoding="utf-8")
+
+    calls = 0
+
+    def fake_relabel(_env: Path, _keys: Path, _expected: str, *, apply: bool) -> RelabelOutcome:
+        nonlocal calls
+        calls += 1
+        if not apply:
+            return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
+        return RelabelOutcome("none", message="concurrent edit")
+
+    request = LockRequest(
+        config_file=None,
+        provider=None,
+        vault_url=None,
+        region=None,
+        project_id=None,
+        force=False,
+        profile=None,
+        verify_vault=False,
+        sync_keys=False,
+        check_only=False,
+        all_files=False,
+    )
+    context = _LockEncryptContext(
+        request=request,
+        command=SimpleNamespace(),  # type: ignore[arg-type]
+        encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
+        sops_kwargs={},
+        partial_clear=set(),
+        partial_combined=set(),
+        runtime=SimpleNamespace(relabel_key=fake_relabel),  # type: ignore[arg-type]
+    )
+    lock_file = _LockFile(
+        mapping=SimpleNamespace(),  # type: ignore[arg-type]
+        env_file=env_file,
+        keys_file=keys_file,
+        environment="production",
+    )
+    state = _LockState()
+
+    handled = _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", context, state)
+    assert handled is True
+    assert calls == 2
+    assert state.relabeled == 0
+    assert any("key file changed during relabel" in err for err in state.errors)

@@ -6,7 +6,7 @@ import contextlib
 import importlib
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -131,6 +131,7 @@ def _dotenv_fallback_bindings(
     field_info: FieldInfo,
     primary_bindings: tuple[str, ...],
     binding_cfg: _EnvBindingConfig,
+    all_primary_bindings: Collection[str] = (),
 ) -> tuple[tuple[str, str], ...]:
     """Extra ``(env_name, input_key)`` pairs ``DotEnvSettingsSource.__call__`` passes through."""
     raw_prefix = binding_cfg.raw_env_prefix
@@ -139,7 +140,7 @@ def _dotenv_fallback_bindings(
         return ()
     cs = binding_cfg.case_sensitive
     norm_prefix = _read_as(env_prefix, cs)
-    seen = {_read_as(name, cs) for name in primary_bindings}
+    seen = set(all_primary_bindings) | {_read_as(name, cs) for name in primary_bindings}
     raw_aliases = _raw_alias_names(field_info) if binding_cfg.validate_by_alias else ()
     input_keys = _string_alias_inputs(field_info, binding_cfg)
     if not raw_aliases or binding_cfg.validate_by_name:
@@ -323,6 +324,7 @@ def _extract_field_metadata(
     field_name: str,
     field_info: FieldInfo,
     binding_cfg: _EnvBindingConfig,
+    all_primary_bindings: Collection[str] = (),
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -331,7 +333,7 @@ def _extract_field_metadata(
         field_name, field_info, binding_cfg
     )
     fallback_bindings = _dotenv_fallback_bindings(
-        field_name, field_info, binding_names, binding_cfg
+        field_name, field_info, binding_names, binding_cfg, all_primary_bindings
     )
     nested_names = _nested_binding_names(field_name, field_info, binding_cfg)
     type_metadata = _field_type_metadata(field_info)
@@ -793,11 +795,16 @@ def _extract_fields(
     settings_cls: type[BaseSettings], binding_cfg: _EnvBindingConfig
 ) -> tuple[dict[str, FieldMetadata], bool]:
     """Extract ``FieldMetadata`` for every declared field on ``settings_cls``."""
+    all_primary_bindings: set[str] = set()
+    for field_name, field_info in settings_cls.model_fields.items():
+        _, binding_names, _ = _effective_env_binding(field_name, field_info, binding_cfg)
+        for name in binding_names:
+            all_primary_bindings.add(_read_as(name, binding_cfg.case_sensitive))
     fields: dict[str, FieldMetadata] = {}
     any_constraints = False
     for field_name, field_info in settings_cls.model_fields.items():
         field_metadata, field_has_constraints = _extract_field_metadata(
-            field_name, field_info, binding_cfg
+            field_name, field_info, binding_cfg, all_primary_bindings
         )
         fields[field_name] = field_metadata
         any_constraints = any_constraints or field_has_constraints

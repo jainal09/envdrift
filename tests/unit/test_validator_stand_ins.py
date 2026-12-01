@@ -643,6 +643,30 @@ class TestStandInTypeChecks:
         assert not validator_mod._is_guard_active()
 
     @_PY311_TYPE_GAP
+    def test_exhausted_sys_monitoring_tool_ids_fail_closed(self, monkeypatch):
+        """On Python 3.12+, occupied ``sys.monitoring`` slots fail validation closed."""
+        import envdrift.core.validator as validator_mod
+
+        class GuardedSettings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if type(self.API_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+        cipher = "encrypted:BD" + "1" * 34
+        env = EnvParser().parse_string(f'API_KEY="{cipher}"\nPORT=0\n')
+        schema = SchemaLoader().extract_metadata(GuardedSettings)
+        res = Validator().validate(env, schema, check_encryption=False)
+        assert res.valid is False
+        assert validator_mod.MODEL_ERROR_KEY in res.type_errors
+        assert "sys.monitoring" in res.type_errors[validator_mod.MODEL_ERROR_KEY]
+
+    @_PY311_TYPE_GAP
     def test_validate_cli_rejects_type_check_on_encrypted_field(self, tmp_path, monkeypatch):
         """``envdrift validate --ci`` exits non-zero when a validator checks ``type(API_KEY)``."""
         from typer.testing import CliRunner

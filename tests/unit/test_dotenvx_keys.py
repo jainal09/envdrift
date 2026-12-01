@@ -352,6 +352,22 @@ def test_rewrite_public_keys_rewrites_split_headers_and_skips_multiline_values()
     )
 
 
+@pytest.mark.parametrize("sep", ["\r", "\u2028", "\u2029"])
+def test_rewrite_public_keys_handles_lone_cr_and_unicode_line_separators(sep: str, tmp_path: Path):
+    """``rewrite_public_keys`` and ``plan_key_reuse`` rewrite headers ending in CR / LS / PS."""
+    raw = f'DOTENV_PUBLIC_KEY_PRODUCTION="{PUB2}"{sep}SECRET=plain{sep}'
+    expected = f'DOTENV_PUBLIC_KEY_PRODUCTION="{PUB1}"{sep}SECRET=plain{sep}'
+    assert rewrite_public_keys(raw, PUB1) == expected
+    assert _plan(raw, f"DOTENV_PRIVATE_KEY_PRODUCTION={K1}\n", tmp_path).env_text == expected
+    split = f'DOTENV_PUBLIC_KEY_PRODUCTION{sep}="{PUB2}"{sep}SECRET=plain{sep}'
+    assert rewrite_public_keys(split, PUB1) == expected
+    if sep == "\r":
+        assert (
+            rewrite_public_keys(f"DOTENV_PUBLIC_KEY_PRODUCTION\r={PUB2}\rSECRET=plain\r", PUB1)
+            == expected
+        )
+
+
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
@@ -370,8 +386,8 @@ def test_plan_rewrites_split_public_key_headers(tmp_path: Path, header: str, exp
 
 
 def test_plan_refuses_a_header_it_cannot_rewrite(tmp_path: Path):
-    """dotenvx reads a header after ``\\u2028`` on the same ``\\n`` line; refuse instead of mangling."""
-    text = f'A="plain"\u2028DOTENV_PUBLIC_KEY_PRODUCTION={PUB2}\n'
+    """dotenvx reads a header with a leading ``\\v``; refuse instead of mangling."""
+    text = f"\vDOTENV_PUBLIC_KEY_PRODUCTION={PUB2}\n"
     assert public_key_values(text) == [PUB2]
     with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
         _plan(text, f"{NAME}={K1}\n", tmp_path)

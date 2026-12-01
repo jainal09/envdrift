@@ -105,18 +105,46 @@ def _annotation_is_complex_inner(tp: Any) -> bool:
     return issubclass(tp, _COMPLEX_CONTAINERS) or is_dataclass(tp)
 
 
+def _substitute_type_params(tp_node: Any, mapping: Mapping[Any, Any]) -> Any:
+    """Substitute PEP 695 generic type parameters within ``tp_node``."""
+    if tp_node in mapping:
+        return mapping[tp_node]
+    node_origin = get_origin(tp_node)
+    node_args = get_args(tp_node)
+    if node_origin is None or not node_args:
+        return tp_node
+    if node_origin is Annotated:
+        sub_inner = _substitute_type_params(node_args[0], mapping)
+        return Annotated[(sub_inner, *node_args[1:])]
+    new_args = tuple(_substitute_type_params(arg, mapping) for arg in node_args)
+    if new_args == node_args:
+        return tp_node
+    try:
+        if node_origin is UnionType:
+            result = new_args[0]
+            for extra in new_args[1:]:
+                result = result | extra
+            return result
+        return node_origin[new_args]
+    except TypeError:
+        return tp_node
+
+
 def _resolve_type_alias(tp: Any) -> Any:
     """Resolve a PEP 695 ``type X = ...`` alias to its underlying value.
 
-    Mirrors pydantic-settings' ``_resolve_type_alias`` for the complexity
-    decision: a subscripted alias resolves to its unsubstituted value, which
-    is enough to decide list-ness/dict-ness (the TypeAdapter still validates
-    against the original, fully-parameterized annotation).
+    Substitutes type arguments on subscripted generic aliases (e.g.
+    ``type Identity[T] = T`` given ``Identity[list[int]]`` resolves to
+    ``list[int]``) so complexity detection matches pydantic-settings.
     """
     if typing_objects.is_typealiastype(tp):
         return tp.__value__
     origin = get_origin(tp)
     if typing_objects.is_typealiastype(origin):
+        params = getattr(origin, "__type_params__", ())
+        args = get_args(tp)
+        if params and args:
+            return _substitute_type_params(origin.__value__, dict(zip(params, args, strict=False)))
         return origin.__value__
     if not isinstance(tp, type) and hasattr(tp, "__value__"):
         return tp.__value__

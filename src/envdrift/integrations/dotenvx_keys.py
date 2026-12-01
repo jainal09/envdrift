@@ -76,7 +76,7 @@ _SURROUNDING_QUOTES_RE = re.compile(_BOL + r"(['\"`])([\s\S]*)\1" + _EOL)
 # A line end in text with "\n" line ends, as ``_BOL`` and ``_EOL`` read one.
 _LINE_END_RE = re.compile(r"[\n\u2028\u2029]")
 _MULTILINE_BREAK_RE = re.compile(r"[\n\r\u2028\u2029]")
-_INLINE_BREAK_RE = re.compile(r"[\r\u2028\u2029]")
+_LINE_SPLIT_RE = re.compile(r"(\r\n|[\n\r\u2028\u2029])")
 # A value that is one token in a single pair of the quotes dotenvx reads.
 _QUOTED_TOKEN_RE = re.compile(r"(['\"`])[\s\S]*\1")
 
@@ -662,6 +662,11 @@ def _line_bounds(flat: str, breaks: list[int], line_index: int) -> tuple[int, in
     return start, end
 
 
+def _all_line_breaks(flat: str) -> list[int]:
+    """Return the index of every ``_LINE_RE`` line terminator in ``flat``."""
+    return [index for index, char in enumerate(flat) if char in "\n\r\u2028\u2029"]
+
+
 def _rewrite_public_key_match(
     flat: str, breaks: list[int], match: re.Match[str], public_key: str
 ) -> tuple[int, int, str] | None:
@@ -675,7 +680,7 @@ def _rewrite_public_key_match(
     val_start, val_end = _value_bounds(flat, match)
     end_line = bisect_left(breaks, val_end)
     _, end_limit = _line_bounds(flat, breaks, end_line)
-    if not _PUBLIC_KEY_LEAD_RE.match(lead) or _INLINE_BREAK_RE.search(flat, line_start, end_limit):
+    if not _PUBLIC_KEY_LEAD_RE.match(lead):
         return None
     sep = _public_key_separator(flat[match.end(1) : min(val_start, first_end)])
     tail = flat[val_end:end_limit]
@@ -691,8 +696,10 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     lines go with it.
     """
     flat = text.replace("\r\n", "\n")
-    breaks = _line_breaks(flat)
-    lines = text.split("\n")
+    breaks = _all_line_breaks(flat)
+    parts = _LINE_SPLIT_RE.split(text)
+    lines = parts[0::2]
+    endings = [*parts[1::2], ""]
     replacements: dict[int, str] = {}
     dropped: set[int] = set()
     for match in _LINE_RE.finditer(flat):
@@ -700,10 +707,12 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
         if plan is None:
             continue
         start_line, end_line, line_text = plan
-        replacements[start_line] = line_text + ("\r" * lines[end_line].endswith("\r"))
+        replacements[start_line] = line_text + endings[end_line]
         dropped.update(range(start_line + 1, end_line + 1))
-    return "\n".join(
-        replacements.get(index, line) for index, line in enumerate(lines) if index not in dropped
+    return "".join(
+        replacements[index] if index in replacements else line + endings[index]
+        for index, line in enumerate(lines)
+        if index not in dropped
     )
 
 

@@ -103,9 +103,11 @@ Type validation mirrors what the real app does at startup:
   `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read
   `API_KEY`, and on Python 3.12 and later `type(API_KEY)` and
   `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; Python
-  3.11 has no `sys.monitoring`, so exact `type()` and `typing.Union` checks remain an
-  undetected gap there). Calling `type()` on plaintext fields or unrelated classes
-  continues to work normally.
+  3.11 has no `sys.monitoring`, and C-level callers such as `map(type, ...)` do not emit
+  `CALL` events to `sys.monitoring` without mutating `builtins.type`, so those remain an
+  undetected gap; if all six `sys.monitoring` tool IDs are already occupied on Python
+  3.12+, `validate` fails closed). Calling `type()` on plaintext fields or unrelated
+  classes continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
   A plaintext value there is checked against every one of those fields, by the validators of

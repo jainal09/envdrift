@@ -119,7 +119,7 @@ def _reclassified_var(item: MultilineAssignment, line_number: int, raw_line: str
     """Build an ``EnvVar`` with its reconstructed dotenvx value and encryption status."""
     status, backend = (
         (EncryptionStatus.PLAINTEXT, None)
-        if item.cut
+        if item.cut or any(ch.isspace() for ch in item.value) or item.value == "encrypted:"
         else _PARSER._detect_encryption_status(item.value)
     )
     return EnvVar(
@@ -402,7 +402,12 @@ class EncryptionDetector:
                 report.plaintext_vars.add(var_name)
                 self._flag_plaintext_secret(report, var_name, env_var.value, schema_sensitive)
 
-        self._flag_continuation_secrets(report, env_file.continuation_vars, schema_sensitive)
+        self._flag_continuation_secrets(
+            report,
+            env_file,
+            schema_sensitive,
+            include_overridden_assignments=include_overridden_assignments,
+        )
 
         # Determine if fully encrypted
         non_empty_vars = report.encrypted_vars | report.plaintext_vars
@@ -446,12 +451,25 @@ class EncryptionDetector:
     def _flag_continuation_secrets(
         self,
         report: EncryptionReport,
-        continuation_vars: list[EnvVar],
+        env_file: EnvFile,
         schema_sensitive: Container[str],
+        *,
+        include_overridden_assignments: bool = False,
     ) -> None:
         """Flag plaintext secrets on dropped continuation bindings without altering counts."""
+        continuation_vars = env_file.continuation_vars
+        if not continuation_vars:
+            return
+        latest_line: dict[str, int] = {}
+        if not include_overridden_assignments:
+            for item in (*continuation_vars, *env_file.variables.values()):
+                latest_line[item.name] = max(latest_line.get(item.name, -1), item.line_number)
         for env_var in continuation_vars:
             var_name = env_var.name
+            if not include_overridden_assignments and env_var.line_number < latest_line.get(
+                var_name, -1
+            ):
+                continue
             if is_dotenvx_public_key_var(var_name) or _is_sops_metadata_key(var_name):
                 continue
             if env_var.encryption_status == EncryptionStatus.PLAINTEXT:

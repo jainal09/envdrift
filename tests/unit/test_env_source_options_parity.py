@@ -42,15 +42,30 @@ def _validate(
     settings_cls: type[BaseSettings],
     env_content: str,
 ) -> tuple[ValidationResult, bool]:
-    for name in settings_cls.model_fields:
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
+    import os
+
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    candidate_names = set(settings_cls.model_fields)
+    nested_prefixes: list[str] = []
+    delim = schema.env_nested_delimiter
+    for fm in schema.fields.values():
+        candidate_names.update(fm.binding_names)
+        candidate_names.update(fm.input_keys)
+        candidate_names.update(env_name for env_name, _ in fm.dotenv_fallback_bindings)
+        if delim:
+            nested_prefixes.extend(f"{bname}{delim}".upper() for bname in fm.binding_names)
+    upper_candidates = {c.upper() for c in candidate_names}
+    for existing in list(os.environ):
+        upper_existing = existing.upper()
+        if upper_existing in upper_candidates or any(
+            upper_existing.startswith(pref) for pref in nested_prefixes
+        ):
+            monkeypatch.delenv(existing, raising=False)
 
     env_file = tmp_path / ".env"
     env_file.write_text(env_content, encoding="utf-8")
 
     env = EnvParser().parse(env_file)
-    schema = SchemaLoader().extract_metadata(settings_cls)
     result = Validator().validate(env, schema, check_encryption=False)
     return result, _real_app_starts(settings_cls, env_file)
 
@@ -760,3 +775,214 @@ class TestDecodeAndBindingOptionsParity:
         )
         assert real_ok is True
         assert res.valid is True, res.type_errors
+
+        class RequiredDb(BaseModel):
+            host: str
+
+        class OuterDb(BaseModel):
+            sub: RequiredDb | None = None
+
+            @model_validator(mode="after")
+            def require_sub_preserved(self) -> OuterDb:
+                if self.sub is None:
+                    raise ValueError("EnvNoneType failed to preserve populated sub-dict")
+                return self
+
+        class RequiredDbFallbackSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_nested_delimiter="__",
+                env_parse_none_str="NULL",
+            )
+            db: OuterDb
+
+        res_merge, real_merge = _validate(
+            monkeypatch,
+            tmp_path,
+            RequiredDbFallbackSettings,
+            "DB__SUB__HOST=localhost\nDB__SUB=NULL\n",
+        )
+        assert real_merge is True
+        assert res_merge.valid is True, res_merge.type_errors
+
+    def test_nested_null_or_non_dict_parent_and_non_dict_target_fail_closed(
+        self, monkeypatch, tmp_path
+    ):
+        """``DATABASE=null`` + nested leaf and non-dict parents/targets fail like ``BaseSettings``."""
+        cipher = "encrypted:BD" + "1" * 40
+
+        class DbModel(BaseModel):
+            PASSWORD: str
+
+        class DbSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            DATABASE: DbModel
+
+        class ListSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            HOSTS: list[str]
+
+        class MinDictSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            LABELS: Annotated[dict[str, str], Field(min_length=1)]
+
+        # DATABASE=null + DATABASE__PASSWORD=x fails the real app with Field required.
+        res_null, real_null = _validate(
+            monkeypatch, tmp_path, DbSettings, "DATABASE=null\nDATABASE__PASSWORD=x\n"
+        )
+        assert real_null is False
+        assert res_null.valid is False
+        assert "DATABASE" in res_null.type_errors
+
+        # Even with an encrypted leaf, DATABASE=null cannot merge exploded vars.
+        res_null_enc = Validator().validate(
+            EnvParser().parse_string(f"DATABASE=null\nDATABASE__PASSWORD={cipher}\n"),
+            SchemaLoader().extract_metadata(DbSettings),
+            check_encryption=False,
+        )
+        assert res_null_enc.valid is False
+        assert "DATABASE" in res_null_enc.type_errors
+
+        # Non-dict plaintext parents with encrypted nested leaves still fail top-level type checks.
+        for bad_parent in ("DATABASE=[1,2]", "DATABASE=5"):
+            res_bad = Validator().validate(
+                EnvParser().parse_string(f"{bad_parent}\nDATABASE__PASSWORD={cipher}\n"),
+                SchemaLoader().extract_metadata(DbSettings),
+                check_encryption=False,
+            )
+            assert res_bad.valid is False
+            assert "DATABASE" in res_bad.type_errors
+
+        # Exploded delimiter vars on a list[str] field produce a dict and fail list_type.
+        _, real_list = _validate(monkeypatch, tmp_path, ListSettings, "HOSTS__0=localhost\n")
+        assert real_list is False
+        res_list_enc = Validator().validate(
+            EnvParser().parse_string(f"HOSTS__0={cipher}\n"),
+            SchemaLoader().extract_metadata(ListSettings),
+            check_encryption=False,
+        )
+        assert res_list_enc.valid is False
+        assert "HOSTS" in res_list_enc.type_errors
+
+        # Meanwhile, a dict field with min_length=1 and only encrypted leaves still passes.
+        res_dict_min = Validator().validate(
+            EnvParser().parse_string(f"LABELS__PRIMARY={cipher}\n"),
+            SchemaLoader().extract_metadata(MinDictSettings),
+            check_encryption=False,
+        )
+        assert res_dict_min.valid is True, res_dict_min.type_errors
+
+    def test_fallback_binding_exclusions_alias_choices_priority_and_key_sharing(
+        self, monkeypatch, tmp_path
+    ):
+        """Primary bindings exclude cross-field fallbacks; AliasChoices & shared keys match."""
+        from pydantic import AliasChoices
+
+        class CrossFieldSettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                extra="ignore",
+            )
+            label: str = Field(alias="PORT")
+            port: int = 8080
+
+        res_cross, real_cross = _validate(
+            monkeypatch, tmp_path, CrossFieldSettings, "APP_PORT=hi\n"
+        )
+        assert real_cross is True
+        assert res_cross.valid is True, res_cross.type_errors
+
+        class ChoicePrioritySettings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_",
+                env_prefix_target="alias",
+                extra="ignore",
+            )
+            x: int = Field(validation_alias=AliasChoices("main", "old"))
+
+        res_win, real_win = _validate(
+            monkeypatch, tmp_path, ChoicePrioritySettings, "APP_MAIN=5\nOLD=bad\n"
+        )
+        assert real_win is True
+        assert res_win.valid is True, res_win.type_errors
+
+        res_win2, real_win2 = _validate(
+            monkeypatch, tmp_path, ChoicePrioritySettings, "APP_OLD=5\nMAIN=bad\n"
+        )
+        assert real_win2 is True
+        assert res_win2.valid is True, res_win2.type_errors
+
+        res_lose, real_lose = _validate(
+            monkeypatch, tmp_path, ChoicePrioritySettings, "OLD=5\nMAIN=bad\n"
+        )
+        assert real_lose is False
+        assert res_lose.valid is False
+
+        class DbSub(BaseModel):
+            port: int
+
+        class SharedKeySettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__", populate_by_name=True)
+            db: DbSub = Field(validation_alias=AliasChoices("DB", "SHARED"))
+            shared_val: int = Field(alias="SHARED", ge=10)
+
+        res_shared, real_shared = _validate(
+            monkeypatch,
+            tmp_path,
+            SharedKeySettings,
+            'DB={"port":1}\nDB__PORT=2\nSHARED=5\n',
+        )
+        assert real_shared is False
+        assert res_shared.valid is False
+        assert "shared_val" in res_shared.type_errors
+
+    def test_encrypted_nested_ancestor_overridden_by_plaintext_leaf_and_nested_only_typeerror(
+        self, monkeypatch, tmp_path
+    ):
+        """Plaintext leaf after encrypted ancestor and nested-only TypeError both fail closed."""
+        cipher = "encrypted:BD" + "3" * 34
+
+        class DbOpts(BaseModel):
+            host: str
+            port: int
+
+        class DbParent(BaseModel):
+            options: DbOpts
+
+        class NestedOrderSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            db: DbParent
+
+        schema_order = SchemaLoader().extract_metadata(NestedOrderSettings)
+        # Encrypted ancestor followed by invalid plaintext leaf override must fail.
+        res_override = Validator().validate(
+            EnvParser().parse_string(f"DB__OPTIONS={cipher}\nDB__OPTIONS__PORT=bad\n"),
+            schema_order,
+            check_encryption=False,
+        )
+        assert res_override.valid is False
+        assert "db" in res_override.type_errors
+
+        # Encrypted ancestor after invalid plaintext leaf overwrites it and suppresses leaf error.
+        res_replaced = Validator().validate(
+            EnvParser().parse_string(f"DB__OPTIONS__PORT=bad\nDB__OPTIONS={cipher}\n"),
+            schema_order,
+            check_encryption=False,
+        )
+        assert res_replaced.valid is True, res_replaced.type_errors
+
+        class NestedTypeErrSub(BaseModel):
+            port: int
+
+        class NestedTypeErrSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter="__")
+            db: NestedTypeErrSub
+
+            @field_validator("db", mode="before")
+            @classmethod
+            def bad_validator(cls, _v):
+                raise TypeError("broken validator on nested-only input")
+
+        res_te, real_te = _validate(monkeypatch, tmp_path, NestedTypeErrSettings, "DB__PORT=5432\n")
+        assert real_te is False
+        assert res_te.valid is False

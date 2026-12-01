@@ -635,10 +635,38 @@ class TestSplitAndContinuationAssignments:
         for content in ("DB_PASSWORD=\nplain_secret\n", f"DB_PASSWORD=\n{cipher}\n"):
             env_file = tmp_path / ".env"
             env_file.write_text(content, encoding="utf-8")
+            filtered = without_continuation_lines(
+                EnvParser().parse_string(content, lenient=True), content
+            )
+            report = EncryptionDetector().analyze(filtered)
+            assert report.encrypted_vars == set()
+            assert report.empty_vars == {"DB_PASSWORD"}
             result = runner.invoke(app, ["encrypt", "--check", str(env_file)])
-            normalized = " ".join(result.output.split())
-            assert result.exit_code == 0
-            assert "1 encrypted" not in normalized
+            assert result.exit_code == 0, " ".join(result.output.split())
+
+    def test_cli_encrypt_check_blocks_multiline_value_starting_with_ciphertext(
+        self, tmp_path, monkeypatch
+    ):
+        """A multiline value that merely starts with ``encrypted:`` is plaintext, not ciphertext."""
+        monkeypatch.chdir(tmp_path)
+        cipher = "encrypted:BD" + "1" * 40
+        runner = CliRunner()
+
+        for content in (
+            f"API_TOKEN=`{cipher}\nDB_PASSWORD=hunter2`\n",
+            f"API_TOKEN=`{cipher}\nplain_tail`\n",
+            f'API_TOKEN="{cipher}\nplain_tail"\n',
+        ):
+            env_file = tmp_path / ".env"
+            env_file.write_text(content, encoding="utf-8")
+            filtered = without_continuation_lines(
+                EnvParser().parse_string(content, lenient=True), content
+            )
+            report = EncryptionDetector().analyze(filtered)
+            assert report.encrypted_vars == set()
+            assert "API_TOKEN" in report.plaintext_vars
+            result = runner.invoke(app, ["encrypt", "--check", str(env_file)])
+            assert result.exit_code == 1, " ".join(result.output.split())
 
     @pytest.mark.parametrize(
         "prefix",
@@ -647,7 +675,7 @@ class TestSplitAndContinuationAssignments:
     def test_cli_encrypt_check_sops_does_not_apply_dotenvx_colon_continuations(
         self, tmp_path, monkeypatch, prefix: str
     ):
-        """``encrypt --check --backend sops`` still flags ``API_KEY=plain_secret`` after ``KEY:``."""
+        """``encrypt --check --backend sops`` flags both ``KEY=value`` after ``KEY:`` and ``KEY: value``."""
         monkeypatch.chdir(tmp_path)
         env_file = tmp_path / ".env"
         env_file.write_text(f"{prefix}\nAPI_KEY=plain_secret\n", encoding="utf-8")
@@ -657,7 +685,23 @@ class TestSplitAndContinuationAssignments:
 
         assert result.exit_code == 1
         assert "API_KEY" in normalized
-        assert "dotenvx loads" not in normalized
+
+    def test_cli_encrypt_check_sops_blocks_colon_secrets(self, tmp_path, monkeypatch):
+        """``encrypt --check --backend sops`` still flags ``KEY: value`` plaintext secrets."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        secret_key = "sk_live_" + "abcdef123456"
+        env_file.write_text(
+            f"OTHER=1\nAPI_KEY: {secret_key}\nDB_PASSWORD: hunter2\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", "--backend", "sops", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        assert "API_KEY" in normalized
+        assert "DB_PASSWORD" in normalized
 
     @pytest.mark.parametrize(
         ("content", "owner_name", "secret_name"),
@@ -690,3 +734,18 @@ class TestSplitAndContinuationAssignments:
         normalized = " ".join(cli_res.output.split())
         assert cli_res.exit_code == 1
         assert secret_name in normalized
+
+    def test_continuation_secret_respects_include_overridden_assignments(self):
+        """Overridden continuation secret is skipped unless ``include_overridden_assignments=True``."""
+        cipher = "encrypted:BD" + "1" * 34
+        content = f"NOTE:\nAPI_KEY=plain_secret\nAPI_KEY={cipher}\n"
+        filtered = without_continuation_lines(
+            EnvParser().parse_string(content, lenient=True), content
+        )
+        detector = EncryptionDetector()
+
+        default_report = detector.analyze(filtered, include_overridden_assignments=False)
+        assert "API_KEY" not in default_report.plaintext_secrets
+
+        all_report = detector.analyze(filtered, include_overridden_assignments=True)
+        assert "API_KEY" in all_report.plaintext_secrets

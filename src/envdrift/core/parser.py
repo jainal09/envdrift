@@ -944,7 +944,11 @@ class EnvParser:
         # base64, which never holds a "#": one in the value is plaintext that
         # dotenvx read as a comment and left unencrypted (#947).
         inner = strip_backtick_quotes(value) if value.startswith("`") else value
-        if self.DOTENVX_ENCRYPTED_PATTERN.match(inner) and "#" not in inner:
+        if (
+            self.DOTENVX_ENCRYPTED_PATTERN.match(inner)
+            and "#" not in inner
+            and not any(ch in inner for ch in ("\n", "\r", "\u2028", "\u2029"))
+        ):
             return EncryptionStatus.ENCRYPTED, "dotenvx"
 
         # Check for SOPS encrypted format

@@ -420,6 +420,13 @@ def _handle_dotenvx_relabel(
     if outcome.action == "failed":
         _record_lock_key_error(file.env_file, f"cannot re-label its key: {outcome.message}", state)
         return True
+    if outcome.action != "relabeled" or outcome.key_value != preview.key_value:
+        _record_lock_key_error(
+            file.env_file,
+            f"cannot re-label its key: key file changed during relabel ({outcome.action})",
+            state,
+        )
+        return True
     if not _normalize_after_encrypt(file, context, state):
         return True
     _print_line(
@@ -599,7 +606,7 @@ def _key_cannot_decrypt(
 def _partial_decryption_key(
     file: _LockFile, content: str, state: _LockState
 ) -> tuple[str | None, bool]:
-    """Return ``(held_key, failed)`` when a partial file's header already matches its key."""
+    """Return ``(held_key, failed)`` when a partial file's header matches; unreadable keys fail."""
     from envdrift.integrations.dotenvx_keys import held_key_problem
 
     key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
@@ -620,8 +627,9 @@ def _partial_ciphertexts_fail(
     """Fail a partially encrypted file whose existing ciphertexts do not decrypt (#967, #1116).
 
     ``--check`` never calls ``encrypt``, so it validates the header and key store here too.
-    Interactive and ``--force`` runs leave header and key-store refusals to ``encrypt``
-    (after any ``(y/N)`` prompt), checking decryption here only when the header matches.
+    Interactive and ``--force`` runs fail immediately on an unreadable keys file, deferring
+    other header and key-store refusals to ``encrypt`` (after any ``(y/N)`` prompt) and
+    checking decryption here only when the header matches.
     """
     from envdrift.encryption import EncryptionProvider
 

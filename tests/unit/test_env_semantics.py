@@ -19,7 +19,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, ForceDecode, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import TypeAliasType
 
 from envdrift.core import env_semantics
@@ -32,6 +32,24 @@ from envdrift.core.env_semantics import (
 )
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader, SchemaMetadata
+
+_HAS_DECODE_ANNOTATIONS = True
+try:
+    from pydantic_settings import ForceDecode, NoDecode
+except ImportError:
+    _HAS_DECODE_ANNOTATIONS = False
+
+    class ForceDecode:  # type: ignore[no-redef]
+        pass
+
+    class NoDecode:  # type: ignore[no-redef]
+        pass
+
+
+_NEEDS_DECODE_ANNOTATIONS = pytest.mark.skipif(
+    not _HAS_DECODE_ANNOTATIONS,
+    reason="NoDecode/ForceDecode require pydantic-settings>=2.7",
+)
 
 # `type Hosts = list[str]` is 3.12+ syntax; TypeAliasType is what it compiles
 # to, and typing_extensions provides it on every supported Python.
@@ -186,11 +204,14 @@ CsvParsedInts = TypeAliasType(
 )
 ForcedInts = TypeAliasType("ForcedInts", Annotated[list[int], ForceDecode])
 JsonListAlias = TypeAliasType("JsonListAlias", Json[list[str]])
+Identity = TypeAliasType("Identity", _T, type_params=(_T,))
+MaybeItem = TypeAliasType("MaybeItem", _T | None, type_params=(_T,))
 
 
 class TestDecodeOptionsAndMarkers:
     """EnvDecodeOptions, TypeAliasType marker unwrapping, and pydantic-settings 2.0 fallback."""
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_skip_post_decode_returns_skip_status_across_paths(self):
         opts = EnvDecodeOptions(skip_post_decode=True)
         scalar = coerce_env_value(int, "not-an-int", options=opts)
@@ -218,6 +239,7 @@ class TestDecodeOptionsAndMarkers:
         assert (ok_nullable.status, ok_nullable.value) == ("ok", None)
         assert coerce_env_value(int, "null", options=opts).status == "fail"
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_type_alias_preserves_no_decode_force_decode_and_json(self):
         assert field_complexity(CsvInts) == (True, False)
         assert decoding_disabled((), True, CsvInts) is True
@@ -233,6 +255,13 @@ class TestDecodeOptionsAndMarkers:
         assert field_complexity(JsonListAlias) == (False, False)
         json_alias = coerce_env_value(JsonListAlias, '["a", "b"]', _JSON_MARKERS)
         assert (json_alias.status, json_alias.value) == ("ok", ["a", "b"])
+
+    def test_generic_type_alias_substitutes_type_arguments(self):
+        assert field_complexity(Identity[list[int]]) == (True, False)
+        assert field_complexity(Identity[int]) == (False, False)
+        assert field_complexity(MaybeItem[list[int]]) == (True, True)
+        assert coerce_env_value(Identity[list[int]], "[1, 2]").value == [1, 2]
+        assert coerce_env_value(Identity[list[int]], "not-json").status == "fail"
 
     def test_cyclic_type_alias_terminates(self):
         class _AliasCycle:
@@ -262,6 +291,7 @@ class TestDecodeOptionsAndMarkers:
 class TestSchemaAndDiffSemanticsParity:
     """SchemaMetadata extraction and DiffEngine parity with env_semantics."""
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_schema_extracts_type_alias_metadata_and_caches_pre_type_validators(self):
         class PlainSettings(BaseSettings):
             port: int = 8000
@@ -322,6 +352,7 @@ class TestSchemaAndDiffSemanticsParity:
             )
             assert loader.extract_metadata(settings_cls).has_own_checks is True
 
+    @_NEEDS_DECODE_ANNOTATIONS
     def test_diff_json_fallback_and_no_decode_respect_schema_decoding(self, tmp_path: Path):
         class Settings(BaseSettings):
             origins: list[str]
@@ -363,4 +394,17 @@ class TestSchemaAndDiffSemanticsParity:
         )
         by_name = {d.name: d.diff_type for d in diff.differences}
         assert by_name["TAGS"] == DiffType.CHANGED
+        assert by_name["OPT"] == DiffType.CHANGED
+
+        class OffNoneSettings(BaseSettings):
+            model_config = SettingsConfigDict(env_parse_none_str="off")
+            flag: bool | None = None
+
+        off_schema = SchemaLoader().extract_metadata(OffNoneSettings)
+        p1.write_text("FLAG=off\n", encoding="utf-8")
+        p2.write_text("FLAG=false\n", encoding="utf-8")
+        off_diff = DiffEngine().diff(
+            parser.parse(p1), parser.parse(p2), schema=off_schema, include_unchanged=True
+        )
+        assert {d.name: d.diff_type for d in off_diff.differences}["FLAG"] == DiffType.CHANGED
         assert by_name["OPT"] == DiffType.CHANGED

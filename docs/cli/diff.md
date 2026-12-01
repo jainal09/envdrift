@@ -150,18 +150,20 @@ agree. Complex types (`list`/`dict`/nested models) are JSON-decoded first, like
 the real env source. Schema coercion is definitive in exactly two cases:
 
 - Both sides coerce to the **same** value: equal (`PORT=1` vs `PORT=01`).
+- Both sides coerce to values of **different types** (e.g. `None` via
+  `env_parse_none_str` vs `False`): that is **drift**.
 - One side coerces and the other fails (it would crash the real app): that is
   **drift** — e.g. `PORT=1` vs `PORT=true` under `PORT: int` is CHANGED; the
   bool-truthiness rule above never overrules a non-bool schema type.
 
-Everything else — variables not in the schema, values that coerce on both sides
-but to *different* values, or values failing coercion on both sides — falls
-back to the universal rules above (minus the bool rule when a typed field
-failed coercion on both sides, and minus the JSON rule when JSON decoding is
-disabled for the field via `NoDecode` or `enable_decoding=False`). Note the
-wider bool spellings Pydantic accepts (`t`/`f`/`y`/`n`, ...) only compare equal
-through this schema path; the universal bool rule recognizes just
-`true|false|yes|no|on|off|1|0`.
+Everything else — variables not in the schema, same-type values that coerce on
+both sides to *different* values (such as `str`), or values failing coercion on
+both sides — falls back to the universal rules above (minus the bool rule when a
+typed field failed coercion on both sides, and minus the JSON rule when JSON
+decoding is disabled for the field via `NoDecode`, or via `enable_decoding=False`
+unless the field is marked `ForceDecode`). Note the wider bool spellings Pydantic
+accepts (`t`/`f`/`y`/`n`, ...) only compare equal through this schema path; the
+universal bool rule recognizes just `true|false|yes|no|on|off|1|0`.
 
 ```bash
 # Default — normalization on
