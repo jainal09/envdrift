@@ -24,27 +24,48 @@ ENVDRIFT_SCHEMA_EXTRACTION = "ENVDRIFT_SCHEMA_EXTRACTION"
 _PLAIN_SCALARS = (str, int, float, bool)
 
 
+def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
+    """Read ``key`` from a ``SettingsConfigDict`` mapping or config object."""
+    if isinstance(model_config, Mapping):
+        return model_config.get(key, default)
+    return getattr(model_config, key, default)
+
+
+def _prefix_for_target(
+    raw_env_prefix: Any, env_prefix_target: Any, targets: tuple[str, ...]
+) -> str:
+    """Return ``env_prefix`` when ``env_prefix_target`` names one of ``targets``."""
+    env_prefix = raw_env_prefix if isinstance(raw_env_prefix, str) else ""
+    target = env_prefix_target if env_prefix_target in ("variable", "alias", "all") else "variable"
+    return env_prefix if target in targets else ""
+
+
 def _effective_env_binding(
-    field_name: str, field_info: FieldInfo, raw_env_prefix: Any
-) -> tuple[str | None, tuple[str, ...]]:
-    """Return the model input alias and ordered environment bindings."""
+    field_name: str,
+    field_info: FieldInfo,
+    raw_env_prefix: Any,
+    env_prefix_target: Any = "variable",
+) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    """Return the model input alias, ordered environment bindings, and model input keys."""
     alias_candidate = field_info.validation_alias or field_info.alias
+    alias_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("alias", "all"))
 
     if isinstance(alias_candidate, AliasChoices):
-        binding_names = tuple(
-            binding_name
+        raw_aliases = tuple(
+            alias_name
             for choice in alias_candidate.choices
-            if (binding_name := _alias_binding_name(choice)) is not None
+            if (alias_name := _alias_binding_name(choice)) is not None
         )
-        if binding_names:
-            return binding_names[0], binding_names
+        if raw_aliases:
+            binding_names = tuple(f"{alias_prefix}{name}" for name in raw_aliases)
+            return raw_aliases[0], binding_names, raw_aliases
 
-    binding_name = _alias_binding_name(alias_candidate)
-    if binding_name is not None:
-        return binding_name, (binding_name,)
+    alias_name = _alias_binding_name(alias_candidate)
+    if alias_name is not None:
+        return alias_name, (f"{alias_prefix}{alias_name}",), (alias_name,)
 
-    env_prefix = raw_env_prefix if isinstance(raw_env_prefix, str) else ""
-    return None, (f"{env_prefix}{field_name}",)
+    var_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("variable", "all"))
+    return None, (f"{var_prefix}{field_name}",), (field_name,)
 
 
 def _alias_binding_name(alias: Any) -> str | None:
@@ -58,7 +79,12 @@ def _alias_binding_name(alias: Any) -> str | None:
     return None
 
 
-def _nested_binding_names(field_info: FieldInfo, case_sensitive: bool) -> tuple[str, ...]:
+def _nested_binding_names(
+    field_info: FieldInfo,
+    case_sensitive: bool,
+    raw_env_prefix: Any = "",
+    env_prefix_target: Any = "variable",
+) -> tuple[str, ...]:
     """The binding names that hold the field only inside their JSON value.
 
     Each is the first name of an ``AliasPath`` with more components after it:
@@ -68,12 +94,16 @@ def _nested_binding_names(field_info: FieldInfo, case_sensitive: bool) -> tuple[
     case-sensitive: after a plain ``"PAYLOAD"`` the field holds the whole value, and the
     name is not one of these; after a nested ``PAYLOAD``, ``payload`` is.
     """
+    alias_prefix = _prefix_for_target(raw_env_prefix, env_prefix_target, ("alias", "all"))
     alias_candidate = field_info.validation_alias or field_info.alias
     if isinstance(alias_candidate, AliasChoices):
         choices = list(alias_candidate.choices)
     else:
         choices = [alias_candidate]
-    names = [_alias_binding_name(choice) for choice in choices]
+    names = [
+        f"{alias_prefix}{name}" if (name := _alias_binding_name(choice)) is not None else None
+        for choice in choices
+    ]
     named = [
         (name, choice) for name, choice in zip(names, choices, strict=True) if name is not None
     ]
@@ -122,9 +152,12 @@ class FieldMetadata:
     # compatibility; ``binding_names`` contains the complete ordered set.
     env_name: str | None = None
     # Every environment name the field can bind to, in pydantic-settings'
-    # first-match-wins order. Plain fields have one prefixed name; explicit
-    # aliases, including every AliasChoices candidate, bypass ``env_prefix``.
+    # first-match-wins order, with ``env_prefix`` applied according to
+    # ``env_prefix_target`` ("variable", "alias", or "all").
     binding_names: tuple[str, ...] = ()
+    # The unprefixed model input key corresponding to each entry in
+    # ``binding_names``, used when feeding ``model_validate``.
+    input_keys: tuple[str, ...] = ()
     # The binding names that hold the field only inside their JSON value: the first
     # name of an ``AliasPath`` with more components, ``PAYLOAD`` for
     # ``AliasPath("PAYLOAD", "token")``. A plain ``PAYLOAD=value`` line fails to load.
@@ -147,7 +180,11 @@ class FieldMetadata:
 
 
 def _extract_field_metadata(
-    field_name: str, field_info: FieldInfo, raw_env_prefix: Any, case_sensitive: bool
+    field_name: str,
+    field_info: FieldInfo,
+    raw_env_prefix: Any,
+    case_sensitive: bool,
+    env_prefix_target: Any = "variable",
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -167,9 +204,11 @@ def _extract_field_metadata(
     else:
         type_str = str(annotation)
 
-    # Keep model-validation input separate from environment binding: plain
-    # fields add env_prefix while explicit aliases do not.
-    field_alias, binding_names = _effective_env_binding(field_name, field_info, raw_env_prefix)
+    # Keep model-validation input separate from environment binding: env_prefix
+    # applies to field names, aliases, or both according to env_prefix_target.
+    field_alias, binding_names, input_keys = _effective_env_binding(
+        field_name, field_info, raw_env_prefix, env_prefix_target
+    )
 
     return (
         FieldMetadata(
@@ -183,7 +222,10 @@ def _extract_field_metadata(
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
-            nested_binding_names=_nested_binding_names(field_info, case_sensitive),
+            input_keys=input_keys,
+            nested_binding_names=_nested_binding_names(
+                field_info, case_sensitive, raw_env_prefix, env_prefix_target
+            ),
             type_metadata=tuple(field_info.metadata),
         ),
         has_constraints,
@@ -543,25 +585,17 @@ class SchemaLoader:
 
         # Determine extra policy from model_config
         model_config = getattr(settings_cls, "model_config", {})
-        if isinstance(model_config, dict):
-            extra = model_config.get("extra", "ignore")
-            raw_env_prefix = model_config.get("env_prefix", "")
-            case_sensitive = model_config.get("case_sensitive", False)
-        else:
-            # SettingsConfigDict object
-            extra = getattr(model_config, "extra", "ignore")
-            raw_env_prefix = getattr(model_config, "env_prefix", "")
-            case_sensitive = getattr(model_config, "case_sensitive", False)
+        extra = _config_value(model_config, "extra", "ignore")
+        raw_env_prefix = _config_value(model_config, "env_prefix", "")
+        env_prefix_target = _config_value(model_config, "env_prefix_target", "variable")
+        case_sensitive = _config_value(model_config, "case_sensitive", False)
 
         schema.extra_policy = extra if extra else "ignore"
         schema.case_sensitive = bool(case_sensitive)
 
         # env_ignore_empty changes what the env source does with empty values
         # (drop vs pass through), which changes what validation must check (#472).
-        if isinstance(model_config, dict):
-            ignore_empty = model_config.get("env_ignore_empty", False)
-        else:
-            ignore_empty = getattr(model_config, "env_ignore_empty", False)
+        ignore_empty = _config_value(model_config, "env_ignore_empty", False)
         schema.env_ignore_empty = bool(ignore_empty)
 
         # Track whether any field needs real Pydantic validation (a constraint, a
@@ -569,19 +603,14 @@ class SchemaLoader:
         # custom validator). Model-config string limits also need this pass even
         # when every field is a plain scalar (#952).
         has_constraints = any(
-            (
-                model_config.get(option)
-                if isinstance(model_config, dict)
-                else getattr(model_config, option, None)
-            )
-            is not None
+            _config_value(model_config, option) is not None
             for option in ("str_min_length", "str_max_length")
         )
 
         # Extract field metadata
         for field_name, field_info in settings_cls.model_fields.items():
             field_metadata, field_has_constraints = _extract_field_metadata(
-                field_name, field_info, raw_env_prefix, schema.case_sensitive
+                field_name, field_info, raw_env_prefix, schema.case_sensitive, env_prefix_target
             )
             schema.fields[field_name] = field_metadata
             has_constraints = has_constraints or field_has_constraints

@@ -25,13 +25,15 @@ Type validation mirrors what the real app does at startup:
   pydantic-settings actually passes through, so an empty `int`/`float`/`bool`
   field fails like the real app (unless the schema sets `env_ignore_empty=True`,
   in which case the value counts as unset).
-- `SettingsConfigDict(env_prefix="MYAPP_")` is applied to plain field names, so
-  `api_key` binds to `MYAPP_API_KEY` under the default case-insensitive matching.
-  Explicit field aliases and validation aliases bypass the prefix, including every
-  candidate in `AliasChoices`. If several choices are present, the first declared
-  choice supplies the value; every choice is still recognized as a schema variable
-  and, for sensitive fields, as sensitive. `case_sensitive=True` requires each
-  binding's casing to match exactly.
+- `SettingsConfigDict(env_prefix="MYAPP_")` is applied according to `env_prefix_target`
+  (`"variable"` by default, `"alias"`, or `"all"`). With `"variable"`, plain field names
+  take the prefix (`api_key` binds to `MYAPP_API_KEY` under the default case-insensitive
+  matching) while explicit field aliases and validation aliases bypass it, including every
+  candidate in `AliasChoices`. With `"alias"`, aliases take the prefix (`MYAPP_TOK` for
+  `alias="TOK"`) while plain field names stay unprefixed; with `"all"`, both take it. If
+  several choices are present, the first declared choice supplies the value; every choice
+  is still recognized as a schema variable and, for sensitive fields, as sensitive.
+  `case_sensitive=True` requires each binding's casing to match exactly.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes.
@@ -265,8 +267,9 @@ DATABASE_URL=
 
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
-`env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
-`AliasChoices` that a plain value binds and a `.env` file can hold).
+`env_prefix="MYAPP_"`, and the alias for an aliased field (prefixed when
+`env_prefix_target` is `"alias"` or `"all"`, using the first choice of an `AliasChoices`
+that a plain value binds and a `.env` file can hold).
 
 An `AliasPath` with more than one component, such as `AliasPath("PAYLOAD", "token")`,
 reads its field from inside the JSON value of `PAYLOAD` (`PAYLOAD={"token": "..."}`), and

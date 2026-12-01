@@ -41,11 +41,13 @@ This is useful for:
 ### `--schema`, `-s`
 
 Schema for sensitive field detection. When provided, sensitive fields are masked in output.
-A variable is matched to its field as pydantic-settings matches it: by the field's alias,
-or by its name after the `env_prefix`, in the schema's case policy. So `X-API-KEY` is
-masked when it is the alias of a sensitive field, and compared through that field's type.
-A name that several fields share is masked when any one of them is sensitive, and its
-values differ when any one of those fields reads them differently.
+A variable is matched to its field as pydantic-settings matches it: by the field's alias
+or by its field name, with `env_prefix` applied according to `env_prefix_target`
+(`"variable"`, `"alias"`, or `"all"`), in the schema's case policy. So `X-API-KEY` (or
+`MYAPP_X-API-KEY` under `env_prefix_target="all"`) is masked when it is the alias of a
+sensitive field, and compared through that field's type. A name that several fields share
+is masked when any one of them is sensitive, and its values differ when any one of those
+fields reads them differently.
 
 A schema that cannot be imported fails the command with exit code 1 and
 `Could not load schema: …`, and no value is printed: without the schema, diff cannot

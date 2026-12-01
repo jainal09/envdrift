@@ -97,6 +97,28 @@ def _field_binding_names(fm: FieldMetadata) -> tuple[str, ...]:
     return fm.binding_names or (fm.env_name or fm.alias or fm.name,)
 
 
+def _field_input_keys(fm: FieldMetadata) -> tuple[str, ...]:
+    """Return model-input keys parallel to ``_field_binding_names(fm)``."""
+    if fm.input_keys:
+        return fm.input_keys
+    return tuple(
+        binding_name if fm.alias is not None else fm.name
+        for binding_name in _field_binding_names(fm)
+    )
+
+
+def _nested_binding_for_input_key(fm: FieldMetadata, input_key: str) -> str | None:
+    """Return the nested JSON binding name corresponding to ``input_key``, or None."""
+    if not fm.nested_binding_names:
+        return None
+    for binding_name, candidate_key in zip(
+        _field_binding_names(fm), _field_input_keys(fm), strict=False
+    ):
+        if candidate_key == input_key and binding_name in fm.nested_binding_names:
+            return binding_name
+    return None
+
+
 def _field_lookup_keys(fm: FieldMetadata, case_sensitive: bool = False) -> tuple[str, ...]:
     """Return every normalized env-var name a schema field can bind to.
 
@@ -315,16 +337,15 @@ def _bound_values(
     """The fields the file binds, in declaration order: name, metadata, model input key, value."""
     bound: list[tuple[str, FieldMetadata, str, str]] = []
     for field_name, field_meta in schema.fields.items():
-        binding = _bound_env_binding(
-            field_meta,
-            env_by_name,
-            schema.case_sensitive,
-            ignore_empty=schema.env_ignore_empty,
-        )
-        if binding is not None:
-            binding_name, env_var = binding
-            model_input_key = binding_name if field_meta.alias is not None else field_name
+        for binding_name, model_input_key in zip(
+            _field_binding_names(field_meta), _field_input_keys(field_meta), strict=False
+        ):
+            lookup_key = _normalize_env_name(binding_name, schema.case_sensitive)
+            env_var = env_by_name.get(lookup_key)
+            if env_var is None or (schema.env_ignore_empty and env_var.value == ""):
+                continue
             bound.append((field_name, field_meta, model_input_key, env_var.value))
+            break
     return bound
 
 
@@ -736,12 +757,13 @@ def _report_nested_stand_ins(
     """
     nested = set()
     for field_name, (input_key, _) in ciphertext_fields.items():
-        if input_key not in schema.fields[field_name].nested_binding_names:
+        binding_name = _nested_binding_for_input_key(schema.fields[field_name], input_key)
+        if binding_name is None:
             continue
         nested.add(field_name)
         result.type_errors.setdefault(
             field_name,
-            f"encrypted, and the app reads it from inside the JSON value of {input_key}, "
+            f"encrypted, and the app reads it from inside the JSON value of {binding_name}, "
             "where envdrift cannot stand in for it, so the model's own validators could not run",
         )
     return nested
@@ -808,10 +830,10 @@ def _record_constraint_errors(
     A field in ``stand_ins`` was given a stand-in (``_constraint_message``).
     """
     alias_to_field = {
-        binding_name: name
+        input_key: name
         for name, fm in schema.fields.items()
         if fm.alias is not None
-        for binding_name in _field_binding_names(fm)
+        for input_key in _field_input_keys(fm)
     }
     for err in exc.errors():
         entry = _constraint_error_entry(schema, alias_to_field, err)

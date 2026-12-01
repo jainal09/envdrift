@@ -198,10 +198,12 @@ envdrift encrypt .env.production --check
 
 Schema for better sensitive field detection. Fields marked with `json_schema_extra={"sensitive": True}` are checked.
 A variable is matched to its field as pydantic-settings matches it, the way `validate`
-and `diff` match it: by the field's alias (every `AliasChoices` candidate counts), or by
-its name after the `env_prefix`, in the schema's case policy. So `API_KEY` and `api_key`
-are both the value of a sensitive field `api_key` under the default case-insensitive
-matching, and `MYAPP_DB_PASSWORD` is the value of `DB_PASSWORD` under `env_prefix="MYAPP_"`.
+and `diff` match it: by the field's alias (every `AliasChoices` candidate counts) or by
+its field name, with `env_prefix` applied according to `env_prefix_target` (`"variable"`,
+`"alias"`, or `"all"`), in the schema's case policy. So `API_KEY` and `api_key` are both
+the value of a sensitive field `api_key` under the default case-insensitive matching,
+`MYAPP_DB_PASSWORD` is the value of `DB_PASSWORD` under `env_prefix="MYAPP_"`, and
+`MYAPP_TOK` is the value of `alias="TOK"` when `env_prefix_target` is `"alias"` or `"all"`.
 A variable named exactly like a sensitive field (`DB_PASSWORD` there) is checked as well,
 even though the app does not read it under that prefix: by its name it holds that secret,
 so `--check` does not let it stay in plaintext.

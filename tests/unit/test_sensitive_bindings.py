@@ -244,11 +244,6 @@ class TestFixTemplateBindings:
         }
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    strict=False,
-    reason="env_prefix_target is not read, so an alias is bound without the prefix (see #1128)",
-)
 @pytest.mark.parametrize("target", ["alias", "all"])
 def test_an_alias_takes_the_prefix_that_env_prefix_target_gives_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: Literal["alias", "all"]
@@ -262,7 +257,9 @@ def test_an_alias_takes_the_prefix_that_env_prefix_target_gives_it(
     from pydantic_settings import BaseSettings, SettingsConfigDict
 
     class Settings(BaseSettings):
-        model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target=target)
+        model_config = SettingsConfigDict(
+            env_prefix="APP_", env_prefix_target=target, extra="forbid"
+        )
 
         upstream: str = Field(alias="UPSTREAM", json_schema_extra={"sensitive": True})
 
@@ -280,3 +277,136 @@ def test_an_alias_takes_the_prefix_that_env_prefix_target_gives_it(
 
     assert (result.missing_required, result.extra_vars) == (set(), set())
     assert report.plaintext_secrets == {"APP_UPSTREAM"}
+
+
+class TestEnvPrefixTarget:
+    """``env_prefix_target`` governs whether aliases, variables, or both take ``env_prefix``."""
+
+    def test_diff_masks_and_types_a_prefixed_alias_under_env_prefix_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "pts_1097.py").write_text(
+            "from pydantic import Field\n"
+            "from pydantic_settings import BaseSettings, SettingsConfigDict\n\n"
+            "class Settings(BaseSettings):\n"
+            '    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="all")\n'
+            '    token: str = Field(alias="TOK", json_schema_extra={"sensitive": True})\n'
+            '    port: int = Field(alias="PORT")\n',
+            encoding="utf-8",
+        )
+        (tmp_path / ".env.dev").write_text(f"APP_TOK={_DEV_KEY}\nAPP_PORT=1\n", encoding="utf-8")
+        (tmp_path / ".env.prod").write_text(f"APP_TOK={_PROD_KEY}\nAPP_PORT=01\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+
+        result = runner.invoke(
+            app,
+            ["diff", ".env.dev", ".env.prod", "--schema", "pts_1097:Settings", "-f", "json"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert _DEV_KEY not in result.output
+        assert _PROD_KEY not in result.output
+        differences = json.loads(result.stdout)["differences"]
+        assert differences == [
+            {
+                "name": "APP_TOK",
+                "type": "changed",
+                "value_env1": "********",
+                "value_env2": "********",
+                "sensitive": True,
+            }
+        ]
+
+    def test_alias_target_leaves_unaliased_fields_unprefixed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic import Field
+        from pydantic_settings import BaseSettings, SettingsConfigDict
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(
+                env_prefix="APP_", env_prefix_target="alias", extra="forbid"
+            )
+
+            upstream: str = Field(alias="UPSTREAM", min_length=4)
+            port: int
+
+        _without_env(monkeypatch, "APP_UPSTREAM", "UPSTREAM", "APP_PORT", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text("APP_UPSTREAM=good\nPORT=8080\n", encoding="utf-8")
+        assert Settings(_env_file=env_file).model_dump() == {
+            "upstream": "good",
+            "port": 8080,
+        }
+
+        schema = SchemaLoader().extract_metadata(Settings)
+        valid_result = Validator().validate(
+            EnvParser().parse(env_file), schema, check_encryption=False
+        )
+        assert valid_result.valid, (
+            valid_result.missing_required,
+            valid_result.extra_vars,
+            valid_result.type_errors,
+        )
+
+        bad_file = tmp_path / ".env.bad"
+        bad_file.write_text("APP_UPSTREAM=no\nAPP_PORT=8080\n", encoding="utf-8")
+        bad_result = Validator().validate(
+            EnvParser().parse(bad_file), schema, check_encryption=False
+        )
+        assert bad_result.missing_required == {"port"}
+        assert bad_result.extra_vars == {"APP_PORT"}
+        assert "upstream" in bad_result.type_errors
+
+    def test_fix_template_and_nested_alias_path_honor_env_prefix_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic import AliasChoices, AliasPath, Field, model_validator
+        from pydantic_settings import BaseSettings, SettingsConfigDict
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="all")
+
+            upstream: str = Field(alias="UPSTREAM", json_schema_extra={"sensitive": True})
+            fallback_token: str = Field(
+                validation_alias=AliasChoices(AliasPath("PAYLOAD", "token"), "TOK")
+            )
+            nested_only: str = Field(validation_alias=AliasPath("BUNDLE", "secret"))
+
+            @model_validator(mode="after")
+            def keep_model_checks(self) -> Settings:
+                return self
+
+        _without_env(
+            monkeypatch,
+            "APP_UPSTREAM",
+            "APP_PAYLOAD",
+            "APP_TOK",
+            "APP_BUNDLE",
+            "UPSTREAM",
+            "PAYLOAD",
+            "TOK",
+            "BUNDLE",
+        )
+        empty_env = tmp_path / ".env.empty"
+        empty_env.write_text("", encoding="utf-8")
+        schema = SchemaLoader().extract_metadata(Settings)
+        validator = Validator()
+        missing = validator.validate(EnvParser().parse(empty_env), schema, check_encryption=False)
+        template = validator.generate_fix_template(missing, schema).splitlines()
+
+        assert 'APP_UPSTREAM="encrypted:YOUR_VALUE_HERE"' in template
+        assert "APP_TOK=" in template
+        assert (
+            "# nested_only is not in this template: pydantic-settings reads it only from "
+            "inside a JSON value of 'APP_BUNDLE'"
+        ) in template
+
+        enc_env = tmp_path / ".env.enc"
+        enc_env.write_text(
+            "APP_UPSTREAM=ok\nAPP_TOK=ok\n"
+            "APP_BUNDLE=encrypted:BDa3x2+8mN0pQ4rS6tU8vW0xY2zA4bC6dE8fG0hI2jK=\n",
+            encoding="utf-8",
+        )
+        enc_result = validator.validate(EnvParser().parse(enc_env), schema, check_encryption=False)
+        assert "APP_BUNDLE" in enc_result.type_errors.get("nested_only", "")
