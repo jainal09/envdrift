@@ -56,8 +56,9 @@ Type validation mirrors what the real app does at startup:
   passed a file the app rejects ([#1127](https://github.com/jainal09/envdrift/issues/1127)).
   So an encrypted field whose own validator takes `info` fails validation, saying its
   validators could not judge the file: validate the decrypted file to check it. Not when a
-  field declared after it reads the same name with a plaintext value (see below): its
-  validators judge that plaintext, which the app gives it too. Left out, a
+  field declared after it reads the same name with a plaintext value (see below): the
+  encrypted field's validators then judge that plaintext, which the app gives both fields.
+  Left out, a
   required value stopped the `mode="after"` validators,
   `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
   only once every field is valid, and an optional value was judged by its default, also
