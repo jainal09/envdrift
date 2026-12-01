@@ -361,3 +361,63 @@ class TestHeldKeyDecryptionCheck:
         )
         assert "re-encrypting" not in out
         assert env_file.read_bytes() == before
+
+
+class TestLockCheckSyncKeysDryRun:
+    """#1119: ``lock --check --sync-keys`` verifies against vault without writing keys files."""
+
+    def test_missing_keys_file_is_reported_without_creating_it(self, lock_project) -> None:
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}))
+        (svc / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["lock", "--check", "--sync-keys"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "Key file does not exist" in out
+        assert "Key verification failed." in out
+        assert not (svc / ".env.keys").exists()
+
+    @pytest.mark.parametrize("extra_args", [[], ["--force"]], ids=["interactive", "force"])
+    def test_mismatched_local_key_is_reported_without_prompting_or_overwriting(
+        self, lock_project, extra_args: list[str]
+    ) -> None:
+        local_key, vault_key = _new_key(), _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}))
+        (svc / ".env.production").write_text("API_TOKEN=plain\n", encoding="utf-8")
+        keys_file = svc / ".env.keys"
+        keys_file.write_text(f"{KEY_NAME}={local_key}\n", encoding="utf-8")
+        before = keys_file.read_bytes()
+
+        result = runner.invoke(app, ["lock", "--check", "--sync-keys", *extra_args])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "Local value differs from vault" in out
+        assert "Update local file with vault value?" not in out
+        assert keys_file.read_bytes() == before
+        assert list(svc.glob(".env.keys.backup.*")) == []
+
+    def test_matching_local_key_checks_files_without_touching_keys_file(
+        self, lock_project, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vault_key = _new_key()
+        svc = lock_project(_Vault({"svc-key": f"{KEY_NAME}={vault_key}"}))
+        (svc / ".env.production").write_text(
+            f'DOTENV_PUBLIC_KEY_PRODUCTION="{public_key_for(vault_key)}"\n'
+            "API_TOKEN=encrypted:abc\n",
+            encoding="utf-8",
+        )
+        keys_file = svc / ".env.keys"
+        keys_file.write_text(f"{KEY_NAME}={vault_key}\n", encoding="utf-8")
+        before = keys_file.read_bytes()
+        DotenvxStandIn().install(monkeypatch)
+
+        result = runner.invoke(app, ["lock", "--check", "--sync-keys"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 0, result.output
+        assert "Values match - no update needed" in out
+        assert "Check complete! All files are already encrypted." in out
+        assert keys_file.read_bytes() == before

@@ -181,6 +181,7 @@ def _new_sync_engine(
     context: SyncCommandContext,
     force: bool,
     *,
+    verify_only: bool = False,
     verify_skipped_secrets: bool = False,
 ):
     from envdrift.sync.engine import SyncEngine, SyncMode
@@ -204,6 +205,7 @@ def _new_sync_engine(
         config=context.filtered_config,
         vault_client=context.vault_client,
         mode=SyncMode(
+            verify_only=verify_only,
             force_update=force,
             verify_skipped_secrets=verify_skipped_secrets,
         ),
