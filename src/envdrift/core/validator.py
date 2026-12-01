@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import copy
+import inspect
 import json
 import re
-from collections.abc import Collection, Mapping
+import sys
+import types
+from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
@@ -453,10 +458,10 @@ class _StandIn:
     decrypts as false, dotenvx encrypts an empty ``API_KEY=`` too, and
     ``str_strip_whitespace`` makes ``""`` of spaces. So is its type:
     ``isinstance(API_KEY, str)`` was false of the stand-in, which
-    skipped a check run only for a key that is text. For a value of another type,
-    ``isinstance`` and ``case str():`` ask its ``__class__``, which raises; ``type(API_KEY)``
-    asks the value nothing, so it is not caught (#1126). A read in C (``re.match``) raises
-    TypeError instead, as for any value that is not a string.
+    skipped a check run only for a key that is text. ``isinstance``, ``case str():``,
+    ``type(API_KEY)``, and Python 3.11 ``typing.Union`` checks all raise
+    ``_EncryptedValueReadError`` while ``_guard_stand_in_type`` is active (#1126). A read in
+    C (``re.match``) raises TypeError instead, as for any value that is not a string.
     """
 
     __slots__ = ("names",)
@@ -484,6 +489,116 @@ class _StandIn:
         if name.startswith("__"):  # what Python and libraries probe a value for
             raise AttributeError(name)
         raise _EncryptedValueReadError(self.names)  # a method of the value: startswith, ...
+
+
+_REAL_TYPE = builtins.type
+
+
+def _raise_if_stand_in(obj: object) -> None:
+    if _REAL_TYPE(obj) is _StandIn:
+        raise _EncryptedValueReadError(obj.names)
+
+
+class _GuardedTypeMeta(type):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return _REAL_TYPE.__instancecheck__(_REAL_TYPE, instance)
+
+    def __subclasscheck__(cls, subclass: type) -> bool:
+        return _REAL_TYPE.__subclasscheck__(_REAL_TYPE, subclass)
+
+
+class _GuardedType(type, metaclass=_GuardedTypeMeta):
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        if len(args) == 1 and not kwargs:
+            _raise_if_stand_in(args[0])
+        return _REAL_TYPE(*args, **kwargs)
+
+
+def _start_type_monitoring() -> tuple[Any, int] | None:
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:
+        return None
+    for tool_id in range(6):
+        if monitoring.get_tool(tool_id) is not None:
+            continue
+        try:
+            monitoring.use_tool_id(tool_id, "envdrift_stand_in")
+        except ValueError:
+            continue
+        monitoring.register_callback(
+            tool_id,
+            monitoring.events.CALL,
+            lambda _code, _offset, fn, arg0: _raise_if_stand_in(arg0) if fn is _REAL_TYPE else None,
+        )
+        monitoring.set_events(tool_id, monitoring.events.CALL)
+        return monitoring, tool_id
+    return None
+
+
+def _stop_type_monitoring(active: tuple[Any, int] | None) -> None:
+    if active is None:
+        return
+    monitoring, tool_id = active
+    monitoring.set_events(tool_id, 0)
+    monitoring.register_callback(tool_id, monitoring.events.CALL, None)
+    monitoring.free_tool_id(tool_id)
+
+
+def _code_names(code: types.CodeType) -> set[str]:
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names.update(_code_names(const))
+    return names
+
+
+def _validator_functions(model_class: type[BaseSettings]) -> list[Any]:
+    funcs: list[Any] = []
+    decorators = getattr(model_class, "__pydantic_decorators__", None)
+    if decorators is not None:
+        for group in ("field_validators", "model_validators", "root_validators"):
+            funcs.extend(dec.func for dec in getattr(decorators, group, {}).values())
+    for cls in model_class.__mro__:
+        if cls.__module__.startswith(("pydantic.", "pydantic_settings.")):
+            continue
+        post_init = cls.__dict__.get("model_post_init")
+        if callable(post_init):
+            funcs.append(post_init)
+    return funcs
+
+
+def _patch_saved_type_globals(model_class: type[BaseSettings]) -> list[tuple[dict[str, Any], str]]:
+    patched: list[tuple[dict[str, Any], str]] = []
+    for raw_fn in _validator_functions(model_class):
+        fn = inspect.unwrap(raw_fn)
+        code = getattr(fn, "__code__", None)
+        ns = getattr(fn, "__globals__", None)
+        if code is None or not isinstance(ns, dict):
+            continue
+        for name in _code_names(code):
+            if ns.get(name) is _REAL_TYPE:
+                ns[name] = _GuardedType
+                patched.append((ns, name))
+    return patched
+
+
+@contextlib.contextmanager
+def _guard_stand_in_type(model_class: type[BaseSettings], active: bool) -> Generator[None]:
+    """Fail ``type(stand_in)`` and Python 3.11 ``Union`` checks while stand-ins are active."""
+    if not active:
+        yield
+        return
+    prev_type = builtins.type
+    builtins.type = _GuardedType  # type: ignore[assignment]
+    monitored = _start_type_monitoring()
+    patched_globals = _patch_saved_type_globals(model_class) if monitored is None else []
+    try:
+        yield
+    finally:
+        for ns, name in reversed(patched_globals):
+            ns[name] = _REAL_TYPE
+        _stop_type_monitoring(monitored)
+        builtins.type = prev_type  # type: ignore[assignment]
 
 
 def _readers_by_key(
@@ -682,7 +797,8 @@ def _checks_that_find_none(
     for run in _none_runs(schema, ciphertext_fields, placed, given):
         model = _stand_in_model(model_class, ciphertexts, run.as_none, run.none_given)
         try:
-            model.model_validate(run.values)
+            with _guard_stand_in_type(model_class, bool(placed)):
+                model.model_validate(run.values)
         except Exception:
             return {
                 MODEL_ERROR_KEY: f"a check of the model judges this file otherwise when the "
@@ -1092,7 +1208,9 @@ class Validator:
         left_out = ciphertext_fields.keys() - stand_ins
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
-            _report_lost_stand_ins(model.model_validate(values), placed, result)
+            with _guard_stand_in_type(model_class, bool(placed)):
+                built = model.model_validate(values)
+            _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
             _record_constraint_errors(schema, exc, result, left_out, stand_ins)
         except _EncryptedValueReadError as exc:

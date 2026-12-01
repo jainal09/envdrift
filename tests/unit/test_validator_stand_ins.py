@@ -423,3 +423,198 @@ class TestStandIns:
 
         assert result.valid is False
         assert "takes info" in result.type_errors["payload"], result.type_errors
+
+
+_SAVED_TYPE = type
+
+
+def _helper_asks_type(value: object) -> bool:
+    return type(value) in (str, bytes)
+
+
+class TestStandInTypeChecks:
+    """``type()`` and Python 3.11 ``typing.Union`` checks on encrypted stand-ins (#1126)."""
+
+    @pytest.mark.parametrize(
+        "probe",
+        [
+            lambda v: type(v) == str,  # noqa: E721
+            _helper_asks_type,
+            lambda v: str in map(type, [v]),
+            lambda v: _SAVED_TYPE(v) is str,
+        ],
+        ids=["eq_str", "helper_in_tuple", "map_type", "saved_type_ref"],
+    )
+    def test_type_probes_on_encrypted_stand_in_fail_closed(self, tmp_path, monkeypatch, probe):
+        """Direct, helper, ``map(type, ...)``, and pre-bound ``type`` calls fail validation."""
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if probe(self.API_KEY) and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_type_probe_without_sys_monitoring_still_fails_closed(self, tmp_path, monkeypatch):
+        """Python < 3.12 path (no ``sys.monitoring``) still catches ``type()`` and saved refs."""
+        import envdrift.core.validator as validator_mod
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if _SAVED_TYPE(self.API_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_typing_optional_and_union_instancecheck_fail_closed(self, tmp_path, monkeypatch):
+        """``isinstance(API_KEY, typing.Optional[str])`` fails closed across Python 3.11-3.14."""
+        import typing
+
+        import envdrift.core.validator as validator_mod
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if isinstance(self.API_KEY, typing.Optional[str]) and self.PORT <= 0:  # noqa: UP045
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_type_probe_reached_only_during_none_recheck_fails_closed(self, tmp_path, monkeypatch):
+        """A ``type()`` read reached only when another encrypted field becomes ``None`` fails."""
+
+        class Settings(BaseSettings):
+            FALLBACK_KEY: str | None = None
+            PRIMARY_KEY: str = ""
+            PORT: int = 8080
+
+            @field_validator("FALLBACK_KEY", mode="before")
+            @classmethod
+            def blank_is_none(cls, value):
+                return None if value == "none" else value
+
+            @model_validator(mode="after")
+            def check_port_when_fallback_disabled(self):
+                if self.FALLBACK_KEY is None and type(self.PRIMARY_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "FALLBACK_KEY", "PRIMARY_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("FALLBACK_KEY=none\nPRIMARY_KEY=live\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"FALLBACK_KEY={_dotenvx_ciphertext(4)}\nPRIMARY_KEY={_dotenvx_ciphertext(4)}\nPORT=0\n"
+        )
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert MODEL_ERROR_KEY in result.type_errors
+
+    def test_type_on_plaintext_fields_and_metaclasses_still_passes(self, tmp_path, monkeypatch):
+        """Using ``type()`` on plaintext fields or classes does not false-positive."""
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_plaintext_port(self):
+                rule_cls = type("PortRule", (), {})
+                port = self.PORT
+                if not isinstance(int, type) or not issubclass(rule_cls, object):
+                    raise ValueError("broken type semantics")
+                if type(port) is int and port <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(8)}\nPORT=8080\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is True
+        assert result.type_errors == {}
+
+    def test_validate_cli_rejects_type_check_on_encrypted_field(self, tmp_path, monkeypatch):
+        """``envdrift validate --ci`` exits non-zero when a validator checks ``type(API_KEY)``."""
+        from typer.testing import CliRunner
+
+        from envdrift.cli import app
+
+        schema_py = tmp_path / "settings_type_probe.py"
+        schema_py.write_text(
+            "from pydantic import model_validator\n"
+            "from pydantic_settings import BaseSettings\n\n"
+            "class Settings(BaseSettings):\n"
+            "    API_KEY: str | None = ''\n"
+            "    PORT: int = 8080\n\n"
+            "    @model_validator(mode='after')\n"
+            "    def check_port(self):\n"
+            "        if type(self.API_KEY) is str and self.PORT <= 0:\n"
+            "            raise ValueError('PORT must be positive')\n"
+            "        return self\n"
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(10)}\nPORT=0\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        _without_env(monkeypatch, "API_KEY", "PORT")
+
+        res = CliRunner().invoke(
+            app,
+            [
+                "validate",
+                str(env_file),
+                "--schema",
+                "settings_type_probe:Settings",
+                "--no-check-encryption",
+                "--ci",
+            ],
+        )
+        assert res.exit_code != 0
+        normalized = " ".join(res.output.split())
+        assert "read the encrypted API_KEY" in normalized

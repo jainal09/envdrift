@@ -1126,13 +1126,10 @@ NEW_FEATURE_FLAG=enabled
         else:
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
-    @pytest.mark.xfail(
-        strict=False, reason="type() asks the stand-in nothing, so it can't raise (see #1126)"
-    )
     def test_a_check_of_the_exact_type_of_an_encrypted_value_does_not_pass(
         self, tmp_path, monkeypatch
     ):
-        """``type(API_KEY) is str`` is false of the stand-in, and asks it nothing to raise on."""
+        """``type(API_KEY) is str`` fails validation instead of skipping the check (#1126)."""
 
         class Settings(BaseSettings):
             API_KEY: str | None = ""
@@ -1474,12 +1471,13 @@ NEW_FEATURE_FLAG=enabled
     def test_a_validator_that_drops_a_stand_in_for_a_default_does_not_pass(
         self, tmp_path, monkeypatch
     ):
-        """A before-validator dropped what is not text, the stand-in among it, without reading it.
+        """A before-validator dropped what lacks a dunder probe, the stand-in among it.
 
         ``API_KEY`` then took its default, ``""``, no error said it was missing, and the
         check of ``PORT``, which runs once a key is set, was skipped: validate passed a file
-        the app, given the decrypted key, rejects. ``type(value) is str`` asks the value
-        nothing (#1126), so only the stand-in's absence from the model shows the drop.
+        the app, given the decrypted key, rejects. A dunder probe raises ``AttributeError`` on
+        ``_StandIn`` without triggering a read error, so only the stand-in's absence from the
+        model shows the drop.
         """
 
         class Settings(BaseSettings):
@@ -1488,8 +1486,10 @@ NEW_FEATURE_FLAG=enabled
 
             @model_validator(mode="before")
             @classmethod
-            def text_only(cls, data):
-                return {key: value for key, value in data.items() if type(value) is str}
+            def builtin_primitives_only(cls, data):
+                return {
+                    key: value for key, value in data.items() if hasattr(value, "__getnewargs__")
+                }
 
             @model_validator(mode="after")
             def port_with_a_key(self):

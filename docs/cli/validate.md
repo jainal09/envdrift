@@ -84,12 +84,10 @@ Type validation mirrors what the real app does at startup:
   Whether a value is true is a read too: `FLAG=false` decrypts as false, dotenvx encrypts an
   empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
   model that requires `API_KEY` to be true fails `validate` while the key is encrypted:
-  validate the decrypted file to check it. A value's type is a read too:
-  `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read `API_KEY`.
-  `type(API_KEY) is str` asks the value nothing, so envdrift cannot catch it: the check sees
-  the stand-in, which is no `str`, and goes the way it would for a value that is not text, as
-  `isinstance(API_KEY, typing.Optional[str])` does on Python 3.11
-  ([#1126](https://github.com/jainal09/envdrift/issues/1126)).
+  validate the decrypted file to check it.   A value's type is a read too: `isinstance(API_KEY, str)`, `case str():`,
+  `type(API_KEY) is str`, and `isinstance(API_KEY, typing.Optional[str])` (including on
+  Python 3.11) all fail validation, saying they read `API_KEY`. Calling `type()` on
+  plaintext fields or unrelated classes continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
   A plaintext value there is checked against every one of those fields, by the validators of
