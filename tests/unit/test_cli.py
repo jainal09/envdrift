@@ -29,7 +29,7 @@ from envdrift.encryption.base import EncryptionBackendError, EncryptionResult
 from envdrift.integrations.dotenvx import DotenvxError
 from envdrift.utils.shell import path_word
 from envdrift.vault import SecretValue, VaultError
-from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
+from tests.helpers import DOTENVX_KEY_PAIRS, DotenvxStandIn, DummyEncryptionBackend
 
 runner = CliRunner()
 
@@ -4505,6 +4505,7 @@ class TestLockCommand:
             "envdrift.integrations.hook_check.ensure_git_hook_setup", lambda **_k: []
         )
         _mock_encryption_backend(monkeypatch)
+        DotenvxStandIn().install(monkeypatch)
 
         config_file = tmp_path / "envdrift.toml"
         config_file.write_text('[vault]\nprovider = "aws"\n')

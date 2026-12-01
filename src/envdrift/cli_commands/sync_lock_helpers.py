@@ -409,6 +409,33 @@ def _handle_dotenvx_relabel(
     return True
 
 
+def _read_keys_text(file: _LockFile, state: _LockState) -> tuple[str | None, bool]:
+    """Read ``file.keys_file`` as UTF-8; return ``(text, ok)``."""
+    if not file.keys_file.exists():
+        return None, True
+    try:
+        return file.keys_file.read_bytes().decode("utf-8"), True
+    except (OSError, ValueError) as exc:
+        _record_lock_key_error(file.env_file, f"cannot read {file.keys_file}: {exc}", state)
+        return None, False
+
+
+def _usable_held_key(keys_text: str | None, key_name: str) -> str | None:
+    """Return the single valid dotenvx key held under ``key_name``, or ``None``."""
+    from envdrift.integrations.dotenvx_keys import (
+        assignment_values,
+        distinct_keys,
+        private_key_candidates,
+        private_key_scalar,
+    )
+
+    values = assignment_values(keys_text, key_name) if keys_text else []
+    held = distinct_keys(private_key_candidates(values))
+    if len(held) == 1 and private_key_scalar(held[0]) is not None:
+        return held[0]
+    return None
+
+
 def _handle_dotenvx_key_mismatch(
     file: _LockFile,
     content: str,
@@ -419,9 +446,10 @@ def _handle_dotenvx_key_mismatch(
 
     dotenvx 2.x decrypts with any key in the keys file, so a file encrypted
     with a second, locally created key passed every check (#938). The held
-    key must be a single key whose public key is the file's. An ephemeral
-    mapping holds its key in memory, not in a keys file: the file must be the
-    vault key's (#967).
+    key must be a single key whose public key is the file's, and every
+    ciphertext value must decrypt under that key (#1116). An ephemeral mapping
+    holds its key in memory, not in a keys file: the file must be the vault
+    key's (#967).
     """
     from envdrift.encryption import EncryptionProvider
     from envdrift.integrations.dotenvx_keys import held_key_problem
@@ -431,21 +459,20 @@ def _handle_dotenvx_key_mismatch(
     key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
     if file.vault_key is not None:
         return _vault_key_mismatch(file, file.vault_key, content, state)
-    try:
-        keys_text = file.keys_file.read_bytes().decode("utf-8") if file.keys_file.exists() else None
-    except (OSError, ValueError) as exc:
-        _record_lock_key_error(file.env_file, f"cannot read {file.keys_file}: {exc}", state)
+    keys_text, ok = _read_keys_text(file, state)
+    if not ok:
         return True
     problem = held_key_problem(content, keys_text, key_name)
-    if problem is None:
-        return False
-    _record_lock_key_error(
-        file.env_file,
-        f"{problem} ({file.keys_file}), so the key your team holds may not decrypt it. "
-        f"Restore the key it was encrypted with, or decrypt it with that key and lock again",
-        state,
-    )
-    return True
+    if problem is not None:
+        _record_lock_key_error(
+            file.env_file,
+            f"{problem} ({file.keys_file}), so the key your team holds may not decrypt it. "
+            f"Restore the key it was encrypted with, or decrypt it with that key and lock again",
+            state,
+        )
+        return True
+    held_key = _usable_held_key(keys_text, key_name)
+    return held_key is not None and _key_cannot_decrypt(file, held_key, content, state)
 
 
 def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _LockState) -> bool:
@@ -465,7 +492,7 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
             f"the file holds encrypted values but no DOTENV_PUBLIC_KEY to check {key_name} against"
         )
     if problem is None:
-        return _vault_key_cannot_decrypt(file, vault_key, content, state)
+        return _key_cannot_decrypt(file, vault_key, content, state)
     _record_lock_key_error(
         file.env_file,
         f"{problem} (the vault key, kept off disk by ephemeral_keys), so the vault key "
@@ -475,19 +502,16 @@ def _vault_key_mismatch(file: _LockFile, vault_key: str, content: str, state: _L
     return True
 
 
-def _vault_key_cannot_decrypt(
-    file: _LockFile, vault_key: str, content: str, state: _LockState
-) -> bool:
-    """Fail an ephemeral mapping's file that holds a value its vault key does not decrypt.
+def _key_cannot_decrypt(file: _LockFile, held_key: str, content: str, state: _LockState) -> bool:
+    """Fail a file that holds a ciphertext value its held key does not decrypt (#967, #1116).
 
     Each value keeps the key it was encrypted with, whatever the header says: one
     copied in from another environment's file passed as "already encrypted". So
-    dotenvx decrypts every ciphertext with the vault key and discards it, as
-    ``sync --check-decryption`` tests an ephemeral key: the key goes in dotenvx's
-    environment, never on disk (#968), with every other ``DOTENV_PRIVATE_KEY*`` and
-    ``DOTENV_KEY`` taken out, and the file is copied alone into a temporary
-    directory, so no keys file beside it is read. A check dotenvx cannot make
-    fails the file too: lock does not call a file it could not check the vault key's.
+    dotenvx decrypts every ciphertext with ``held_key`` alone and discards it:
+    the key goes in dotenvx's environment, never on disk (#968), with every other
+    ``DOTENV_PRIVATE_KEY*`` and ``DOTENV_KEY`` taken out, and the file is copied
+    alone into a temporary directory, so no keys file beside it is read. A check
+    dotenvx cannot make fails the file too.
     """
     from envdrift.integrations.dotenvx import DotenvxError, DotenvxNotFoundError, DotenvxWrapper
     from envdrift.integrations.dotenvx_keys import ciphertext_values
@@ -495,10 +519,14 @@ def _vault_key_cannot_decrypt(
     if not ciphertext_values(content):
         return False
     key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
-    held = f"{key_name} (the vault key, kept off disk by ephemeral_keys)"
+    held = (
+        f"{key_name} (the vault key, kept off disk by ephemeral_keys)"
+        if file.vault_key is not None
+        else f"{key_name} in {file.keys_file}"
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("DOTENV_PRIVATE_KEY")}
     env.pop("DOTENV_KEY", None)
-    env[key_name] = vault_key
+    env[key_name] = held_key
     try:
         with tempfile.TemporaryDirectory(prefix=".envdrift-lock-check-") as folder:
             copy = Path(folder) / file.env_file.name
@@ -520,6 +548,24 @@ def _vault_key_cannot_decrypt(
         return False
     _record_lock_key_error(file.env_file, problem, state)
     return True
+
+
+def _partial_ciphertexts_fail(
+    file: _LockFile, content: str, context: _LockEncryptContext, state: _LockState
+) -> bool:
+    """Fail a partially encrypted file whose existing ciphertexts do not decrypt (#967, #1116)."""
+    from envdrift.encryption import EncryptionProvider
+
+    if context.encryption.provider != EncryptionProvider.DOTENVX:
+        return False
+    if file.vault_key is not None:
+        return _key_cannot_decrypt(file, file.vault_key, content, state)
+    keys_text, ok = _read_keys_text(file, state)
+    if not ok:
+        return True
+    key_name = f"DOTENV_PRIVATE_KEY_{file.environment.upper()}"
+    held_key = _usable_held_key(keys_text, key_name)
+    return held_key is not None and _key_cannot_decrypt(file, held_key, content, state)
 
 
 def _handle_sops_recipients(
@@ -585,11 +631,9 @@ def _handle_already_encrypted(
     state: _LockState,
 ) -> bool:
     if _plaintext_values_remain(file.env_file, context.encryption.provider):
-        # Re-encrypting leaves the encrypted values as they are, so an ephemeral
-        # mapping's must decrypt with the vault key first (encrypt checks the header).
-        if file.vault_key is not None and _vault_key_cannot_decrypt(
-            file, file.vault_key, content, state
-        ):
+        # Re-encrypting leaves the encrypted values as they are, so the held key
+        # must decrypt them first (#967, #1116); encrypt checks the header.
+        if _partial_ciphertexts_fail(file, content, context, state):
             return True
         state.warnings.append(f"{file.env_file}: partially encrypted, plaintext values remain")
         if context.request.check_only:

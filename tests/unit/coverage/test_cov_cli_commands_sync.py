@@ -24,7 +24,7 @@ from envdrift.encryption.base import EncryptionBackendError, EncryptionResult
 from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
 from envdrift.vault.base import SecretNotFoundError, SecretValue, VaultError
-from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
+from tests.helpers import DOTENVX_KEY_PAIRS, DotenvxStandIn, DummyEncryptionBackend
 
 runner = CliRunner()
 # A key dotenvx can use: lock checks the key held for an encrypted file (#938).
@@ -57,11 +57,12 @@ def _patch_engine(monkeypatch, sync_result: SyncResult) -> MagicMock:
 
 @pytest.fixture
 def no_git_hook(monkeypatch):
-    """ensure_git_hook_setup returns no errors."""
+    """ensure_git_hook_setup returns no errors; DotenvxStandIn handles held-key checks."""
     monkeypatch.setattr(
         "envdrift.integrations.hook_check.ensure_git_hook_setup",
         lambda **kwargs: [],
     )
+    DotenvxStandIn().install(monkeypatch)
 
 
 @pytest.fixture

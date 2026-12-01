@@ -248,14 +248,15 @@ replaced key is kept in `<env_keys_filename>.backup.<timestamp>` next to the key
 For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
 a file whose public key is not the vault key's, or that holds encrypted values but no
 public key, is an error, and no local keys file is consulted or re-labeled.
-A public key that is the vault key's is not enough, since each value keeps the key it was
-encrypted with (one copied in from another environment's file, say). So dotenvx decrypts
-every encrypted value with the vault key, and discards it: the key is passed in its
-environment and never written to disk, and the file is checked as a copy in a temporary
-directory, so no keys file beside it is read. A value it cannot decrypt makes the file an
-error naming the vault key and the value, also with `--check`, and a partially encrypted
+A public key that matches the held key is not enough, since each value keeps the key it was
+encrypted with (one copied in from another environment's file, say). Whether the key lives
+in the keys file or was fetched for an ephemeral mapping, dotenvx decrypts every encrypted
+value with that held key alone, and discards it: the key is passed in its environment and
+never written to disk, and the file is checked as a copy in a temporary directory, so no
+other key in a keys file beside it is read. A value it cannot decrypt makes the file an
+error naming the held key and the value, also with `--check`, and a partially encrypted
 file is checked before `lock` re-encrypts it. When dotenvx cannot run that check, the file
-is an error too: `lock` never reports a file it could not check as encrypted with the vault
+is an error too: `lock` never reports a file it could not check as encrypted with the held
 key.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
