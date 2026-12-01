@@ -157,7 +157,9 @@ fail `envdrift pull`.
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1
-instead of silently succeeding.
+instead of silently succeeding. A test that cannot run dotenvx once sync has
+started (the binary was removed meanwhile, say) tested no key either, so its
+row says `Decryption: FAILED` and the run exits 1; it is never counted as skipped.
 
 ### `--validate-schema`
 
@@ -182,7 +184,9 @@ summary counts it under `Not validated`, never under `Valid`.
 
 ### `--schema`, `-s`
 
-Schema path for validation. Required with `--validate-schema`.
+Schema path for validation. Required with `--validate-schema`, and used only with it:
+`--schema` without `--validate-schema` validates nothing, so sync refuses to start and
+exits 1 instead of syncing as if the schema had been checked.
 
 ### `--service-dir`, `-d`
 
@@ -466,6 +470,9 @@ secrets for one service) stay distinguishable:
   + services/myapp (myapp-key, env: production) - created
   ~ services/auth (auth-key, env: production) - updated
   = services/api (api-key, env: production) - skipped
+    Values match - no update needed
+  = services/web (web-key, env: production) - skipped
+    No .env.production file found - skipping
   * services/ci (ci-key, env: production) - ephemeral (key not stored locally)
   x services/broken (broken-key, env: production) - error
 ```
@@ -477,6 +484,12 @@ Icons:
 - `=` - Skipped (values match, or env file not created yet)
 - `*` - Ephemeral (key fetched from vault, deliberately not stored locally)
 - `x` - Error occurred (vault error, or the mapping's `folder_path` does not exist)
+
+A skipped row says why on the line below it, so a mapping whose key needed nothing
+(`Values match - no update needed`) is told apart from one that sync could not check:
+`No .env.production file found - skipping`, or `Multiple env files found - skipping`
+when the folder holds several candidates. `pull` and `lock --sync-keys` print their
+rows the same way.
 
 ### Decryption Test Results
 
@@ -534,6 +547,7 @@ Sync completed with errors
 | 1    | `--ci` without `--force`: a local key differs from the vault (not updated) |
 | 1    | `--ci --validate-schema`: an env file failed schema validation              |
 | 1    | `--validate-schema` without `--schema` (nothing would be validated)         |
+| 1    | `--schema` without `--validate-schema` (the schema would not be used)       |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
 

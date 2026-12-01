@@ -52,6 +52,7 @@ from envdrift.scanner.patterns import (
 )
 from envdrift.utils.deadline import run_tool
 from envdrift.utils.git import GitError, git_tracks, without_git_location
+from envdrift.utils.shell import expansion_note, path_word
 from envdrift.utils.text import line_and_column, split_lines
 
 # Encryption markers for dotenvx
@@ -381,6 +382,29 @@ def _too_large_warning(file_path: Path, cwd: Path) -> str:
         f"{NATIVE_MAX_SCAN_BYTES // (1024 * 1024)} MiB limit. Scan it with another scanner, "
         "or add it to [guard] ignore_paths to skip it on purpose."
     )
+
+
+def _untrack_command(key_file: Path) -> str:
+    """The ``git rm --cached`` that untracks the file git tracks for the key file ``key_file``.
+
+    It names ``key_file`` by its path, which guard renames to the path it shows: the staged
+    file's, for a copy ``guard --staged`` scans. Reached through a symlink, though, the file
+    git tracks is the one the link leads to (``git_tracks`` follows it), and the command
+    named the link, so it matched no file git tracks and the key stayed in the index. Then
+    it names that file in its own folder, and runs git there (``git -C``), where git finds
+    the repository that tracks it, as encrypt's advice does (#1057). git reads the path
+    literally (``--literal-pathspecs``): read as a pathspec, ``svc*/.env.keys`` also matched
+    ``svc-other/.env.keys`` in a git newer than 2.43.
+    """
+    if not any(path.is_symlink() for path in (key_file, *key_file.parents)):
+        return f"git --literal-pathspecs rm --cached {path_word(key_file)}"
+    target = _resolved(key_file) or key_file
+    try:
+        folder = target.parent.relative_to(Path.cwd().resolve())
+    except (ValueError, OSError):  # not below the working directory: named in full
+        folder = target.parent
+    git = "git" if folder == Path() else f"git -C {path_word(folder)}"
+    return f"{git} --literal-pathspecs rm --cached {path_word(target.name)}"
 
 
 class _FileListError(Exception):
@@ -923,9 +947,14 @@ class NativeScanner(ScannerBackend):
         # stages it (git_tracks reads the index, which covers both: the index of the
         # file's repository, not one a git hook exported). Either way it bypasses the
         # env-file/pattern checks below. When git cannot tell, git_tracks raises
-        # GitError and the scan fails (#1016).
+        # GitError and the scan fails (#1016). The command names the file git tracks
+        # (_untrack_command), each word as one shell word, so it runs as printed: the
+        # name alone missed a key file in another folder, and a path with a space split
+        # in two (#1000). The description ends with the note for a word a Windows shell
+        # still changes in double quotes.
         if self._is_private_key_file(file_path):
             if git_tracks(file_path, env=without_git_location()):
+                untrack = _untrack_command(file_path)
                 findings.append(
                     ScanFinding(
                         file_path=file_path,
@@ -935,9 +964,10 @@ class NativeScanner(ScannerBackend):
                             f"Private key file '{file_path.name}' is tracked or staged "
                             "in git. Anyone with repository access can decrypt every "
                             "secret it protects. Do NOT encrypt it — remove it from git "
-                            f"('git rm --cached {file_path.name}'), rotate the exposed "
+                            f"(`{untrack}`), rotate the exposed "
                             "key(s), and add '.env.keys' to .gitignore."
-                        ),
+                        )
+                        + expansion_note(untrack),
                         severity=FindingSeverity.CRITICAL,
                         scanner=self.name,
                     )
@@ -970,10 +1000,11 @@ class NativeScanner(ScannerBackend):
             else:
                 rule_id = "unencrypted-env-file"
                 rule_description = "Unencrypted Environment File"
+                word = path_word(file_path)
                 description = (
                     f"Environment file '{file_path.name}' is not encrypted. "
-                    f"Run 'envdrift encrypt {file_path}' before committing."
-                )
+                    f"Run `envdrift encrypt {word}` before committing."
+                ) + expansion_note(word)
                 severity = FindingSeverity.HIGH
             findings.append(
                 ScanFinding(

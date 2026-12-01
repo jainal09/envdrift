@@ -8,6 +8,8 @@ runs the CLI against the HashiCorp Vault container and the real dotenvx.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import MagicMock
@@ -275,6 +277,26 @@ def test_a_mapping_with_no_env_file_to_validate_is_reported_not_validated(
     assert "Schema Validation: Valid: 0 Invalid: 0 Not validated: 1" in out
 
 
+@pytest.mark.parametrize("given", ["module", "empty"])
+def test_a_schema_without_validate_schema_is_refused_before_anything_runs(
+    project: Path, vault: _Vault, given: str
+) -> None:
+    """The #1088 repro: ``--schema`` alone synced, validated nothing and said nothing.
+
+    The env file fails the schema, so the run passed a check it never ran. An empty
+    ``--schema ""`` passed the check, for it is false.
+    """
+    schema = _schema(project, "g4_unused_settings") if given == "module" else ""
+
+    result, out = _sync("--force", "--ci", "--schema", schema, "--service-dir", "svc")
+
+    assert result.exit_code == 1, result.output
+    assert "--schema is used only with --validate-schema" in out
+    assert "All services synced successfully" not in out
+    assert vault.asked == []
+    assert not (project / "svc" / ".env.keys").exists()
+
+
 def test_the_engine_reports_a_schema_check_with_no_schema_as_not_validated(
     tmp_path: Path,
 ) -> None:
@@ -292,3 +314,96 @@ def test_the_engine_reports_a_schema_check_with_no_schema_as_not_validated(
 
     assert service.schema_valid is None
     assert service.schema_skip_reason == "no schema given"
+
+
+# --- #1087: a skipped mapping says why it was skipped -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_files", "reason"),
+    [
+        ([], "No .env.production file found - skipping"),
+        (
+            ["api.env.production", "web.env.production"],
+            "Multiple env files found - skipping (set environment or env_file in the mapping)",
+        ),
+    ],
+    ids=["no-env-file", "several-env-files"],
+)
+def test_a_mapping_sync_could_not_check_says_why_it_was_skipped(
+    project: Path, env_files: list[str], reason: str
+) -> None:
+    """The #1087 repro: the row read only ``= svc (...) - skipped``."""
+    (project / "svc" / ".env.production").unlink()
+    for name in env_files:
+        (project / "svc" / name).write_text("API_TOKEN=value\n", encoding="utf-8")
+
+    result, out = _sync("--force")
+
+    assert result.exit_code == 0, result.output
+    assert f"= svc (app-key, env: production) - skipped {reason}" in out
+    assert not (project / "svc" / ".env.keys").exists()
+
+
+def test_a_mapping_whose_key_matches_says_it_needed_nothing(project: Path) -> None:
+    keys_file = project / "svc" / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--force")
+
+    assert result.exit_code == 0, result.output
+    assert "= svc (app-key, env: production) - skipped Values match - no update needed" in out
+
+
+# --- #1089: a decryption check that could not run dotenvx fails --------------------------
+
+
+class _VaultThatOutlivesDotenvx(_Vault):
+    """The vault stand-in, which deletes ``binary`` as sync fetches the mapping's key.
+
+    That is after sync checked at start-up that dotenvx is installed, and before it tests
+    the mapping's key with it.
+    """
+
+    def __init__(self, secrets: dict[str, str], binary: Path) -> None:
+        super().__init__(secrets)
+        self.binary = binary
+
+    def get_secret(self, name: str) -> SecretValue:
+        self.binary.unlink(missing_ok=True)
+        return super().get_secret(name)
+
+
+def test_sync_ci_fails_a_decryption_check_that_could_not_run_dotenvx(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #1089 repro: dotenvx was removed mid-run, so the mapping's key was never tested.
+
+    The row read "Decryption: skipped (no encrypted file)", and --ci exited 0. dotenvx is a
+    file on PATH, the only one envdrift can find; it is removed before it would ever run.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    binary = bin_dir / ("dotenvx.exe" if os.name == "nt" else "dotenvx")
+    binary.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    binary.chmod(0o755)
+    path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    others = [d for d in path if shutil.which("dotenvx", path=d) is None]
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), *others]))
+    monkeypatch.setattr("envdrift.integrations.dotenvx.get_dotenvx_path", lambda: binary)
+    vault = _VaultThatOutlivesDotenvx({"app-key": f"{PRODUCTION}={_VAULT_KEY}"}, binary)
+    monkeypatch.setattr("envdrift.vault.get_vault_client", lambda *_a, **_k: vault)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    assert vault.asked == ["app-key"]
+    assert not binary.exists()
+    assert result.exit_code == 1, result.output
+    assert "Decryption: FAILED" in out
+    assert "Decryption Tests: Passed: 0 Failed: 1" in out
+    assert "Sync completed with errors" in out
+    assert "skipped (no encrypted file)" not in out

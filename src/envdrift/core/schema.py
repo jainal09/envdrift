@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import os
 import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -57,6 +58,45 @@ def _alias_binding_name(alias: Any) -> str | None:
     return None
 
 
+def _nested_binding_names(field_info: FieldInfo, case_sensitive: bool) -> tuple[str, ...]:
+    """The binding names that hold the field only inside their JSON value.
+
+    Each is the first name of an ``AliasPath`` with more components after it:
+    ``AliasPath("PAYLOAD", "token")`` reads the field from ``{"token": ...}`` in ``PAYLOAD``,
+    and pydantic-settings fails to load a plain ``PAYLOAD=value`` (``SettingsError``). It
+    reads a name by the first choice that names it, in any case unless the schema is
+    case-sensitive: after a plain ``"PAYLOAD"`` the field holds the whole value, and the
+    name is not one of these; after a nested ``PAYLOAD``, ``payload`` is.
+    """
+    alias_candidate = field_info.validation_alias or field_info.alias
+    if isinstance(alias_candidate, AliasChoices):
+        choices = list(alias_candidate.choices)
+    else:
+        choices = [alias_candidate]
+    names = [_alias_binding_name(choice) for choice in choices]
+    named = [
+        (name, choice) for name, choice in zip(names, choices, strict=True) if name is not None
+    ]
+    first_choices: dict[str, Any] = {}
+    for name, choice in named:
+        first_choices.setdefault(_read_as(name, case_sensitive), choice)
+    return tuple(
+        dict.fromkeys(
+            name for name, _ in named if _nested(first_choices[_read_as(name, case_sensitive)])
+        )
+    )
+
+
+def _read_as(name: str, case_sensitive: bool) -> str:
+    """The name pydantic-settings reads a binding by: as written, or lowercased."""
+    return name if case_sensitive else name.lower()
+
+
+def _nested(choice: Any) -> bool:
+    """Whether ``choice`` reads the field from inside its first name's JSON value."""
+    return isinstance(choice, AliasPath) and len(choice.path) > 1
+
+
 @dataclass
 class FieldMetadata:
     """Metadata about a settings field."""
@@ -85,6 +125,10 @@ class FieldMetadata:
     # first-match-wins order. Plain fields have one prefixed name; explicit
     # aliases, including every AliasChoices candidate, bypass ``env_prefix``.
     binding_names: tuple[str, ...] = ()
+    # The binding names that hold the field only inside their JSON value: the first
+    # name of an ``AliasPath`` with more components, ``PAYLOAD`` for
+    # ``AliasPath("PAYLOAD", "token")``. A plain ``PAYLOAD=value`` line fails to load.
+    nested_binding_names: tuple[str, ...] = ()
     # The field's ``FieldInfo.metadata`` — pydantic strips ``Annotated[...]``
     # extras (constraint markers, ``pydantic.Json``, ...) into it, and the
     # env-source complexity/coercion decision needs it: a ``Json`` marker makes
@@ -103,7 +147,7 @@ class FieldMetadata:
 
 
 def _extract_field_metadata(
-    field_name: str, field_info: FieldInfo, raw_env_prefix: Any
+    field_name: str, field_info: FieldInfo, raw_env_prefix: Any, case_sensitive: bool
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -139,9 +183,67 @@ def _extract_field_metadata(
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
+            nested_binding_names=_nested_binding_names(field_info, case_sensitive),
             type_metadata=tuple(field_info.metadata),
         ),
         has_constraints,
+    )
+
+
+_VALIDATOR_FUNCTIONS = frozenset(
+    ("function-before", "function-after", "function-wrap", "function-plain")
+)
+
+
+def _model_fields_core_schema(model_class: object) -> Mapping[str, Any] | None:
+    """The ``model-fields`` node of the model's pydantic core schema, or None."""
+    node = getattr(model_class, "__pydantic_core_schema__", None)
+    while isinstance(node, Mapping) and node.get("type") != "model-fields":
+        node = node.get("schema")
+    return node if isinstance(node, Mapping) else None
+
+
+def _schema_has(node: object, found: Callable[[Mapping[str, Any]], bool]) -> bool:
+    """Whether a validation schema holds a node ``found`` accepts (serializers left out)."""
+    if isinstance(node, (list, tuple)):
+        return any(_schema_has(item, found) for item in node)
+    if not isinstance(node, Mapping):
+        return False
+    return found(node) or any(
+        _schema_has(value, found)
+        for key, value in node.items()
+        if key not in ("serialization", "metadata")
+    )
+
+
+_PYDANTIC_PACKAGES = frozenset(("pydantic", "pydantic_core", "pydantic_settings"))
+
+
+def _runs_a_user_function(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` validates with a function of the model's, not of pydantic's own.
+
+    pydantic's are those of its packages: a module of the app's own may be named
+    ``pydantic_app``.
+    """
+    if node.get("type") not in _VALIDATOR_FUNCTIONS:
+        return False
+    holder = node.get("function")
+    function = holder.get("function") if isinstance(holder, Mapping) else holder
+    function = getattr(function, "func", function)  # a functools.partial
+    module = str(getattr(function, "__module__", "") or "")
+    return module.partition(".")[0] not in _PYDANTIC_PACKAGES
+
+
+def _runs_a_user_function_with_info(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` validates with a function of the model's that takes ``info``.
+
+    Through ``info.data`` such a function can read the fields declared before its own.
+    """
+    holder = node.get("function")
+    return (
+        _runs_a_user_function(node)
+        and isinstance(holder, Mapping)
+        and holder.get("type") == "with-info"
     )
 
 
@@ -205,9 +307,10 @@ class SchemaMetadata:
     def checks_after_fields(self) -> bool:
         """Whether the model has checks that run only once every field is valid.
 
-        Pydantic runs a ``mode="after"`` or ``"wrap"`` model validator, and
-        ``model_post_init``, only when no field failed. An error dropped for one
-        field could then hide what those checks reject, such as ``PORT=0``.
+        Pydantic runs a ``mode="after"`` model validator, ``model_post_init`` and the
+        part of a ``"wrap"`` one after its handler only when no field failed. An error
+        dropped for one field could then hide what those checks reject, such as
+        ``PORT=0``.
         """
         decorators = getattr(self.model_class, "__pydantic_decorators__", None)
         validators = [
@@ -217,6 +320,78 @@ class SchemaMetadata:
         if any(getattr(v.info, "mode", "after") != "before" for v in validators):
             return True
         return getattr(self.model_class, "__pydantic_post_init__", None) is not None
+
+    @property
+    def has_model_checks(self) -> bool:
+        """Whether the model has a model validator of any mode, or ``model_post_init``.
+
+        Those checks read every field, an encrypted one too, so validate gives an
+        encrypted value a stand-in for them rather than its default (#1032).
+        """
+        decorators = getattr(self.model_class, "__pydantic_decorators__", None)
+        if getattr(decorators, "model_validators", None):
+            return True
+        if getattr(decorators, "root_validators", None):  # pydantic v1 style
+            return True
+        return getattr(self.model_class, "__pydantic_post_init__", None) is not None
+
+    @property
+    def has_own_checks(self) -> bool:
+        """Whether the model has checks of its own: model-level ones or a field validator."""
+        return self.has_model_checks or self.has_field_checks
+
+    @property
+    def has_field_checks(self) -> bool:
+        """Whether a field has a validator of the model's own (``field_validator``, ``Annotated``).
+
+        Such a validator can read another field's value through ``info.data``: given an
+        encrypted field's default, a check of ``PORT`` run only when ``POLICY`` is
+        ``strict`` passed a file whose encrypted ``POLICY`` is. True when the model's core
+        schema cannot be read.
+        """
+        fields = _model_fields_core_schema(self.model_class)
+        if fields is None:
+            return True
+        entries = (fields.get("fields") or {}).values()
+        return any(_schema_has(entry, _runs_a_user_function) for entry in entries)
+
+    def none_from_validators(self, field_name: str) -> bool:
+        """Whether a validator of ``field_name``'s own can make its value None.
+
+        One can return None for a value that turns a feature off (``"disabled"``), and
+        validate cannot tell that from a ciphertext. pydantic's own validators
+        (``SecretStr``'s) return no None for text. True when the field's schema cannot be
+        read.
+        """
+        entry = self._field_core_schema(field_name)
+        return entry is None or _schema_has(entry, _runs_a_user_function)
+
+    @property
+    def parses_none_text(self) -> bool:
+        """Whether the model sets ``env_parse_none_str``, whose text pydantic-settings makes None.
+
+        It does so for any field, whatever its type, before any validator runs, so a
+        ``mode="before"`` model validator sees None even for a field that cannot be None.
+        """
+        config = getattr(self.model_class, "model_config", None) or {}
+        return config.get("env_parse_none_str") is not None
+
+    def reads_other_fields(self, field_name: str) -> bool:
+        """Whether a validator of ``field_name``'s own takes ``info``, which can read other fields.
+
+        Its verdict can then turn on the fields declared before its own, so run on an
+        encrypted field's ciphertext it is no verdict on the file: a check of ``PORT`` run
+        only when the encrypted ``POLICY`` is ``strict`` passed a file the app rejects
+        (#1127). True when the field's schema cannot be read.
+        """
+        entry = self._field_core_schema(field_name)
+        return entry is None or _schema_has(entry, _runs_a_user_function_with_info)
+
+    def _field_core_schema(self, field_name: str) -> Mapping[str, Any] | None:
+        """The ``model-field`` node of ``field_name`` in the model's core schema, or None."""
+        fields = _model_fields_core_schema(self.model_class)
+        entry = (fields.get("fields") or {}).get(field_name) if fields is not None else None
+        return entry if isinstance(entry, Mapping) else None
 
 
 class SchemaLoadError(Exception):
@@ -406,19 +581,24 @@ class SchemaLoader:
         # Extract field metadata
         for field_name, field_info in settings_cls.model_fields.items():
             field_metadata, field_has_constraints = _extract_field_metadata(
-                field_name, field_info, raw_env_prefix
+                field_name, field_info, raw_env_prefix, schema.case_sensitive
             )
             schema.fields[field_name] = field_metadata
             has_constraints = has_constraints or field_has_constraints
 
         # A custom @field_validator / @model_validator can reject otherwise
-        # plainly-typed values, so it too requires the real validator.
+        # plainly-typed values, so it too requires the real validator. So can a
+        # pydantic v1 style @root_validator or model_post_init: a schema whose only
+        # check was one of those was never run, and passed PORT=0 (#1034).
         decorators = getattr(settings_cls, "__pydantic_decorators__", None)
         if decorators is not None and (
             getattr(decorators, "field_validators", None)
             or getattr(decorators, "model_validators", None)
             or getattr(decorators, "validators", None)
+            or getattr(decorators, "root_validators", None)
         ):
+            has_constraints = True
+        if getattr(settings_cls, "__pydantic_post_init__", None) is not None:
             has_constraints = True
 
         schema.has_constraints = has_constraints

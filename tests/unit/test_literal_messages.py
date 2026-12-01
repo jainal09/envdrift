@@ -22,6 +22,7 @@ from envdrift.output import rich as rich_output
 from envdrift.scanner.base import EXIT_OPERATIONAL_ERROR
 from envdrift.sync.config import SyncConfig
 from envdrift.sync.result import ServiceSyncResult, SyncAction
+from envdrift.utils.shell import path_word
 
 runner = CliRunner()
 
@@ -88,6 +89,46 @@ def test_success_message_with_a_closing_tag_does_not_crash(tmp_path: Path) -> No
     assert f"[OK] Generated {output}\n" in result.output
 
 
+def test_init_names_the_sensitive_keys_as_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1084: ``A[/x]_TOKEN`` raised MarkupError after the module was written; init exited 1."""
+    monkeypatch.chdir(tmp_path)
+    Path(".env").write_text("A[/x]_TOKEN=abc\nB[bold]_SECRET=def\n", encoding="utf-8")
+
+    result = _invoke("init", ".env", "--output", "settings.py")
+
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert "Detected 2 sensitive variable(s): A[/x]_TOKEN, B[bold]_SECRET" in _flat(result.output)
+
+
+@pytest.mark.parametrize(
+    "folder", [Path("cfg[bold]"), Path("cfg[") / "x]"], ids=["known-tag", "closing-tag"]
+)
+def test_init_names_bracketed_paths_in_the_next_command_as_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """#1084: the command init suggests named ``cfg[bold]/a.env`` as ``cfg/a.env``.
+
+    A path holding ``[/x]`` raised MarkupError after the module was written, so init
+    exited 1 with a traceback for work it had done.
+    """
+    monkeypatch.chdir(tmp_path)
+    folder.mkdir(parents=True)
+    env_file = folder / "a.env"
+    env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+
+    result = _invoke("init", str(env_file), "--output", str(folder / "settings.py"))
+
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    command = _flat(result.output).split("Next: validate your .env against it — ", 1)[1]
+    arguments, service_dir = command.split(" --schema settings:Settings --service-dir ", 1)
+    assert str(env_file) in arguments, command
+    assert str(folder) in service_dir, command
+
+
 def test_guard_error_names_a_backslash_path_as_written(tmp_path: Path) -> None:
     missing = tmp_path / "cfg\\[2024]\\x"
 
@@ -138,7 +179,8 @@ def test_encrypt_check_report_shows_bracketed_paths_and_names(bracketed_folder: 
     assert f"Encryption Status: {env_file}" in out
     assert "* A[/x]_TOKEN" in out
     assert "* 'A[/x]_TOKEN' has a name suggesting sensitive data" in out
-    assert f"Run: envdrift encrypt {env_file}" in out
+    # The path as one shell word (#1000): a POSIX shell globs the brackets otherwise.
+    assert f"Run: envdrift encrypt {path_word(env_file)}" in out
 
 
 def test_sync_row_prints_names_paths_and_errors_as_they_are() -> None:

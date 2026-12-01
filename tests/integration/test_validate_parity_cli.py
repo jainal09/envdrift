@@ -147,10 +147,12 @@ class TestValidateCiParity:
     def test_an_encrypted_default_does_not_pass_a_model_check_that_never_ran(
         self, tmp_path, integration_env
     ):
-        """The default fails its field, so the model's after-validator never runs.
+        """The default fails its field, which kept the model's after-validator from running.
 
         Dropping that error passed a PORT of 0, which the validator refuses whatever
-        the secret is: validate --ci must still fail the file, and say why.
+        the secret is: validate --ci must still fail the file, and say why. The
+        ciphertext stands in for the encrypted value now, instead of its default, so
+        the validator runs and its own error says why (#1032).
         """
         _write_schema(
             tmp_path,
@@ -179,7 +181,7 @@ class TestValidateCiParity:
         out = " ".join((result.stdout + result.stderr).split())
         assert result.returncode == 1, out
         assert "Validation FAILED" in out, out
-        assert "could not run" in out, out
+        assert "Model validation: Value error, PORT must be positive" in out, out
 
     def test_bool_spelling_on_exits_zero(self, tmp_path, integration_env):
         """#472: DEBUG=on loads in pydantic-settings; --ci must exit 0."""

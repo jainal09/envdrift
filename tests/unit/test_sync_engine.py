@@ -693,10 +693,13 @@ class TestSyncEngineDecryptionTest:
         assert keys_arg.parent == run.cwd
         assert run.keys == f"DOTENV_PRIVATE_KEY_PRODUCTION={'a' * 64}\n"
 
-    def test_decryption_test_fnf_returns_skipped(
+    def test_decryption_test_fnf_returns_failed(
         self, mock_vault_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """dotenvx vanishing between the lookup and the run is a SKIP; file untouched."""
+        """dotenvx vanishing between the lookup and the run tests no key: FAILED (#1089).
+
+        It was a SKIP, which --ci passed. The file is untouched either way.
+        """
         from envdrift.integrations.dotenvx import DotenvxWrapper
 
         mapping = ServiceMapping(
@@ -717,7 +720,7 @@ class TestSyncEngineDecryptionTest:
         )
         result = engine._test_decryption(mapping)
 
-        assert result == DecryptionTestResult.SKIPPED
+        assert result == DecryptionTestResult.FAILED
         assert env_file.read_text(encoding="utf-8") == original
 
     def test_decryption_test_non_utf8_file_returns_failed(

@@ -271,8 +271,22 @@ Common rule IDs:
 > is **not** flagged. Once git tracks or stages it, guard flags it as
 > `committed-private-key` — anyone with repo access could decrypt every secret it
 > protects. The fix is **not** to encrypt the key file; remove it from git
-> (`git rm --cached .env.keys`), rotate the exposed key(s), and add `.env.keys` to
-> `.gitignore` (`envdrift push` / `pull-partial` do this automatically).
+> (`git rm --cached <path>`), rotate the exposed key(s), and add `.env.keys` to
+> `.gitignore` (`envdrift push` / `pull-partial` do this automatically). The
+> finding gives that command with the key file's path, such as
+> `git --literal-pathspecs rm --cached 'my svc/.env.keys'`, so it runs as printed from
+> where guard ran; `--literal-pathspecs` keeps git from reading a `*` in the path as a
+> pattern that names other files too. The `unencrypted-env-file` finding names its file
+> the same way in `envdrift encrypt <path>`. git tracks a symlink under its own path,
+> apart from the file it leads to. For a key file that is a symlink, guard follows the link
+> to the file git tracks, so the command names that file and runs git in its folder, such
+> as `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a link to
+> `my svc/.env.keys`. If git tracks the link too, untrack it as well
+> (`git --literal-pathspecs rm --cached <link>`): in a clone without the key file the link
+> is broken, and dotenvx replaces it with a file that holds a new key, which
+> `git commit -a` then commits. On Windows, a path that cmd.exe or PowerShell would still
+> change inside double quotes comes with a note (see
+> [Output Streams](../cli/index.md#output-streams)).
 
 ### Skipping Clear Files
 

@@ -177,15 +177,15 @@ def test_diff_strict_flag_disables_normalization(tmp_path) -> None:
     assert '"has_drift": true' in result.stdout
 
 
-def test_diff_schema_load_error_warns_and_continues(tmp_path) -> None:
-    """An unloadable --schema warns but still runs the comparison."""
+def test_diff_schema_load_error_fails(tmp_path) -> None:
+    """An unloadable --schema fails diff: without it no sensitive value can be masked (#951)."""
     env1 = tmp_path / ".env1"
     env1.write_text("FOO=bar")
     env2 = tmp_path / ".env2"
     env2.write_text("FOO=bar")
 
     result = runner.invoke(app, ["diff", str(env1), str(env2), "--schema", "does.not.exist:Nope"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "could not load schema" not in result.stdout.lower()
     assert "could not load schema" in result.stderr.lower()
 

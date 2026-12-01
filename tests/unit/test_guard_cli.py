@@ -852,7 +852,7 @@ def test_guard_pr_base_unresolvable_ref_errors(tmp_path: Path, monkeypatch):
     assert "Error" in out, out
     assert (
         "--pr-base 'nope' could not be diffed against: fatal: bad revision 'nope...HEAD'. "
-        "Fetch or fix the base ref (e.g. 'git fetch origin nope')."
+        "Fetch or fix the base ref (e.g. `git fetch origin nope`)."
     ) in out, out
     assert "no changed files" not in out.lower(), out
 
@@ -1174,6 +1174,42 @@ def test_remap_finding_paths_rewrites_mirror_paths(tmp_path: Path):
     assert remapped.total_findings == 2
     assert remapped.scanners_used == ["native"]
     assert remapped.total_duration_ms == 5
+
+
+def test_remap_finding_paths_renames_a_mirror_path_named_as_a_shell_word(tmp_path: Path):
+    """Native names the file as one shell word (#1000); the word is renamed, quotes and all.
+
+    A quote in the name splits the word, so the mirror path was not found in it: the
+    command named the temp mirror, which is deleted right after the scan.
+    """
+    from envdrift.cli_commands.guard import _remap_finding_paths
+    from envdrift.scanner.base import ScanResult
+    from envdrift.utils.shell import path_word
+
+    mirror_file = tmp_path / "it's here" / "app.env"
+    mirror_file.parent.mkdir(parents=True)
+    mirror_file.write_text("x=1\n", encoding="utf-8")
+    display = Path("it's here") / "app.env"
+    mirror_finding = ScanFinding(
+        file_path=mirror_file,
+        rule_id="unencrypted-env-file",
+        rule_description="Unencrypted Environment File",
+        description=f"Run `envdrift encrypt {path_word(mirror_file)}` before committing.",
+        severity=FindingSeverity.HIGH,
+        scanner="native",
+    )
+    result = AggregatedScanResult(
+        results=[ScanResult(scanner_name="native", findings=[mirror_finding])],
+        total_findings=1,
+        unique_findings=[mirror_finding],
+        scanners_used=["native"],
+        total_duration_ms=5,
+    )
+
+    remapped = _remap_finding_paths(result, {mirror_file.resolve(): display})
+
+    expected = f"Run `envdrift encrypt {path_word(display)}` before committing."
+    assert remapped.unique_findings[0].description == expected
 
 
 def test_guard_pr_base_scans_diff_files(tmp_path: Path, monkeypatch):

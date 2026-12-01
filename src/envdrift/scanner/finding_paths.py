@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from envdrift.scanner.ignores import PathForms
+from envdrift.utils.shell import path_word, renamed_note
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -93,10 +94,25 @@ def _rename_in(text: str, old: Path, new: Path) -> str:
     """``text`` with the path ``old`` named ``new`` wherever it stands alone.
 
     A path that is only the start of a longer name (``a.env`` in ``a.env.bak``)
-    or the end of a longer path (``a.env`` in ``/x/a.env``) is left as it is.
+    or the end of a longer path (``a.env`` in ``/x/a.env``) is left as it is. A
+    command in the text names the path as one shell word (native's ``envdrift
+    encrypt <path>``), so that word is renamed first, to ``new``'s word: the
+    command still runs as printed when only one of the names needs quotes (#1000).
+    The note that ends such a text is then the one ``new``'s word needs
+    (``renamed_note``): the shown path drops the folders above the cwd, and names
+    the symlink a scanner resolved.
     """
-    pattern = rf"(?<![\w./\\-]){re.escape(str(old))}(?![\w/\\-]|\.\w)"
-    return re.sub(pattern, lambda _match: str(new), text)
+    old_word, new_word = path_word(old), path_word(new)
+    renamed = _replace_standalone(text, old_word, new_word)
+    if renamed != text:
+        renamed = renamed_note(renamed, old_word, new_word)
+    return _replace_standalone(renamed, str(old), str(new))
+
+
+def _replace_standalone(text: str, old: str, new: str) -> str:
+    """``text`` with ``old`` replaced by ``new`` wherever it stands alone (see ``_rename_in``)."""
+    pattern = rf"(?<![\w./\\-]){re.escape(old)}(?![\w/\\-]|\.\w)"
+    return re.sub(pattern, lambda _match: new, text)
 
 
 def display_path(path: Path, cwd: Path | None = None) -> Path:

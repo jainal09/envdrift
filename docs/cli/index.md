@@ -64,13 +64,49 @@ Machine-readable modes keep their documented stdout contracts. In particular,
 error documents on stdout rather than replacing them with human diagnostics.
 
 The `[OK]`, `[ERROR]` and `[WARN]` messages, the human output of `diff`,
-`encrypt`, `decrypt`, `guard`, `hook`, `sync`, `pull`, `lock`, `push`,
+`encrypt`, `decrypt`, `guard`, `hook`, `init`, `sync`, `pull`, `lock`, `push`,
 `pull-partial`, `vault-push`, `vault-pull`, `agent` and `install`, and `validate`'s report
 show paths, variable and secret names, values and error messages exactly as they are: square
 brackets and backslashes in them are never read as terminal styling, so
 `cfg[prod]/.env` or `C:\[2024]\.env` is printed as written. No command turns a
 `:name:` code in such text into an emoji, so `:fire:.env` is printed as written
 too.
+
+A command that envdrift suggests you run, such as the `Run:` line of `encrypt --check`,
+the repair steps of `decrypt --verify-vault`, the next step `init` prints or the fix in a
+`guard` finding, names each path and value as one shell word, so it runs as printed when
+you paste it. A word that needs quotes gets them: single quotes on Linux and macOS
+(`'my dir/.env.production'`), double quotes on Windows (`"my dir\.env.production"`). On
+Windows that includes a word that starts with `~`, which PowerShell 7.6 reads as your home
+folder (`"~\.env"`). A quoted word that ends in `\` gets it doubled, which keeps the
+closing quote a quote (`"\\server\my share\\"`), and so does a double quote in a word, which a
+git ref can hold (`"release""blue"`). A path that starts with `-` gets a leading
+`./` (`.\` on Windows), so the command does not read it as an option, and so does one that
+starts with `:`, which git reads as pathspec magic. A command on a line of its own, such as the
+`Run:` line, the repair steps and the next step, is never broken at the terminal's width,
+however long its paths are: copied in two pieces, it ran without its path.
+
+Inside double quotes cmd.exe still expands `%NAME%` (and `!NAME!` with delayed expansion),
+and PowerShell expands `$NAME`, reads a backtick as its escape character and ends the
+string at a curly double quote. No quoting stops both shells, so on Windows, when a word in
+a suggested command holds `%`, `!`, `$`, a backtick or a curly quote, the message adds a
+note: check that your shell passes the name as it is (in PowerShell, put it in single
+quotes) before you run the command. A double quote in a word gets a note of its own.
+cmd.exe and PowerShell 7.3 and later pass the doubled quote on as one, but Windows
+PowerShell 5.1 passes a double quote on to the program it runs without escaping it, even
+from single quotes, so git reads `release"blue` as `releaseblue`. There, write the name in
+single quotes with `\"` for each double quote in it (`'release\"blue'`). A `guard` finding
+gives the note for the path it shows. The `git rm --cached` in a `guard` finding and the
+`git restore` that `decrypt --verify-vault` gives read the path literally
+(`git --literal-pathspecs`), so a `*` or `?` in it names no other file. The git commands in
+the advice of `encrypt`, `lock` and `pull-partial` still read it as a pattern
+([#1123](https://github.com/jainal09/envdrift/issues/1123)).
+
+No command fails on a character its output cannot encode. Linux lets a file name hold a
+byte that is not UTF-8, such as `caf\xe9` (`café` in Latin-1). In a UTF-8 locale such a
+byte is printed as its escape, `caf\udce9/.env`, and the command still reports its real
+result and exit code; the C and C.UTF-8 locales write the byte back as it is. A suggested
+command that names such a path shows the escape too, so type that name yourself.
 
 ## Quick Examples
 

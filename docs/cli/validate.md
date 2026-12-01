@@ -40,18 +40,81 @@ Type validation mirrors what the real app does at startup:
   are enforced even when string fields have no individual `Field` constraints.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
-  checked against its field's constraints, since its plaintext is unknown. Nor is the field's default, which the real
-  app does not use when the file supplies a value. The exception is a schema with a
-  `mode="after"` or `"wrap"` model validator, or `model_post_init`: those do not run once
-  a field fails, so a default that fails is still reported rather than passing them unchecked.
+  checked against its field's constraints, since its plaintext is unknown. Nor is the
+  field's default, which the real app does not use when the file supplies a value.
   A value the parser reads as plaintext is checked like any other: `encrypted:` text with a
   `#` in it, which dotenvx leaves unencrypted, and a SOPS envelope in backticks, which SOPS
   never writes.
-- Field and model validators run against the assembled settings values. A model-level
-  rejection appears as a `Model validation` type error instead of a false pass.
-- If custom validation raises an unexpected non-validation exception, validation
-  stays crash-safe and reports only the exception type as a warning; the exception
-  message is omitted because it may contain setting values.
+- A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
+  encrypted value, and a field validator sees one for each encrypted field declared before
+  its own, the fields `info.data` holds. No check can read a stand-in, since envdrift does not
+  have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
+  encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
+  validation error from them is not used. One that takes `info` can read the fields declared
+  before its own, and its verdict on them can turn on the plaintext: a validator of an
+  encrypted `POLICY` that checks `PORT` only when `POLICY` is `strict` skipped that check, and
+  passed a file the app rejects ([#1127](https://github.com/jainal09/envdrift/issues/1127)).
+  So an encrypted field whose own validator takes `info` fails validation, saying its
+  validators could not judge the file: validate the decrypted file to check it. Not when a
+  field declared after it reads the same name with a plaintext value (see below): the
+  encrypted field's validators then judge that plaintext, which the app gives both fields.
+  Left out, a
+  required value stopped the `mode="after"` validators,
+  `model_post_init` and the part of a `mode="wrap"` validator after its handler, which run
+  only once every field is valid, and an optional value was judged by its default, also
+  where a field validator read it through `info.data`. With the stand-in they run on every
+  plaintext value: `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY`
+  is not `None` passes. A value that a validator of the field's own can make `None` is
+  checked a second time as `None`, and validation fails if the checks then judge the file
+  otherwise: a check of `PORT` run only without a key passed a file whose key decrypts to
+  `disabled`, which its validator makes `None`. So is every encrypted value when the schema
+  sets `env_parse_none_str`: pydantic-settings makes `None` of that text for any field,
+  whatever its type, before any validator runs, so the `mode="before"` validators see it
+  too. Where a field's own checks reject that `None` (its type does, for a field that cannot
+  be `None`, unless a validator of its own makes a value of it), the rejection, like its
+  constraints, says nothing about the file, so only the model's checks judge it there. Each
+  of these runs gets its own copy of the values, so a validator that changes a list in
+  place does not change the next run's. A check that reads an encrypted
+  value, by comparing it, testing whether it is true, calling one of its methods or using it
+  any other way, a field validator's read through `info.data` included, fails validation,
+  saying it read that value: run on the ciphertext, a check that tests `PORT` only when
+  `POLICY == "strict"` skipped the test, and passed a file the app rejects.
+  Whether a value is true is a read too: `FLAG=false` decrypts as false, dotenvx encrypts an
+  empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
+  model that requires `API_KEY` to be true fails `validate` while the key is encrypted:
+  validate the decrypted file to check it. A value's type is a read too:
+  `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read `API_KEY`.
+  `type(API_KEY) is str` asks the value nothing, so envdrift cannot catch it: the check sees
+  the stand-in, which is no `str`, and goes the way it would for a value that is not text, as
+  `isinstance(API_KEY, typing.Optional[str])` does on Python 3.11
+  ([#1126](https://github.com/jainal09/envdrift/issues/1126)).
+  Fields that read one name, such as a field named `payload` and another field whose alias is
+  `payload`, all get the value of the field declared last, as pydantic-settings gives them.
+  A plaintext value there is checked against every one of those fields, by the validators of
+  an encrypted one that take `info` too. An encrypted value
+  there is what they all read, so they share one stand-in, and the plaintext an earlier field's
+  variable holds is not checked in its place. When the validators raise anything other than
+  a validation error with a stand-in in place (an encrypted field's own validators too, and
+  a call that refuses a stand-in it is given through `info.data`, as `re.fullmatch` does
+  with a `TypeError`), or remove or replace a stand-in (an optional field then takes its
+  default), validation fails and says the checks did not finish or could not run. When the
+  schema has validators of its own, an encrypted value that its
+  field reads from inside a JSON value (an `AliasPath` with more than one component, as the
+  first alias choice that names the variable, in any case unless the schema is
+  case-sensitive) gets no stand-in, since none reaches the field there, and neither does any
+  encrypted value when envdrift cannot build the model the stand-ins need. Such a value
+  fails validation, saying the model's validators could not run: its default, even a valid
+  one, is not the value the app reads. With a stand-in in place, `validate` never reports
+  `PASSED` for checks that did not run; with none, a validator that raises anything but a
+  validation error gives a warning instead (below).
+- Field and model validators run against the assembled settings values, and so do
+  `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
+  other check. A model-level rejection appears as a `Model validation` type error instead
+  of a false pass.
+- If custom validation raises an unexpected non-validation exception, and no stand-in was
+  in place (one made for a name whose value is another field's plaintext never reaches the
+  model), validation stays crash-safe and reports only the exception type as a warning;
+  the exception message is omitted because it may contain setting values.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an
   `extra="forbid"` schema.
@@ -200,6 +263,38 @@ NEW_API_KEY="encrypted:YOUR_VALUE_HERE"
 DATABASE_URL=
 ```
 
+Each variable is written under the name its field binds to, so the template works once
+pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
+`env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
+`AliasChoices` that a plain value binds and a `.env` file can hold).
+
+An `AliasPath` with more than one component, such as `AliasPath("PAYLOAD", "token")`,
+reads its field from inside the JSON value of `PAYLOAD` (`PAYLOAD={"token": "..."}`), and
+pydantic-settings fails to load a plain `PAYLOAD=value`. So the template never writes
+`PAYLOAD=` for it: for `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` it writes
+`TOKEN=`, and for a field that has no other choice it prints a comment instead:
+
+```text
+# token is not in this template: pydantic-settings reads it only from inside a JSON value of 'PAYLOAD'
+```
+
+python-dotenv reads a key that holds whitespace, `=` or `#` only in single quotes, so
+such a name is written in them: `'MY KEY'=` for `alias="MY KEY"`. Written bare,
+`MY KEY=` would bind nothing and `A=B=` would set a variable `A`. Single quotes cannot
+hold a `'`, so no `.env` line sets a name that has one and needs the quotes, such as
+`O'B RIEN`. Nor can one set a name that starts with `'` or holds a carriage return.
+For a field that binds only such names, the template prints a comment saying so, never a
+line that binds nothing:
+
+```text
+# obrien is not in this template: python-dotenv cannot read "O'B RIEN" as a .env key
+```
+
+The template is printed exactly as built: a long line is never broken at the terminal
+width, and square brackets in a default or a description are printed as written. An
+optional variable's default stays a comment, every line of it when it spans lines, so
+pasting the template sets only the required variables.
+
 ### `--verbose`, `-v`
 
 Show additional details including missing optional variables with their defaults.
@@ -338,6 +433,7 @@ else:
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
 | Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
+| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

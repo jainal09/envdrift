@@ -7,7 +7,6 @@ Supports multiple encryption backends:
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -35,6 +34,7 @@ from envdrift.output.rich import (
     print_warning,
 )
 from envdrift.utils.git import GitError, ensure_gitignore_entries, git_tracks, unignored_paths
+from envdrift.utils.shell import expansion_note, path_word, shell_word
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
 if TYPE_CHECKING:
@@ -228,6 +228,8 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
     held, name, holds = keys_file, str(keys_file), "which holds the private key"
     git, word = _git_for_written_file(keys_file)
     untrack = f"`{git} rm --cached -- {word}`"
+    # On Windows, a word the shell still changes in double quotes needs a warning (#1000).
+    note = expansion_note(git, word)
     if _through_symlink(keys_file):
         held = keys_file.resolve()
         name = str(_shown(held))
@@ -246,7 +248,7 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
             f"git tracks {name}, {holds}, so .gitignore does not keep `git add .` from "
             f"staging it, and the keys it held are in the history. Run {untrack}, commit "
             "that, and rotate those keys."
-        )
+        ) + note
     if tracked is False:
         return (
             f"git does not ignore {name}, {holds}: a rule in your git ignore files "
@@ -257,7 +259,7 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
         f"git does not ignore {name}, {holds}, so `git add .` would stage it: git tracks "
         "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
         f"it, run {untrack} and rotate the keys it held."
-    )
+    ) + note
 
 
 def _stageable_link_message(link: Path, reason: str | None) -> str:
@@ -278,6 +280,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
         )
     git, word = _git_for_link(link)
     untrack = f"`{git} rm --cached -- {word}`"
+    note = expansion_note(git, word)
     try:
         tracked: bool | None = git_tracks(link, follow_symlinks=False)
     except GitError:
@@ -288,7 +291,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
             "staging it: in a clone without that file the link is broken, dotenvx writes "
             f"a new private key in its place, and `git commit -a` commits it. Run {untrack} "
             "and commit that."
-        )
+        ) + note
     if tracked is False:
         return (
             f"git does not ignore {link}, {link_to}: a rule in your git ignore files "
@@ -299,7 +302,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
         f"git does not ignore {link}, {link_to}, so `git add .` would stage it: git tracks "
         "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
         f"it, run {untrack} and commit that."
-    )
+    ) + note
 
 
 def _git_for_link(link: Path) -> tuple[str, str]:
@@ -310,11 +313,11 @@ def _git_for_link(link: Path) -> tuple[str, str]:
     command runs git in that folder (``git -C``), unless it is the working directory,
     and names the link there. ``_git_for_written_file`` names the file the link leads to.
     """
-    from envdrift.core.partial_encryption import _command_word, _shown
+    from envdrift.core.partial_encryption import _shown
 
     folder = _shown(link.parent.resolve())
-    git = "git" if folder == Path() else f"git -C {_command_word(str(folder))}"
-    return git, _command_word(link.name)
+    git = "git" if folder == Path() else f"git -C {path_word(folder)}"
+    return git, path_word(link.name)
 
 
 def _protect_private_keys_or_exit(env_file: Path) -> None:
@@ -418,16 +421,27 @@ def _resolve_sops_options(
     )
 
 
-def _load_schema_metadata(schema: str | None, service_dir: Path | None) -> SchemaMetadata | None:
-    """Load optional sensitive-field metadata, retaining warning-only failure semantics."""
+def _load_schema_metadata(
+    schema: str | None, service_dir: Path | None, *, check: bool
+) -> SchemaMetadata | None:
+    """Load optional sensitive-field metadata, importing from the cwd without ``-d``.
+
+    The cwd default is ``validate``'s, so a schema in the project root imports without
+    ``-d .`` (#951). ``--check`` fails on a schema it cannot load: without it the gate
+    cannot tell which values the schema marks sensitive, and it passed their plaintext.
+    Encryption does not consult the schema, so there a load failure stays a warning.
+    """
     if schema is None:
         return None
 
     loader = SchemaLoader()
     try:
-        settings_cls = loader.load(schema, service_dir)
+        settings_cls = loader.load(schema, service_dir if service_dir is not None else Path.cwd())
         return loader.extract_metadata(settings_cls)
     except SchemaLoadError as e:
+        if check:
+            print_error(f"Could not load schema: {e}")
+            raise typer.Exit(code=1) from None
         print_warning(f"Could not load schema: {e}")
         return None
 
@@ -483,12 +497,13 @@ def _refuse_cross_backend_encryption(
         if not foreign:
             continue
         report_backend = foreign[0]
+        word = path_word(env_file)
         print_error(
             f"{env_file} is already encrypted with {report_backend}, but the "
             f"{backend.value} backend was selected. Double-encrypting would nest "
             f"ciphertexts and break decryption. Decrypt it first with "
-            f"`envdrift decrypt {env_file} --backend {report_backend}` or re-run with "
-            f"`--backend {report_backend}`."
+            f"`envdrift decrypt {word} --backend {report_backend}` or re-run with "
+            f"`--backend {report_backend}`." + expansion_note(word)
         )
         raise typer.Exit(code=1)
 
@@ -738,7 +753,7 @@ def _execute_encrypt_command(request: _EncryptCommandRequest) -> None:
     analysis_context = _EncryptAnalysisContext(
         parser=EnvParser(),
         detector=detector,
-        schema_meta=_load_schema_metadata(request.schema, request.service_dir),
+        schema_meta=_load_schema_metadata(request.schema, request.service_dir, check=request.check),
         backend=backend_enum,
         include_overridden_assignments=request.check,
     )
@@ -1065,24 +1080,39 @@ def _verify_decryption_with_vault(
                 console.print("[yellow]The team's shared vault key won't work![/yellow]")
                 console.print()
                 console.print("[bold]To fix:[/bold]")
-                console.print(Text(f"  1. Restore the encrypted file: git restore {env_file}"))
+                # Each value is one word for the user's shell, so the commands run as
+                # printed: an unquoted path with a space split in two (#1000). No command's
+                # line is broken at the terminal's width, which cut it short when copied. git
+                # reads the path literally: as a pathspec, a name with `*` restored other files.
+                file_word = path_word(env_file)
+                console.print(
+                    Text(
+                        f"  1. Restore the encrypted file: git --literal-pathspecs restore {file_word}"
+                    ),
+                    soft_wrap=True,
+                )
 
                 # Construct sync command with the same provider options
                 sync_cmd = "envdrift sync --force"
                 if config_path:
-                    sync_cmd += f" -c {shlex.quote(str(config_path))}"
-                sync_cmd += f" -p {shlex.quote(provider)}"
+                    sync_cmd += f" -c {path_word(config_path)}"
+                sync_cmd += f" -p {shell_word(provider)}"
                 if vault_url:
-                    sync_cmd += f" --vault-url {shlex.quote(vault_url)}"
+                    sync_cmd += f" --vault-url {shell_word(vault_url)}"
                 if region:
-                    sync_cmd += f" --region {shlex.quote(region)}"
+                    sync_cmd += f" --region {shell_word(region)}"
                 if project_id:
-                    sync_cmd += f" --project-id {shlex.quote(project_id)}"
-                console.print(Text(f"  2. Restore vault key locally: {sync_cmd}"))
+                    sync_cmd += f" --project-id {shell_word(project_id)}"
+                console.print(Text(f"  2. Restore vault key locally: {sync_cmd}"), soft_wrap=True)
 
                 console.print(
-                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {env_file}")
+                    Text(f"  3. Re-encrypt with the vault key: envdrift encrypt {file_word}"),
+                    soft_wrap=True,
                 )
+                # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
+                note = expansion_note(file_word, sync_cmd)
+                if note:
+                    console.print(Text(f"  Note:{note}"))
                 return False
 
     except SecretNotFoundError:

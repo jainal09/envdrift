@@ -65,6 +65,15 @@ def _require_schema(request: SyncRequest) -> None:
     if request.validate_schema and not request.schema:
         print_error("--validate-schema requires --schema: without a schema nothing is validated")
         raise typer.Exit(code=1)
+    # The schema is read only for --validate-schema, so without it nothing was validated
+    # and nothing said so: the check the command was handed was quietly skipped (#1088).
+    # An empty --schema "" is a schema given too.
+    if request.schema is not None and not request.validate_schema:
+        print_error(
+            "--schema is used only with --validate-schema: add --validate-schema to "
+            "validate against it, or drop --schema"
+        )
+        raise typer.Exit(code=1)
 
 
 def _raise_hook_errors(config_file: Path | None, *, verify: bool = False) -> None:

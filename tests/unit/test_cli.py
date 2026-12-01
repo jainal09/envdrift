@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import keyword
+import os
 import re
 import shlex
 import shutil
@@ -26,6 +27,7 @@ from envdrift.cli_commands.encryption import (
 from envdrift.encryption import EncryptionProvider
 from envdrift.encryption.base import EncryptionBackendError, EncryptionResult
 from envdrift.integrations.dotenvx import DotenvxError
+from envdrift.utils.shell import path_word
 from envdrift.vault import SecretValue, VaultError
 from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
 
@@ -593,11 +595,12 @@ class TestDiffCommand:
         assert result.exit_code == 0
         assert json.loads(result.output)["summary"]["changed"] == 1
 
-    def test_diff_json_schema_warning_not_on_stdout(self, tmp_path: Path):
-        """A schema-load failure in --format json keeps stdout pure JSON (#413).
+    def test_diff_json_schema_load_error_keeps_stdout_pure_json(self, tmp_path: Path):
+        """A schema that fails to load fails --format json with a clean error (#413, #951).
 
-        CliRunner separates streams: the [WARN] line must land on stderr while
-        stdout stays a parseable JSON document.
+        diff used to warn and print every value unmasked; without the schema it cannot
+        tell which values to mask, so it now fails. stdout stays one parseable JSON
+        document, holding only the error.
         """
         env1 = tmp_path / "env1"
         env2 = tmp_path / "env2"
@@ -616,20 +619,13 @@ class TestDiffCommand:
                 "json",
             ],
         )
-        assert result.exit_code == 0
-        # stdout is pure JSON, no warning text.
+        assert result.exit_code == 1
         assert "WARN" not in result.stdout
-        assert "Could not load schema" not in result.stdout
-        json.loads(result.stdout)
-        # The warning is surfaced on stderr instead.
-        assert "Could not load schema" in result.stderr
+        assert json.loads(result.stdout)["error"].startswith("Could not load schema: ")
+        assert "baz" not in result.stdout
 
-    def test_diff_table_schema_warning_inline(self, tmp_path: Path):
-        """In table mode a schema-load failure stays an inline Rich warning (#413).
-
-        The stderr routing is json-only; table output keeps the human-readable
-        warning where a user expects it and still renders the diff (exit 0).
-        """
+    def test_diff_table_schema_load_error_fails(self, tmp_path: Path):
+        """In table mode a schema that fails to load is an error, and no value is shown (#951)."""
         env1 = tmp_path / "env1"
         env2 = tmp_path / "env2"
         env1.write_text("FOO=bar")
@@ -639,8 +635,9 @@ class TestDiffCommand:
             app,
             ["diff", str(env1), str(env2), "--schema", "nonexistent.module:Settings"],
         )
-        assert result.exit_code == 0
-        assert "Could not load schema" in result.output
+        assert result.exit_code == 1
+        assert "[ERROR] Could not load schema" in " ".join(result.output.split())
+        assert "baz" not in result.output
 
 
 class TestEncryptCommand:
@@ -2221,12 +2218,24 @@ class TestVaultVerification:
         joined = " ".join(printed)
         expected_sync_cmd = "envdrift sync --force"
         if config_path:
-            expected_sync_cmd += f" -c {shlex.quote(str(config_path))}"
+            # Quoted for this platform's shell, as envdrift quotes it (#1000): POSIX single
+            # quotes, or the double quotes cmd.exe and PowerShell read on Windows.
+            expected_sync_cmd += f" -c {path_word(config_path)}"
         expected_sync_cmd += f" -p {provider}{expected_extra_options}"
-        assert "git restore" in joined
+        assert "git --literal-pathspecs restore" in joined
         assert str(env_file) in joined
         assert expected_sync_cmd in joined
         assert "-c pair.txt" not in joined
+        if config_path:
+            # Read back as this platform's shell reads it, the word is the config path whole:
+            # shlex on POSIX; on Windows a double-quoted word, whose backslashes are separators.
+            sync_line = next(p for p in printed if "Restore vault key locally:" in p)
+            command = sync_line.split("locally:", 1)[1]
+            if os.name == "nt":
+                args = [arg.strip('"') for arg in shlex.split(command, posix=False)]
+            else:
+                args = shlex.split(command)
+            assert args[args.index("-c") + 1] == str(config_path), sync_line
 
     def test_verify_vault_gcp_passes_project_id(self, monkeypatch, tmp_path: Path):
         """GCP provider should pass project_id through to the vault client."""

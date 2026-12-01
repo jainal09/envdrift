@@ -190,6 +190,7 @@ Processing: services/myapp (myapp-key, env: production)
 Processing: services/auth (auth-key, env: production)
   + services/myapp (myapp-key, env: production) - created
   = services/auth (auth-key, env: production) - skipped
+    Values match - no update needed
 
 ╭──────────── Sync Summary ────────────╮
 │ Services processed: 2                │

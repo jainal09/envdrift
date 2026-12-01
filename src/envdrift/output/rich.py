@@ -14,6 +14,7 @@ from envdrift.core.diff import DiffResult, DiffType
 from envdrift.core.encryption import EncryptionReport
 from envdrift.core.schema import SchemaMetadata
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult
+from envdrift.utils.shell import expansion_note, path_word
 from envdrift.utils.text import styled_text
 
 if TYPE_CHECKING:
@@ -291,19 +292,21 @@ def print_encryption_report(report: EncryptionReport) -> None:
             console.print(styled_text("  [yellow]*[/yellow] {}", warning))
         console.print()
 
-    # Recommendation
+    # Recommendation: the path is one shell word, so the command runs as printed (#1000).
+    # The line is never broken at the terminal's width: copied in two, it ran without its
+    # path, or with half of it.
     if report.plaintext_secrets:
         console.print("[bold]Recommendation:[/bold]")
-        if report.detected_backend == "sops":
-            console.print(
-                styled_text(
-                    "  Run: [cyan]envdrift encrypt --backend sops[/cyan] [dim]{}[/dim]", report.path
-                )
-            )
-        else:
-            console.print(
-                styled_text("  Run: [cyan]envdrift encrypt[/cyan] [dim]{}[/dim]", report.path)
-            )
+        word = path_word(report.path)
+        flags = " --backend sops" if report.detected_backend == "sops" else ""
+        console.print(
+            styled_text("  Run: [cyan]envdrift encrypt{}[/cyan] [dim]{}[/dim]", flags, word),
+            soft_wrap=True,
+        )
+        # A Windows shell still changes `%NAME%` or `$NAME` in a double-quoted word.
+        note = expansion_note(word)
+        if note:
+            console.print(styled_text("  [yellow]Note:[/yellow]{}", note))
         console.print()
 
 
@@ -397,6 +400,10 @@ def print_service_sync_status(result: ServiceSyncResult) -> None:
         console.print(styled_text("    [red]Error: {}[/red]", result.error))
     elif result.action == SyncAction.ERROR and result.message:
         console.print(styled_text("    [red]Error: {}[/red]", result.message))
+    elif result.action == SyncAction.SKIPPED and result.message:
+        # Why it was skipped: a mapping whose key matched needed nothing, while one
+        # with no env file was not checked at all, and both read "skipped" (#1087).
+        console.print(styled_text("    [dim]{}[/dim]", result.message))
 
     # Show mismatch preview
     if result.local_value_preview and result.vault_value_preview:

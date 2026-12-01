@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shlex
 import subprocess  # nosec B404
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -27,6 +26,7 @@ from envdrift.integrations.dotenvx_keys import (
 )
 from envdrift.sync.operations import atomic_write
 from envdrift.utils.git import git_location_for, literal_pathspec_env
+from envdrift.utils.shell import expansion_note, path_word
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -247,7 +247,7 @@ class PartialEncryptionError(Exception):
             # repository that tracks the file. Run from the superproject, the mark for a
             # file in a submodule failed: the superproject tracks only the gitlink.
             git, name = _git_for_written_file(path)
-            word = _command_word(str(path))
+            word = path_word(path)
             reason = (
                 "it still holds SOPS ciphertext. Partial encryption decrypts with "
                 "dotenvx, which does not read SOPS files. To move it to dotenvx, run "
@@ -255,7 +255,7 @@ class PartialEncryptionError(Exception):
                 "its plaintext (git can mark only a tracked file), then "
                 f"`envdrift decrypt {word} --backend sops`, then `envdrift push` before "
                 "you stage anything: push encrypts it with dotenvx and lifts the mark."
-            ) + _expansion_note(git, name, word)
+            ) + expansion_note(git, name, word)
         else:
             reason = (
                 "it still holds dotenvx ciphertext after the decrypt. The decryption "
@@ -1147,62 +1147,10 @@ def _git_for_written_file(path: Path) -> tuple[str, str]:
     """
     target = _written_file(path)
     folder = _shown(target.parent)
-    git = "git" if folder == Path() else f"git -C {_command_word(str(folder))}"
+    git = "git" if folder == Path() else f"git -C {path_word(folder)}"
     if folder == Path() and not _through_symlink(path):
-        return git, _command_word(str(path))
-    return git, _command_word(target.name)
-
-
-def _command_word(text: str) -> str:
-    """``text`` as one word of a command the user pastes into a shell.
-
-    A path with a space, ``secrets/my app/.env.a`` say, split into two arguments, so
-    the printed command failed or acted on the wrong file. POSIX shells read
-    ``shlex.quote``; Windows shells read ``_windows_word``. A word that starts with ``-``
-    is given a leading ``./`` (``.\\`` on Windows), the same file: git read ``-prod.env`` as
-    an option and refused the command, and envdrift's own commands would too.
-    """
-    if text.startswith("-"):
-        text = f"{os.curdir}{os.sep}{text}"  # not Path: it drops a leading "."
-    if os.name == "nt":
-        return _windows_word(text)
-    return shlex.quote(text)
-
-
-def _windows_word(text: str) -> str:
-    """``text`` as one word for cmd.exe and PowerShell alike.
-
-    A word of only letters, digits and ``_.:\\/~-`` means nothing else to either shell,
-    so it stays as it is (``C:\\Users\\RUNNER~1\\...``). Any other word is put in double
-    quotes, which both read: a space or ``&`` there split the command in two, and
-    ``|``, ``<``, ``>``, ``^``, ``(``, ``)``, ``;``, ``,`` and ``@`` are each special to one
-    of them. A Windows file name cannot hold a double quote, so none needs escaping.
-    """
-    if re.fullmatch(r"[\w.:\\/~-]+", text):
-        return text
-    return f'"{text}"'
-
-
-# Read even inside double quotes: cmd.exe expands %NAME% (and !NAME! with delayed expansion), and
-# PowerShell expands $NAME, escapes with a backtick and ends a string at a curly double quote.
-_READ_IN_DOUBLE_QUOTES = frozenset("%!$`\u201c\u201d\u201e")
-
-
-def _expansion_note(*words: str, windows: bool = os.name == "nt") -> str:
-    """A warning when a printed Windows command word holds what a shell still changes, else "".
-
-    Double quotes (``_windows_word``) keep a space or ``&`` in one word, but no quoting keeps
-    ``%NAME%`` from cmd.exe and ``$NAME`` from PowerShell alike. A command that names such a file
-    acts on another path: the SOPS advice's mark misses the file, and the decrypt after it leaves
-    plaintext that `git add .` stages. POSIX words (``shlex.quote``) keep every character.
-    """
-    if not windows or not _READ_IN_DOUBLE_QUOTES.intersection("".join(words)):
-        return ""
-    return (
-        " A file name in these commands holds `%`, `!`, `$`, a backtick or a curly quote, which "
-        "cmd.exe or PowerShell can change even in double quotes: check that your shell passes "
-        "it as it is (in PowerShell, put it in single quotes) before you run them."
-    )
+        return git, path_word(path)
+    return git, path_word(target.name)
 
 
 class DecryptSnapshot:
@@ -1317,11 +1265,11 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
             f"{lead}. It is marked skip-worktree, so a plain `git add .` won't stage it. "
             f"To restore it, run `{git} update-index --no-skip-worktree {name}` and "
             f"then `{git} checkout -- {name}`."
-        ) + _expansion_note(git, name)
+        ) + expansion_note(git, name)
     # The advice depends on why the mark failed: git checkout can restore
     # only a file git has a copy of.
     reason = unprotected_reason(path)
-    word = _command_word(str(path))
+    word = path_word(path)
     if reason.startswith(_MARKED_ONLY_IN_A_COMMIT):
         # The bit may outlast the commit or not (#1031): lift it either way first.
         return (
@@ -1329,22 +1277,22 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
             "progress, which git may discard, so a plain `git add .` may stage it once the "
             f"commit ends. To restore it, run `{git} update-index --no-skip-worktree {name}` "
             f"and then `{git} checkout -- {name}`."
-        ) + _expansion_note(git, name)
+        ) + expansion_note(git, name)
     if reason.startswith("untracked"):
         return (
             f"{lead}, and git does not track it, so a plain `git add .` WILL stage "
             "it and git has no copy to restore. Re-encrypt it with "
             f"`envdrift encrypt {word}` before you commit."
-        ) + _expansion_note(word)
+        ) + expansion_note(word)
     if reason.startswith("outside a git repository"):
         return (
             f"{lead}. It is outside a git repository, so git cannot stage it or "
             f"restore it: re-encrypt it with `envdrift encrypt {word}`."
-        ) + _expansion_note(word)
+        ) + expansion_note(word)
     return (
         f"{lead}, and it could not be marked skip-worktree: a plain `git add .` "
         f"WILL stage it. Run `{git} checkout -- {name}` before you commit."
-    ) + _expansion_note(git, name)
+    ) + expansion_note(git, name)
 
 
 def _leftover_ciphertext(file_path: Path) -> str | None:

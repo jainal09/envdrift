@@ -5,14 +5,29 @@ from __future__ import annotations
 import warnings
 from textwrap import dedent
 from types import SimpleNamespace
-from typing import cast
+from typing import Annotated, cast
 
 import pytest
-from pydantic import AliasChoices, AliasPath, Field, model_validator, root_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    AliasPath,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+    root_validator,
+)
 from pydantic.warnings import PydanticDeprecatedSince20
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from envdrift.core.schema import FieldMetadata, SchemaLoader, SchemaLoadError, SchemaMetadata
+from envdrift.core.schema import (
+    FieldMetadata,
+    SchemaLoader,
+    SchemaLoadError,
+    SchemaMetadata,
+    _runs_a_user_function,
+)
 
 
 def test_field_metadata_helpers():
@@ -270,8 +285,9 @@ def _settings_with(check: str) -> type[BaseSettings]:
     ],
 )
 def test_checks_after_fields_names_the_checks_a_failed_field_stops(check: str, expected: bool):
-    """Pydantic runs after/wrap model validators and model_post_init only once every field is
-    valid; a before validator runs first, so a failed field does not stop it."""
+    """Pydantic runs after model validators, model_post_init and the part of a wrap one after
+    its handler only once every field is valid; a before validator runs first, so a failed
+    field does not stop it."""
     schema = SchemaLoader().extract_metadata(_settings_with(check))
 
     assert schema.checks_after_fields is expected
@@ -279,6 +295,100 @@ def test_checks_after_fields_names_the_checks_a_failed_field_stops(check: str, e
 
 def test_checks_after_fields_without_a_model_class():
     assert SchemaMetadata(class_name="S", module_path="m").checks_after_fields is False
+
+
+def test_none_sources_name_the_fields_the_app_can_find_none():
+    """A validator of the field's own can make a decrypted value None, and so can
+    env_parse_none_str, for any field. pydantic's own validators (SecretStr's) cannot.
+    """
+
+    class Settings(BaseSettings):
+        PLAIN: str | None = None
+        SECRET: SecretStr | None = None
+        VALIDATED: str | None = None
+        ANNOTATED: Annotated[str, AfterValidator(lambda value: value)] | None = None
+
+        @field_validator("VALIDATED")
+        @classmethod
+        def off(cls, value):
+            return None if value == "disabled" else value
+
+    class NoneText(BaseSettings):
+        model_config = SettingsConfigDict(env_parse_none_str="null")
+
+        NULLABLE: str | None = None
+        TEXT: str = ""
+
+    schema = SchemaLoader().extract_metadata(Settings)
+    can = [name for name in schema.fields if schema.none_from_validators(name)]
+    assert can == ["VALIDATED", "ANNOTATED"]
+    assert schema.parses_none_text is False
+    assert schema.has_field_checks is True
+    none_text = SchemaLoader().extract_metadata(NoneText)
+    assert none_text.parses_none_text is True
+    assert none_text.none_from_validators("NULLABLE") is False
+    assert none_text.has_field_checks is False
+
+
+def test_a_field_whose_own_validator_takes_info_reads_other_fields():
+    """A validator that takes ``info`` can read the fields declared before its own (#1127)."""
+
+    class Settings(BaseSettings):
+        PORT: int = 8080
+        WITH_INFO: str = ""
+        NO_INFO: str = ""
+        ANNOTATED: Annotated[str, AfterValidator(lambda value, info: value)] = ""
+        PLAIN: str = ""
+
+        @field_validator("WITH_INFO")
+        @classmethod
+        def with_info(cls, value, info):
+            return value
+
+        @field_validator("NO_INFO")
+        @classmethod
+        def no_info(cls, value):
+            return value
+
+    schema = SchemaLoader().extract_metadata(Settings)
+
+    assert [name for name in schema.fields if schema.reads_other_fields(name)] == [
+        "WITH_INFO",
+        "ANNOTATED",
+    ]
+    assert SchemaMetadata(class_name="S", module_path="m").reads_other_fields("X") is True
+
+
+def test_none_sources_without_a_readable_schema():
+    """What cannot be read is taken as possible: the checks then run with the value None too."""
+    schema = SchemaMetadata(class_name="S", module_path="m")
+
+    assert schema.none_from_validators("API_KEY") is True
+    assert schema.parses_none_text is False
+    assert schema.has_field_checks is True
+
+
+@pytest.mark.parametrize(
+    ("module", "apps"),
+    [
+        ("pydantic", False),
+        ("pydantic.types", False),
+        ("pydantic_core._pydantic_core", False),
+        ("pydantic_settings.main", False),
+        ("pydantic_app", True),
+        ("myapp.validators", True),
+    ],
+)
+def test_a_validator_of_a_module_named_like_pydantic_is_the_apps(module: str, apps: bool):
+    """``pydantic_app`` is a module of the app's, not pydantic's: its validators can return None."""
+
+    def check(value):
+        return value
+
+    check.__module__ = module
+    node = {"type": "function-after", "function": {"type": "no-info", "function": check}}
+
+    assert _runs_a_user_function(node) is apps
 
 
 def test_extract_metadata_alias_path_uses_first_component_without_prefix():

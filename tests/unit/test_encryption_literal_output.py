@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from envdrift.cli import app
 from envdrift.encryption import EncryptionProvider
 from envdrift.encryption.sops import SOPSEncryptionBackend
+from envdrift.utils.shell import path_word
 from envdrift.vault.base import SecretNotFoundError, SecretValue
 from tests.helpers import DummyEncryptionBackend
 
@@ -210,5 +211,7 @@ def test_verify_vault_failure_names_the_real_file_and_keeps_dotenvx_s_message(
     out = _flat(result.output)
     assert "Vault key CANNOT decrypt this file!" in out
     assert f"Error: {_flat(failure)}" in out
-    assert f"1. Restore the encrypted file: git restore {shown}" in out
-    assert f"3. Re-encrypt with the vault key: envdrift encrypt {shown}" in out
+    # The path as one shell word (#1000): a POSIX shell globs the brackets otherwise.
+    restore = f"git --literal-pathspecs restore {path_word(shown)}"
+    assert f"1. Restore the encrypted file: {restore}" in out
+    assert f"3. Re-encrypt with the vault key: envdrift encrypt {path_word(shown)}" in out

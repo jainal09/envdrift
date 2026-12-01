@@ -234,12 +234,16 @@ envdrift decrypt .env.production --verify-vault --ci \
 On failure it prints `✗ Vault key CANNOT decrypt this file!` followed by repair
 steps:
 
-- `git restore <file>`
+- `git --literal-pathspecs restore <file>`
 - `envdrift sync --force -p <provider>` to restore the vault key locally. When
   the current command discovered a TOML config, the hint includes
   `-c <resolved-config>`; the effective `--vault-url`/`--region`/`--project-id`
   values are appended after CLI/config/environment resolution.
 - `envdrift encrypt <file>` to re-encrypt with the vault key
+
+Each step names the file, the config path and each value as one shell word, quoted for
+your shell when it needs quotes, so the steps run as printed (see
+[Output Streams](index.md#output-streams)).
 
 !!! note "`--verify-vault` only verifies — it does not fetch the key"
     This is a **read-only CI check**: it fetches the vault key, tests decryption
@@ -305,7 +309,7 @@ When using `--verify-vault`, a wrong key returns exit 1 with a message like:
 [ERROR] ✗ Vault key CANNOT decrypt this file!
 ...
 To fix:
-  1. Restore the encrypted file: git restore .env.production
+  1. Restore the encrypted file: git --literal-pathspecs restore .env.production
   2. Restore vault key locally: envdrift sync --force -p azure
   3. Re-encrypt with the vault key: envdrift encrypt .env.production
 ```

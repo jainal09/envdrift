@@ -515,17 +515,28 @@ def test_the_sops_advice_takes_a_path_with_a_space_as_one_argument():
         ("a(b).env", '"a(b).env"'),
         ("a,b.env", '"a,b.env"'),
         ("@a.env", '"@a.env"'),
+        ("~", '"~"'),
+        (r"~\.env", r'"~\.env"'),
+        ("~/.env", '"~/.env"'),
+        # A share root: the program reads a backslash before the closing quote as escaping it.
+        ("\\\\server\\my share\\", '"\\\\server\\my share\\\\"'),
+        ("\\\\server\\share\\", None),
+        # A git ref can hold a double quote: both shells read a doubled one inside double quotes.
+        ('release"blue', '"release""blue"'),
     ],
 )
 def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, word: str | None):
     """cmd.exe and PowerShell read ``&``, ``|``, ``(``, ``,`` and ``@``, not only a space.
 
     ``subprocess.list2cmdline`` quoted only a space or a tab, so ``prod&secrets.env``
-    split the printed recovery command in two under cmd.exe. None: left as it is.
+    split the printed recovery command in two under cmd.exe. PowerShell 7.6 reads a word
+    that starts with ``~`` as the home folder when it runs a native command, so ``~\\.env``
+    named ``<home>\\.env``; a ``~`` later in a word (``RUNNER~1``) it leaves as it is.
+    None: left as it is.
     """
-    from envdrift.core.partial_encryption import _windows_word
+    from envdrift.utils.shell import windows_word
 
-    assert _windows_word(text) == (text if word is None else word)
+    assert windows_word(text) == (text if word is None else word)
 
 
 @pytest.mark.parametrize(
@@ -540,7 +551,9 @@ def test_a_windows_command_word_is_quoted_unless_no_shell_reads_it(text: str, wo
         ("prod secrets.env", False),
     ],
 )
-def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(name: str, warned: bool):
+def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(
+    monkeypatch, name: str, warned: bool
+):
     """Double quotes keep ``&`` in one word, but not ``%NAME%`` from cmd.exe or ``$NAME`` from
     PowerShell, and no quoting keeps them from both.
 
@@ -549,24 +562,21 @@ def test_a_windows_word_that_a_shell_still_changes_comes_with_a_warning(name: st
     """
     import shlex
 
-    from envdrift.core.partial_encryption import _expansion_note, _windows_word
+    from envdrift.utils import shell
 
-    note = _expansion_note(_windows_word(name), windows=True)
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    note = shell.expansion_note(shell.windows_word(name))
     assert ("can change even in double quotes" in note) is warned, note
-    assert _expansion_note(shlex.quote(name), windows=False) == ""
+    monkeypatch.setattr(shell, "_WINDOWS", False)
+    assert shell.expansion_note(shlex.quote(name)) == ""
 
 
 def test_the_recovery_advice_warns_about_a_name_a_windows_shell_changes(monkeypatch, tmp_path):
     """Both kinds of recovery advice carry the warning when a command names such a file."""
-    import functools
-
     from envdrift.core import partial_encryption
+    from envdrift.utils import shell
 
-    monkeypatch.setattr(
-        partial_encryption,
-        "_expansion_note",
-        functools.partial(partial_encryption._expansion_note, windows=True),
-    )
+    monkeypatch.setattr(shell, "_WINDOWS", True)
     error = partial_encryption.PartialEncryptionError
 
     sops_advice = " ".join(str(error.still_encrypted(Path("a$HOME.env"), "SOPS", "")).split())

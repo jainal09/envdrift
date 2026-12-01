@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import keyword
-import shlex
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -16,6 +15,8 @@ from pydantic_settings import BaseSettings
 from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.utils.shell import expansion_note, path_word, shell_word
+from envdrift.utils.text import styled_text
 
 # Pydantic protects the ``model_`` attribute namespace: a BaseModel/BaseSettings
 # field whose name starts with this prefix either raises at import (``model_dump``
@@ -395,7 +396,11 @@ def _require_compilable(source: str) -> None:
 
 
 def _print_generation_summary(result: SettingsGeneration) -> None:
-    """Print the dim post-generation summary (sensitive + aliased counts)."""
+    """Print the dim post-generation summary (sensitive + aliased counts).
+
+    The names are the .env keys as written, so they are literal text: ``A[/x]_TOKEN``
+    raised ``MarkupError`` after the module was written, and init exited 1 (#1084).
+    """
     if result.unparsed_lines:
         line_numbers = ", ".join(str(line) for line in result.unparsed_lines)
         print_warning(
@@ -405,7 +410,11 @@ def _print_generation_summary(result: SettingsGeneration) -> None:
     if result.sensitive_vars:
         names = ", ".join(sorted(result.sensitive_vars))
         console.print(
-            f"[dim]Detected {len(result.sensitive_vars)} sensitive variable(s): {names}[/dim]"
+            styled_text(
+                "[dim]Detected {} sensitive variable(s): {}[/dim]",
+                len(result.sensitive_vars),
+                names,
+            )
         )
     if result.aliased_count:
         console.print(
@@ -421,17 +430,29 @@ def _print_next_step(env_file: Path, output: Path, class_name: str) -> None:
     isn't the default ``.env`` (otherwise the suggestion would validate the wrong
     file), and ``--service-dir <parent>`` when ``--output`` is in a subdirectory
     (``validate`` defaults ``--service-dir`` to the cwd, so a project-root schema
-    needs no flag; ``output.stem`` alone would drop the directory and fail). Path
-    arguments are shell-quoted so the command is copy/paste-safe with spaces.
+    needs no flag; ``output.stem`` alone would drop the directory and fail). Each
+    argument is one word for the user's shell, so the command is copy/paste-safe:
+    an unquoted module name with a space split ``--schema`` in two (#1000), and a word
+    that a Windows shell still changes in double quotes is warned about on the next line
+    (``expansion_note``). The command is printed as literal text: a path holding ``[/x]``
+    raised ``MarkupError`` after the module was written, and ``cfg[bold]`` was named
+    ``cfg`` (#1084). Its line is never broken at the terminal's width, which cut the
+    command short when it was copied.
     """
     cmd = "envdrift validate"
     if env_file != Path(".env"):
-        cmd += f" {shlex.quote(str(env_file))}"
-    cmd += f" --schema {output.stem}:{class_name}"
+        cmd += f" {path_word(env_file)}"
+    cmd += f" --schema {shell_word(f'{output.stem}:{class_name}')}"
     parent = output.parent
     if parent != Path():
-        cmd += f" --service-dir {shlex.quote(str(parent))}"
-    console.print(f"\n[bold]Next:[/bold] validate your .env against it — [cyan]{cmd}[/cyan]")
+        cmd += f" --service-dir {path_word(parent)}"
+    console.print(
+        styled_text("\n[bold]Next:[/bold] validate your .env against it — [cyan]{}[/cyan]", cmd),
+        soft_wrap=True,
+    )
+    note = expansion_note(cmd)
+    if note:
+        console.print(styled_text("[yellow]Note:[/yellow]{}", note))
 
 
 def _generate_or_exit(
