@@ -228,9 +228,7 @@ def aws_endpoint(aws_emulator_available: bool) -> Generator[str, None, None]:
     Skips test if the moto server is not available.
     """
     if not aws_emulator_available:
-        pytest.skip(
-            "moto server not available (run: docker compose -f tests/docker-compose.test.yml up -d)"
-        )
+        pytest.skip("moto server not available (run: make test-integration-up)")
 
     endpoint = f"http://localhost:{AWS_EMULATOR_PORT}"
 
@@ -289,9 +287,7 @@ def vault_endpoint(vault_available: bool) -> Generator[str, None, None]:
     Skips test if Vault is not available.
     """
     if not vault_available:
-        pytest.skip(
-            "Vault not available (run: docker-compose -f tests/docker-compose.test.yml up -d)"
-        )
+        pytest.skip("Vault not available (run: make test-integration-up)")
 
     endpoint = f"http://localhost:{VAULT_PORT}"
 
@@ -350,9 +346,7 @@ def lowkey_vault_endpoint(lowkey_vault_available: bool) -> Generator[str, None, 
     Skips test if Lowkey Vault is not available.
     """
     if not lowkey_vault_available:
-        pytest.skip(
-            "Lowkey Vault not available (run: docker-compose -f tests/docker-compose.test.yml up -d)"
-        )
+        pytest.skip("Lowkey Vault not available (run: make test-integration-up)")
 
     endpoint = f"https://localhost:{LOWKEY_VAULT_PORT}"
 

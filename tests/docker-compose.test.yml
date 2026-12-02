@@ -1,5 +1,6 @@
 # Integration test infrastructure for envdrift
-# Usage: docker-compose -f tests/docker-compose.test.yml up -d
+# Usage: make test-integration-up / make test-integration-down (the targets add --wait and
+# --remove-orphans, so a container left over from a renamed service cannot hold a port)
 #
 # Services:
 #   - moto: AWS Secrets Manager and STS emulator (port 4566)

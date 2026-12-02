@@ -7,7 +7,7 @@ Test categories (from spec.md Category F):
 - Parallel encrypt attempts (lock behavior)
 - Parallel decrypt of multiple files
 
-Requires: docker-compose -f tests/docker-compose.test.yml up -d
+Requires: make test-integration-up
 """
 
 from __future__ import annotations

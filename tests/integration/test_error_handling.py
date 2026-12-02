@@ -8,7 +8,7 @@ Test categories (from spec.md Category G):
 - Corrupt .env file parsing
 - Corrupt encrypted file detection
 
-Requires: docker-compose -f tests/docker-compose.test.yml up -d
+Requires: make test-integration-up
 """
 
 from __future__ import annotations

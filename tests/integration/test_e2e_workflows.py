@@ -1,7 +1,7 @@
 """End-to-End Workflow Integration Tests.
 
 Tests complete workflows that exercise multiple envdrift commands in sequence.
-Requires: docker-compose -f tests/docker-compose.test.yml up -d
+Requires: make test-integration-up
 
 Test categories:
 - Full pull → decrypt workflows

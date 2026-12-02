@@ -25,14 +25,15 @@ make test-integration
 Some integration tests require Docker containers (moto for AWS, HashiCorp Vault, Azure emulator):
 
 ```bash
-# Start test containers
-docker-compose -f tests/docker-compose.test.yml up -d
+# Start test containers (waits until healthy; --remove-orphans clears containers of services
+# the compose file no longer defines, such as a pre-moto `localstack` holding port 4566)
+make test-integration-up
 
 # Run integration tests
 uv run pytest tests/integration/ -v
 
-# Stop containers when done
-docker-compose -f tests/docker-compose.test.yml down
+# Stop containers when done (removes their volumes and any orphans too)
+make test-integration-down
 ```
 
 ## Test Categories
