@@ -548,3 +548,26 @@ class TestEncryptCheckSeesAColonAssignment:
         assert result.exit_code == 1, output
         assert "Encrypted: 1 Plaintext: 2" in output
         assert "'API_KEY' has a name suggesting sensitive data" in output
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["OTHER=x\nKEY=encrypted:\n", "OTHER=x\nKEY: encrypted:\n", 'OTHER=x\nKEY=\n"encrypted:"\n'],
+    ids=["assignment", "colon", "value-on-next-line"],
+)
+def test_bare_encrypted_prefix_is_classified_alike_in_every_layout(content: str) -> None:
+    """A bare ``encrypted:`` counts the same however its line is laid out (#1129 review).
+
+    The value dotenvx rebuilds from a value on the next line was special-cased as
+    plaintext, while ``KEY=encrypted:`` and ``KEY: encrypted:`` counted as encrypted.
+    """
+    from envdrift.core.encryption import without_continuation_lines
+    from envdrift.core.parser import EnvParser
+
+    env = without_continuation_lines(EnvParser().parse_string(content, lenient=True), content)
+    detector = EncryptionDetector()
+    report = detector.analyze(env)
+    detector.add_colon_assignments(report, content)
+
+    assert "KEY" in report.encrypted_vars
+    assert "KEY" not in report.plaintext_vars
