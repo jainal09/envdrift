@@ -651,6 +651,84 @@ class _NullableOptionsSettings(BaseSettings):
     db: _NullableOptions
 
 
+# A union member's own limits: ``"1"`` and ``"+1"`` are one ``int`` key, short of two.
+_MinTwoIntKeys = Annotated[dict[int, str], Field(min_length=2)]
+_MaxOneStrKey = Annotated[dict[str, str], Field(max_length=1)]
+_MaxTwoStrKeys = Annotated[dict[str, str], Field(max_length=2)]
+_MinFourIntKeys = Annotated[dict[int, str], Field(min_length=4)]
+
+
+class _MemberMinLeftToRightSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinTwoIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _MemberLimitsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | _MaxOneStrKey = Field(default_factory=dict)
+
+
+class _ValuesDecideWithinMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(default_factory=dict, max_length=2)
+
+
+class _ValuesDecideWithinMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(min_length=1)
+
+
+class _CoercedValuesMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, int] | dict[str, int] = Field(min_length=2)
+
+
+class _CoercedValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, int] | dict[str, int] = Field(default_factory=dict, max_length=1)
+
+
+class _AnyMemberMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[Union[dict[int, str], Any], Field(max_length=1)] = Field(  # noqa: UP007
+        default_factory=dict
+    )
+
+
+class _PickSwitchMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MaxTwoStrKeys | dict[int, str] = Field(min_length=2)
+
+
+class _MemberOwnMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinFourIntKeys | dict[str, int] = Field(default_factory=dict)
+
+
+class _KeysOrNumbersSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(default_factory=dict)
+
+
+class _LiteralValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Literal["a"]] | dict[str, Literal["a"]] = Field(
+        default_factory=dict, max_length=2
+    )
+
+
+class _LooseDb(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    port: int
+
+
+class _KeysOrLooseModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _LooseDb = Field(default_factory=dict)
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -807,6 +885,43 @@ class _AppCase(NamedTuple):
         _AppCase(
             _NullableOptionsSettings, ["DB__OPTIONS={{}}", "DB__OPTIONS__ABC={secret}"], "y", False
         ),
+        # The ``int`` member's own ``min_length=2`` rejects one key, so ``left_to_right`` reads
+        # two ``str`` keys, over ``max_length=1``; without that limit the ``int`` member reads
+        # them (``left-to-right-max-same``). The model built from ``{}`` passed.
+        _AppCase(_MemberMinLeftToRightSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MemberMinLeftToRightSettings, ["DB__1=y", "DB__+1={secret}"], "y", False),
+        # No member takes ``"1"`` and ``"+1"`` within its own limits, with no limit of the
+        # union's own; ``"1"`` and ``"2"`` are two ``int`` keys.
+        _AppCase(_MemberLimitsSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MemberLimitsSettings, ["DB__1={secret}", "DB__2={secret}"], "y", True),
+        # The values decide the member, but one ``int`` key and two ``str`` keys both fit.
+        _AppCase(_ValuesDecideWithinMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_ValuesDecideWithinMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        _AppCase(_ValuesDecideWithinMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_ValuesDecideWithinMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # Coerced (``int``) values tie the members in smart mode: the first, ``int`` keys, wins.
+        _AppCase(_CoercedValuesMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", False),
+        _AppCase(_CoercedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # Smart mode picks ``Any``, which keeps both keys; validate does not count for it.
+        _AppCase(_AnyMemberMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        # A third key breaks the ``str`` member's own limit, and the ``int`` member reads one.
+        _AppCase(_PickSwitchMinSettings, ["DB__1=y", "DB__+1=y", "DB__01={secret}"], "y", False),
+        # A member's own ``min_length`` counts its own keys, not another member's; the
+        # ``int`` member rejects ``x``, so its limit is not met.
+        _AppCase(
+            _MemberOwnMinSettings,
+            ["DB__3=notint", "DB__1={secret}", "DB__+1={secret}", "DB__2={secret}"],
+            "7",
+            False,
+        ),
+        _AppCase(_MemberOwnMinSettings, ["DB__3=notint", "DB__X={secret}"], "7", False),
+        # Values that may read exactly or coerced leave both picks: one key or two, both fit.
+        _AppCase(_LiteralValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "a", True),
+        # One member must take the plain values and the encrypted key names together.
+        _AppCase(_KeysOrNumbersSettings, ["DB__1=notint", "DB__ABC={secret}"], "7", False),
+        _AppCase(_KeysOrNumbersSettings, ["DB__1=5", "DB__ABC={secret}"], "7", True),
+        _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__Y={secret}"], "7", False),
+        _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__PORT={secret}"], "7", True),
     ],
     ids=[
         "legacy",
@@ -866,6 +981,25 @@ class _AppCase(NamedTuple):
         "union-min-enough",
         "null-parent-gets-no-key",
         "empty-parent-gets-key",
+        "member-min-left-to-right-encrypted",
+        "member-min-left-to-right-plain-and-encrypted",
+        "member-limits-none-takes",
+        "member-limits-first-takes",
+        "values-decide-within-max-text",
+        "values-decide-within-max-number",
+        "values-decide-within-min-text",
+        "values-decide-within-min-number",
+        "coerced-values-min-first-member",
+        "coerced-values-max-first-member",
+        "any-member-max-unjudged",
+        "pick-switch-min-short",
+        "member-own-min-own-count",
+        "member-own-min-rejects-a-key",
+        "literal-values-both-picks-fit",
+        "plain-value-and-key-name-apart",
+        "plain-value-and-key-name-together",
+        "model-member-misses-a-field",
+        "model-member-takes-the-field",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -921,6 +1055,47 @@ def test_key_validator_that_raises_fails_the_file(
     assert "db" in result.type_errors
 
 
+_BOOM_READS: list[str] = []
+
+
+def _boom_rejected_then_raising(key: str) -> str:
+    """Reject ``boom`` the first time it is read, and raise ``TypeError`` after: user state."""
+    if key == "boom":
+        _BOOM_READS.append(key)
+        if len(_BOOM_READS) > 1:
+            raise TypeError("boom was read a second time")
+        raise ValueError("no key may be named boom")
+    return key
+
+
+class _BoomRejectedOnceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[Annotated[str, BeforeValidator(_boom_rejected_then_raising)], str] = Field(
+        default_factory=dict
+    )
+
+
+def test_key_validator_reads_an_encrypted_key_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Validate asks a key validator about an encrypted key's name once (#1129 review).
+
+    This one rejects ``boom``, and raises ``TypeError`` when asked again. Validate asked
+    again for the rejection's message, outside its guard, and the ``TypeError`` left
+    ``Validator.validate`` instead of failing the file.
+    """
+    _without_env(monkeypatch, "DB")
+    _BOOM_READS.clear()
+    assert _app_loads(_BoomRejectedOnceSettings, tmp_path, "DB__BOOM=y\n") is False
+    _BOOM_READS.clear()
+
+    result = _validate(_BoomRejectedOnceSettings, f"DB__BOOM={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert "db" in result.type_errors
+    assert _BOOM_READS == ["boom"]
+
+
 @dataclass
 class _PlainRecord:
     abc: str = ""
@@ -952,6 +1127,27 @@ def test_key_readers_reads_each_union_member() -> None:
     assert _key_readers(dict[int, str] | _PlainRecord) == ([int], [], True)
     assert _key_readers(dict[int, str] | _RawInputModel) == ([int], [], True)
     assert _key_readers(int) == ([], [], False)
+
+
+class _CheckRaisesModel(BaseModel):
+    port: int = 1
+
+    @model_validator(mode="after")
+    def _check(self) -> _CheckRaisesModel:
+        raise TypeError("the check itself fails")
+
+
+def test_model_member_takes_plain_values_but_where_encrypted() -> None:
+    """A union's model member takes plain values; an error at an encrypted key is no fault.
+
+    A model whose own check raises takes nothing: validate cannot tell what it would read.
+    """
+    from envdrift.core.validator import _model_takes_values
+
+    assert _model_takes_values(_LooseDb, {"x": "v"}, {"port"}, case_sensitive=False)
+    assert not _model_takes_values(_LooseDb, {"x": "v"}, {"y"}, case_sensitive=False)
+    assert not _model_takes_values(_LooseDb, {"port": "nan"}, set(), case_sensitive=False)
+    assert not _model_takes_values(_CheckRaisesModel, {}, set(), case_sensitive=False)
 
 
 def test_an_exported_nested_variable_does_not_decide_an_app_control(

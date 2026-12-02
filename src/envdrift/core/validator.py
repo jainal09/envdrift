@@ -7,14 +7,16 @@ import copy
 import functools
 import inspect
 import json
+import operator
 import re
 import sys
 import threading
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from dataclasses import dataclass, field, is_dataclass
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     NamedTuple,
     NoReturn,
@@ -29,6 +31,8 @@ import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
 from pydantic._internal._utils import deep_update  # the merge pydantic-settings' sources use
+from pydantic.fields import FieldInfo
+from pydantic_core import core_schema
 from pydantic_settings import DotEnvSettingsSource
 
 from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
@@ -975,18 +979,28 @@ def _record_encrypted_mapping_key_errors(
     under a ``dict[int, str]`` is a key it cannot read as an ``int``, and ``DB__HOST=x`` with
     an encrypted ``DB__PASSWORD`` give a ``dict[str, str]`` with ``max_length=1`` two keys:
     validate passed both files, which the app rejects. A key the mapping already holds as
-    written counts once.
+    written counts once, and under a union one member must read the whole mapping.
     """
     for at, keys in sorted(_encrypted_keys_by_mapping(state).items()):
-        given = _over_partial_default(schema, state, at[0])
-        mapping = _mapping_at(given, at[1], schema.case_sensitive)
+        mapping = _plain_mapping(schema, state, at)
         if mapping is None:
             continue  # a parent read as null (``DB__OPTIONS=null``) gets none of its keys
         message = _rejected_key_message(schema, at, keys, set(mapping)) or (
-            _length_limit_message(schema, state, at, keys)
+            _reading_message(schema, state, at, keys)
         )
         if message is not None:
             result.type_errors.setdefault(at[0], message)
+
+
+def _plain_mapping(
+    schema: SchemaMetadata, state: _NestedConstraintState, at: tuple[str, tuple[str, ...]]
+) -> Mapping[str, Any] | None:
+    """The mapping at ``at`` as the file's plain entries give it to the model, if one is."""
+    field_name, parent = at
+    if field_name not in state.field_inputs:
+        return None
+    given = _over_partial_default(schema, state, field_name)
+    return _mapping_at(given, parent, schema.case_sensitive)
 
 
 def _rejected_key_message(
@@ -1022,24 +1036,40 @@ def _rejected_key_message(
 
 
 class _UnionKeyJudge:
-    """Which members of a mapping's union take a key: its mappings by key type, models as fields."""
+    """Which members of a mapping's union take a key: its mappings by key type, models as fields.
+
+    Each member reads a key once. A key validator is user code, and a second look need not
+    answer as the first did: asking again for a rejected key's message once raised a
+    ``TypeError`` out of validate.
+    """
 
     def __init__(self, readers: _KeyReaders, owner: Any, case_sensitive: bool) -> None:
         self.adapters = [_key_adapter(key_type, owner) for key_type in readers.key_types]
         self.models = readers.models
         self.case_sensitive = case_sensitive
+        self._verdicts: dict[str, tuple[frozenset[int], str | None]] = {}
 
     def members_taking(self, key: str) -> frozenset[int]:
         """The members that take ``key``, by index, mappings first; a key validator may raise."""
-        mappings = [
-            i for i, adapter in enumerate(self.adapters) if _key_error(adapter, key) is None
-        ]
-        models = [
-            len(self.adapters) + i
-            for i, model in enumerate(self.models)
-            if _model_takes_key(model, key, self.case_sensitive)
-        ]
-        return frozenset(mappings + models)
+        return self._verdict(key)[0]
+
+    def rejection(self, key: str) -> str | None:
+        """Why the union's first mapping rejects ``key``, when no member takes it."""
+        taking, first_error = self._verdict(key)
+        return None if taking else first_error
+
+    def _verdict(self, key: str) -> tuple[frozenset[int], str | None]:
+        """The members that take ``key``, and the first mapping's error, read once per key."""
+        if key not in self._verdicts:
+            errors = [_key_error(adapter, key) for adapter in self.adapters]
+            mappings = [i for i, error in enumerate(errors) if error is None]
+            models = [
+                len(self.adapters) + i
+                for i, model in enumerate(self.models)
+                if _model_takes_key(model, key, self.case_sensitive)
+            ]
+            self._verdicts[key] = (frozenset(mappings + models), next(iter(errors), None))
+        return self._verdicts[key]
 
     def members_taking_all(self, keys: Collection[str]) -> frozenset[int]:
         """The members that take every one of ``keys``; none if a key's validator raises."""
@@ -1055,14 +1085,12 @@ class _UnionKeyJudge:
 def _key_rejection(judge: _UnionKeyJudge, key: str) -> str | None:
     """Why every member of the union rejects ``key`` on its own, if each does."""
     try:
-        if judge.members_taking(key):
-            return None
+        return judge.rejection(key)
     except Exception as exc:  # a key validator is user code, and may raise anything
         return (
             f"the key's validator raised {type(exc).__name__} and did not finish, so it did "
             "not check this key"
         )
-    return _key_error(judge.adapters[0], key)
 
 
 def _key_error(adapter: pydantic.TypeAdapter[Any], key: str) -> str | None:
@@ -1074,40 +1102,81 @@ def _key_error(adapter: pydantic.TypeAdapter[Any], key: str) -> str | None:
     return None
 
 
-def _length_limit_message(
+def _reading_message(
     schema: SchemaMetadata,
     state: _NestedConstraintState,
     at: tuple[str, tuple[str, ...]],
     keys: set[str],
 ) -> str | None:
-    """How many keys the mapping ``at`` holds with ``keys`` when past its ``max_length``.
+    """Why the mapping ``at`` cannot take its encrypted ``keys`` beside its plain entries.
 
-    When its union's mappings count the keys apart and the encrypted values decide which one
-    reads them, its length cannot be checked, which fails the file under either limit.
+    No member of its union may read it whole (``_union_reading``), or its key count breaks a
+    length limit, its own or its members', whichever member its union picks
+    (``_possible_key_counts``).
     """
     field_name, parent = at
     info, owner = _mapping_field(schema, field_name, parent)
-    given = _over_partial_default(schema, state, field_name)
-    mapping = _mapping_at(given, parent, schema.case_sensitive)
-    if mapping is None or not _has_length_limit(info):
+    plain = _plain_mapping(schema, state, at)
+    if info is None or plain is None:
         return None
-    count = _key_count(info, set(mapping) | keys, owner)
+    reading = _union_reading(info, plain, keys, owner, schema.case_sensitive)
+    if reading.mappings or reading.unjudged:
+        if not _counts_matter(info):
+            return None
+    elif not _plain_entries_read(info, plain, keys, owner, schema.case_sensitive):
+        return None  # no member takes even the plain entries: the model's build says why
+    every_key = set(plain) | keys
+    counts = _reading_counts(info, reading, every_key, owner)
+    message = _count_verdict(info, counts, every_key)
     where = f"{'.'.join(parent)}: " if parent else ""
-    if count is None:
-        return f"{where}{_UNDECIDED_COUNT}"
-    max_len = _max_length_of(info)
-    if max_len is None or count <= max_len:
+    return None if message is None else f"{where}{message}"
+
+
+def _count_verdict(info: Any, counts: set[int] | None, keys: set[str]) -> str | None:
+    """Why a mapping that may hold any of ``counts`` keys breaks its length limits, if it does.
+
+    It fails when no member of its union takes ``keys`` with the plain values beside them
+    and within the member's own limits, or when every count breaks a limit. When some counts
+    pass and some do not, the encrypted values decide, and its length cannot be checked,
+    which fails it too.
+    """
+    if counts is None:
+        return _UNJUDGED_COUNT
+    if not counts:
+        listed = ", ".join(sorted(keys))
+        return (
+            f"no member of its union takes all of its keys ({listed}) with their plain "
+            "values, within its own limits"
+        )
+    problems = [_length_problem(info, count) for count in sorted(counts)]
+    failing = [problem for problem in problems if problem is not None]
+    if not failing:
         return None
-    return (
-        f"{where}Dictionary should have at most {max_len} "
-        f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
-        "counting its encrypted keys"
-    )
+    if len(failing) < len(problems):
+        return _UNDECIDED_COUNT
+    return f"{failing[0]}, counting its encrypted keys"
+
+
+def _length_problem(info: Any, count: int) -> str | None:
+    """How a mapping of ``count`` keys breaks its ``max_length`` or ``min_length``, if it does."""
+    max_len, min_len = _max_length_of(info), _min_length_of(info)
+    if max_len is not None and count > max_len:
+        limit, bound = max_len, "most"
+    elif min_len is not None and count < min_len:
+        limit, bound = min_len, "least"
+    else:
+        return None
+    items = "item" if limit == 1 else "items"
+    return f"Dictionary should have at {bound} {limit} {items} after validation, not {count}"
 
 
 _UNDECIDED_COUNT = (
     "the mappings of its union count its keys apart, and its encrypted values decide which "
     "one reads them, so validate could not check its length"
+)
+_UNJUDGED_COUNT = (
+    "a member of its union may read its keys in a way validate does not judge, so validate "
+    "could not check its length"
 )
 
 
@@ -1172,71 +1241,244 @@ def _mapping_max_length(
 
 def _max_length_of(info: Any | None) -> int | None:
     """The ``max_length`` a field declares: ``Field(max_length=...)`` and ``Len`` both carry it."""
-    limits = (getattr(m, "max_length", None) for m in info.metadata) if info else ()
-    return next((limit for limit in limits if isinstance(limit, int)), None)
+    return _limit_of(info.metadata, "max_length") if info else None
 
 
-def _has_length_limit(info: Any | None) -> bool:
-    """Whether a field declares a ``max_length`` or a ``min_length``."""
-    limits = ("max_length", "min_length")
-    metadata = info.metadata if info is not None else ()
-    return any(isinstance(getattr(m, limit, None), int) for m in metadata for limit in limits)
+def _min_length_of(info: Any | None) -> int | None:
+    """The ``min_length`` a field declares: ``Field(min_length=...)`` and ``Len`` both carry it."""
+    return _limit_of(info.metadata, "min_length") if info else None
 
 
-def _key_count(info: Any, keys: set[str], owner: Any = None) -> int | None:
-    """How many keys ``keys`` make in the mapping, as the union member that reads them counts.
+def _limit_of(markers: Iterable[Any], limit: str) -> int | None:
+    """The ``limit`` (``max_length`` or ``min_length``) among ``Annotated`` markers.
 
-    ``"1"`` and ``"+1"`` are one ``int``; with ``str_to_lower``, ``HOST`` and ``host`` are
-    one ``str``. A mapping that rejects one of the keys does not read them; with none that
-    takes them all, they count as written. When the mappings that take them count them
-    apart, the union's pick decides: with ``union_mode="left_to_right"`` its first one, in
-    its default smart mode one with ``str`` keys, which read a variable's name exactly
-    (``dict[int, str] | dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys), or else
-    its first. That pick turns on the values too, so when those mappings take different
-    value types the encrypted values decide it, and the count is None.
+    A member's own ``Field(min_length=2)`` is a marker that holds the limit in its metadata.
     """
-    readings = _key_readings(info.annotation, keys, owner)
-    if not readings:
-        return len(keys)
-    if all(reading.count == readings[0].count for reading in readings):
-        return readings[0].count
-    if any(reading.value_type != readings[0].value_type for reading in readings):
-        return None  # the encrypted values decide which mapping the union picks
-    if _reads_left_to_right(info):
-        return readings[0].count
-    exact = [reading for reading in readings if reading.exact_keys]
-    return (exact or readings)[0].count
+    opened = (
+        inner
+        for marker in markers
+        for inner in (marker.metadata if isinstance(marker, FieldInfo) else (marker,))
+    )
+    limits = (getattr(marker, limit, None) for marker in opened)
+    return next((value for value in limits if isinstance(value, int)), None)
 
 
-class _KeyReading(NamedTuple):
-    """How one mapping of a union reads a set of keys."""
-
-    count: int  # how many keys it makes of them
-    value_type: Any  # the type it reads their values as
-    exact_keys: bool  # whether it reads a variable's name as it is (a ``str`` key)
+def _has_length_limit(markers: Iterable[Any]) -> bool:
+    """Whether ``Annotated`` markers set a ``max_length`` or a ``min_length``."""
+    markers = tuple(markers)
+    return any(_limit_of(markers, limit) is not None for limit in ("max_length", "min_length"))
 
 
-def _key_readings(annotation: Any, keys: set[str], owner: Any) -> list[_KeyReading]:
-    """How each mapping of an annotation's union that takes every one of ``keys`` reads them."""
-    readings = []
-    for key_type, value_type in _mapping_members(annotation):
-        read = _keys_read_as(_key_adapter(key_type, owner), keys)
-        if read is not None:
-            exact = _unwrap_annotation(key_type)[0] in (str, Any)
-            readings.append(_KeyReading(len(read), value_type, exact))
-    return readings
+def _counts_matter(info: Any) -> bool:
+    """Whether a mapping's key count meets a limit: its own, or one of its union's members'."""
+    members = _mapping_members(info.annotation)
+    return _has_length_limit(info.metadata) or any(_has_length_limit(m.metadata) for m in members)
 
 
-def _mapping_members(annotation: Any) -> list[tuple[Any, Any]]:
-    """The key and value types of each mapping an annotation's union holds, in its order."""
+class _UnionReading(NamedTuple):
+    """The members of a mapping's union that may read the file's mapping whole."""
+
+    mappings: list[_MappingMember]  # each takes its keys, plain values and own limits at once
+    unjudged: bool  # a model, or a member validate does not read (``Any``), may take it
+
+
+def _union_reading(
+    info: Any, plain: Mapping[str, Any], keys: set[str], owner: Any, case_sensitive: bool
+) -> _UnionReading:
+    """The members of a mapping's union that may read its ``plain`` entries and encrypted ``keys``.
+
+    pydantic validates the whole mapping against each member and takes one that reads all of
+    it at once: each key name, plain or encrypted, each plain value, and the member's own
+    length limits on the keys it reads. ``DB__1=notint`` beside an encrypted ``DB__ABC``
+    under ``dict[int, str] | dict[str, int]`` passed, though the member that takes ``abc``
+    rejects ``notint``. A mapping alone is left whole, as the model's build judges it.
+    """
+    readers = _key_readers(info.annotation)
+    members = _mapping_members(info.annotation)
+    if len(members) + len(readers.models) + int(readers.unknown) < 2:
+        return _UnionReading(members, readers.unknown or bool(readers.models))
+    entries = {**plain, **dict.fromkeys(keys, _ENCRYPTED_VALUE)}
+    mappings = [member for member in members if _member_reads(member, entries, owner)]
+    models = [m for m in readers.models if _model_reads(m, plain, keys, case_sensitive)]
+    return _UnionReading(mappings, readers.unknown or bool(models))
+
+
+class _EncryptedValue:
+    """A stand-in for an encrypted value in a union member's mapping: any member reads it.
+
+    Validate cannot decrypt it, so it judges the member on its keys and plain values.
+    """
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> core_schema.CoreSchema:
+        return core_schema.is_instance_schema(cls)
+
+
+_ENCRYPTED_VALUE = _EncryptedValue()
+
+
+def _member_reads(member: _MappingMember, entries: Mapping[str, Any], owner: Any) -> bool:
+    """Whether a union's mapping member takes ``entries``: keys, values and its own limits."""
+    member_type = _stand_in_member(member, Union[_EncryptedValue, member.value_type])  # noqa: UP007
+    try:
+        _key_adapter(member_type, owner).validate_python(dict(entries))
+    except Exception:  # a key or value validator is user code: any exception rejects
+        return False
+    return True
+
+
+def _model_reads(
+    model: type[pydantic.BaseModel], plain: Mapping[str, Any], keys: set[str], case_sensitive: bool
+) -> bool:
+    """Whether a union's model member takes every key name, and the plain values beside them."""
+    takes_names = all(_model_takes_key(model, str(key), case_sensitive) for key in (*plain, *keys))
+    return takes_names and _model_takes_values(model, plain, keys, case_sensitive)
+
+
+def _model_takes_values(
+    model: type[pydantic.BaseModel], plain: Mapping[str, Any], keys: set[str], case_sensitive: bool
+) -> bool:
+    """Whether a union's model member takes the plain values, but where ``keys`` are encrypted.
+
+    A field whose input is encrypted is missing from the plain values; its error is no fault.
+    """
+    try:
+        model.model_validate(dict(plain))
+    except pydantic.ValidationError as exc:
+        return all(_at_encrypted_key(err, keys, case_sensitive) for err in exc.errors())
+    except Exception:  # a model validator is user code: any exception rejects
+        return False
+    return True
+
+
+def _plain_entries_read(
+    info: Any, plain: Mapping[str, Any], keys: set[str], owner: Any, case_sensitive: bool
+) -> bool:
+    """Whether a member of the mapping's union takes its plain entries alone, as the build does.
+
+    When none does, the model's build fails on them, and says why.
+    """
+    readers = _key_readers(info.annotation)
+    bare = (member._replace(metadata=()) for member in _mapping_members(info.annotation))
+    return any(_member_reads(member, plain, owner) for member in bare) or any(
+        _model_takes_values(model, plain, keys, case_sensitive) for model in readers.models
+    )
+
+
+def _at_encrypted_key(err: Mapping[str, Any], keys: set[str], case_sensitive: bool) -> bool:
+    """Whether a model's error is at one of the encrypted ``keys``, which it does not get."""
+    loc = err.get("loc") or ()
+    return bool(loc) and _normalize_env_name(str(loc[0]), case_sensitive) in keys
+
+
+def _reading_counts(
+    info: Any, reading: _UnionReading, keys: set[str], owner: Any
+) -> set[int] | None:
+    """The key counts ``keys`` may make by the members that may read them; None if unjudged."""
+    if reading.unjudged:
+        return None
+    return _possible_key_counts(info, reading.mappings, keys, owner)
+
+
+def _possible_key_counts(
+    info: Any, members: list[_MappingMember], keys: set[str], owner: Any
+) -> set[int]:
+    """The key counts ``keys`` may make in the mapping: one for each member its union may pick.
+
+    ``members`` are those that may read the mapping (``_union_reading``). pydantic picks
+    among them by validating it, so validate has it pick among stand-ins that keep each
+    member's key type and own limits, as the app's union does: ``"1"`` and ``"+1"`` are one
+    ``int`` key. The values stay encrypted. When the members take different value types,
+    any of them may be the one picked. Else ``union_mode="left_to_right"`` picks the first,
+    and smart mode the first that reads the keys exactly (``str`` keys) when the values read
+    exactly (``str`` values), or the first when they are coerced (``int`` values). Empty
+    when no member reads the keys.
+    """
+    if not members:
+        return set()
+    left_to_right = _reads_left_to_right(info)
+    if any(member.value_type != members[0].value_type for member in members):
+        picks = [([member], _EXACT_VALUES) for member in members]
+    elif left_to_right:
+        picks = [(members, _EXACT_VALUES)]
+    else:
+        picks = [(members, values) for values in _value_reads(members[0].value_type)]
+    counts = (_stand_in_count(group, left_to_right, values, keys, owner) for group, values in picks)
+    return {count for count in counts if count is not None}
+
+
+class _MappingMember(NamedTuple):
+    """One mapping of a field's union."""
+
+    key_type: Any
+    value_type: Any
+    metadata: tuple[Any, ...]  # its own markers: ``Annotated[dict[int, str], Field(...)]``
+
+
+def _mapping_members(annotation: Any) -> list[_MappingMember]:
+    """Each mapping an annotation's union holds, in its order, with its own markers."""
     tp, _ = _unwrap_annotation(annotation)
     members = []
     for member in get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,):
-        inner, _ = _unwrap_annotation(member)
+        inner, metadata = _unwrap_annotation(member)
         if get_origin(inner) in (dict, Mapping) or inner in (dict, Mapping):
-            args = get_args(inner)
-            members.append((args[0] if args else Any, args[1] if len(args) > 1 else Any))
+            key_type, value_type = (*get_args(inner), Any, Any)[:2]
+            members.append(_MappingMember(key_type, value_type, metadata))
     return members
+
+
+class _ValueRead(NamedTuple):
+    """A stand-in for how a mapping's values read a variable's string, which smart mode weighs."""
+
+    value_type: Any
+    sample: str
+
+
+_EXACT_VALUES = _ValueRead(str, "x")  # read exactly, as a ``str`` value reads it
+_COERCED_VALUES = _ValueRead(int, "0")  # coerced, as an ``int`` value reads it
+
+
+def _value_reads(value_type: Any) -> list[_ValueRead]:
+    """How the values of a mapping with ``value_type`` may read a variable's string."""
+    tp, _ = _unwrap_annotation(value_type)
+    if tp in (str, Any, object):
+        return [_EXACT_VALUES]
+    if isinstance(tp, type) and issubclass(tp, (int, float)):
+        return [_COERCED_VALUES]
+    return [_EXACT_VALUES, _COERCED_VALUES]
+
+
+def _stand_in_count(
+    members: list[_MappingMember],
+    left_to_right: bool,
+    values: _ValueRead,
+    keys: set[str],
+    owner: Any,
+) -> int | None:
+    """How many keys a union of ``members`` makes of ``keys``, its values read as ``values``.
+
+    pydantic picks the member, as it does for the app; None when no member takes the keys.
+    """
+    stand_ins = tuple(_stand_in_member(member, values.value_type) for member in members)
+    union: Any = functools.reduce(operator.or_, stand_ins)  # one member, or a union of several
+    if left_to_right and get_origin(union) in (Union, UnionType):
+        union = Annotated[union, pydantic.Field(union_mode="left_to_right")]
+    try:
+        read = _key_adapter(union, owner).validate_python(dict.fromkeys(keys, values.sample))
+    except Exception:  # a key validator is user code: any exception rejects the keys
+        return None
+    return len(read)
+
+
+def _stand_in_member(member: _MappingMember, value_type: Any) -> Any:
+    """``member`` with its values read as ``value_type``: its key type and own limits kept.
+
+    Its own validators are left out, as they would read the stand-in values; a model with
+    one fails closed on an encrypted input anyway (``_record_nested_own_checks_errors``).
+    """
+    mapping = dict[member.key_type, value_type]
+    kept = tuple(marker for marker in member.metadata if not isinstance(marker, _ALL_VALIDATORS))
+    return Annotated[(mapping, *kept)] if kept else mapping
 
 
 def _reads_left_to_right(info: Any) -> bool:
@@ -1305,6 +1547,8 @@ def _key_readers(annotation: Any) -> _KeyReaders:
 
 # The validators a union member may carry, which may turn a mapping into its type.
 _MEMBER_VALIDATORS = (pydantic.BeforeValidator, pydantic.PlainValidator, pydantic.WrapValidator)
+# Those and the validators that run once a member has read its value.
+_ALL_VALIDATORS = (*_MEMBER_VALIDATORS, pydantic.AfterValidator)
 
 
 def _takes_mapping_unjudged(tp: Any, metadata: tuple[Any, ...]) -> bool:
@@ -2388,7 +2632,13 @@ def _without_union_member(err: Mapping[str, Any]) -> dict[str, Any]:
     location no longer matched the encrypted ``DATABASE__PASSWORD``'s ``("password",)``.
     """
     loc = tuple(err.get("loc") or ())
-    return {**err, "loc": (loc[0], *loc[2:])} if len(loc) > 1 else dict(err)
+    if len(loc) < 2:
+        return dict(err)
+    return {**err, "loc": (loc[0], *loc[2:]), _UNION_MEMBER: loc[1]}
+
+
+# Where ``_without_union_member`` keeps the tag of the member an error came from.
+_UNION_MEMBER = "envdrift_union_member"
 
 
 def _unions_passing_with_encrypted_inputs(
@@ -2428,9 +2678,11 @@ def _encrypted_children_cover_too_short(
 ) -> bool:
     """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check.
 
-    The mapping's keys count as its key type reads them (``_key_count``): the source
-    merges a child read from a variable (``host`` under the case-insensitive default)
-    beside a JSON key ``HOST`` as two keys, but ``"1"`` and ``"+1"`` are one ``int``.
+    The mapping's keys count as the app reads them, and must reach the limit whichever
+    member its union may pick (``_possible_key_counts``): the source merges a child read
+    from a variable (``host`` under the case-insensitive default) beside a JSON key
+    ``HOST`` as two keys, but ``"1"`` and ``"+1"`` are one ``int``. A union member's own
+    limit counts that member's keys alone (``_member_key_counts``).
     """
     short = _too_short_mapping(err)
     if short is None:
@@ -2441,8 +2693,51 @@ def _encrypted_children_cover_too_short(
     info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
     if info is None:  # a mapping the schema does not reach (in a list): its keys as written
         return actual_len + len(encrypted - existing) >= min_len
-    count = _key_count(info, existing | encrypted, owner)
-    return count is not None and count >= min_len  # an undecided count is reported on its own
+    if err.get(_UNION_MEMBER) is not None:
+        counts = _member_key_counts(info, existing | encrypted, owner, min_len)
+    else:
+        counts = _union_key_counts(schema, ns, (field_name, norm_tail), encrypted)
+    if not counts:
+        return False  # no member takes the keys, or one validate does not read may
+    return min(counts) >= min_len
+
+
+def _union_key_counts(
+    schema: SchemaMetadata | None,
+    state: _NestedConstraintState,
+    at: tuple[str, tuple[str, ...]],
+    keys: set[str],
+) -> set[int] | None:
+    """The key counts the mapping ``at`` may have with its encrypted ``keys``, as the app reads it.
+
+    Judged on the file's plain entries, as given to the model (``_union_reading``); None
+    when validate cannot judge them.
+    """
+    info, owner = _mapping_field(schema, *at) if schema else (None, None)
+    plain = _plain_mapping(schema, state, at) if schema else None
+    if info is None or plain is None or schema is None:
+        return None
+    reading = _union_reading(info, plain, keys, owner, schema.case_sensitive)
+    return _reading_counts(info, reading, set(plain) | keys, owner)
+
+
+def _member_key_counts(info: Any, keys: set[str], owner: Any, min_len: int) -> list[int] | None:
+    """The key counts of the union members whose own ``min_length`` is ``min_len``.
+
+    A member's ``too_short`` error comes from its own limit, which only its own keys meet:
+    another member's count once covered it. pydantic tags the error with the member, which
+    validate drops, so each member with that limit must reach it (each member when none
+    declares it). None when one of them rejects a key, and so fails anyway.
+    """
+    members = _mapping_members(info.annotation)
+    own = [m for m in members if _limit_of(m.metadata, "min_length") == min_len] or members
+    counts = []
+    for member in own:
+        read = _keys_read_as(_key_adapter(member.key_type, owner), keys)
+        if read is None:
+            return None
+        counts.append(len(read))
+    return counts
 
 
 def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:

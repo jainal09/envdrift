@@ -51,18 +51,22 @@ Type validation mirrors what the real app does at startup:
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
   declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
-  `dict[int, str]`; under a union, one that leaves no member taking all of the mapping's
-  keys, where a model takes a key it declares, or any key unless it forbids extras), and a
-  mapping's `max_length` and `min_length` count it as the mapping's key type reads it under
-  its model's config (`"1"` and `"+1"` are one `int` key; with `str_to_lower`, `HOST` and
-  `host` are one key; a union counts by the mapping it picks: with
-  `union_mode="left_to_right"` its first that takes them all, otherwise one with `str` keys,
-  as `dict[str, str]` in `dict[int, str] | dict[str, str]`, which keeps them apart; when its
-  mappings that take them count them apart and read different value types, the encrypted
-  values decide the pick, and validation fails because it cannot check the length), beside
-  the keys a default model gives under `nested_model_default_partial_update`. A key
-  validator that raises fails the file. A nested input the model never reads is not
-  checked. The field, or a parent within it, may
+  `dict[int, str]`), and a mapping's `max_length` and `min_length` count it as the
+  mapping's key type reads it under its model's config (`"1"` and `"+1"` are one `int`
+  key; with `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model
+  gives under `nested_model_default_partial_update`. Under a union, one member must take
+  the whole mapping at once: every key name, plain or encrypted, the plain values beside
+  them, and the member's own length limits (a model takes a key it declares, or any key
+  unless it forbids extras). The union's own limits count the keys by the member it picks:
+  with `union_mode="left_to_right"` its first that takes them; otherwise, for `str` values,
+  its first with `str` keys (`dict[str, str]` in `dict[int, str] | dict[str, str]`, which
+  keeps `"1"` and `"+1"` apart), and for coerced values (`int`) its first. When the
+  encrypted values decide the pick, the file passes if every count the union may read
+  passes and fails if every one fails; when some pass and some do not, or a member
+  validate does not read (`Any`, a model) may take the keys, validation fails because it
+  cannot check the length. A key validator that raises fails the file, and is asked about
+  each key once. A nested input the model never reads is not checked. The field, or a
+  parent within it, may
   be set directly to a value that is not a mapping (`DATABASE=null`,
   `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it
   may assign its parent whole (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not
