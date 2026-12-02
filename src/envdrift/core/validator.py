@@ -11,7 +11,8 @@ import sys
 import threading
 from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
+from types import UnionType
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, get_args, get_origin
 
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
@@ -21,6 +22,7 @@ from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_v
 from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
+    _unwrap_annotation,
     coerce_env_value,
     decoding_disabled,
     field_complexity,
@@ -1608,14 +1610,65 @@ def _record_constraint_errors(
         if fm.alias is not None
         for input_key in _field_input_keys(fm)
     }
-    for err in exc.errors():
+    errors = exc.errors()
+    unions = {name for name, fm in schema.fields.items() if _is_union_of_several(fm.field_type)}
+    passing = _unions_passing_with_encrypted_inputs(errors, alias_to_field, unions, ctx)
+    for err in errors:
         entry = _constraint_error_entry(schema, alias_to_field, err)
-        if entry is None:
+        if entry is None or entry[0] in passing:
             continue
+        if entry[0] in unions:
+            err = _without_union_member(err)
         message = _constraint_message(err, entry, ctx)
         if message is not None:
             # Don't override a base-type message the heuristic already set.
             result.type_errors.setdefault(entry[0], message)
+
+
+def _is_union_of_several(tp: Any) -> bool:
+    """Whether ``tp`` is a union of two or more types besides None."""
+    inner, _ = _unwrap_annotation(tp)
+    if get_origin(inner) not in (Union, UnionType):
+        return False
+    return sum(arg is not type(None) for arg in get_args(inner)) > 1
+
+
+def _without_union_member(err: Mapping[str, Any]) -> dict[str, Any]:
+    """``err`` with the union member's tag taken out of its location.
+
+    pydantic puts the member after the field (``("database", "Pg", "password")``), so the
+    location no longer matched the encrypted ``DATABASE__PASSWORD``'s ``("password",)``.
+    """
+    loc = tuple(err.get("loc") or ())
+    return {**err, "loc": (loc[0], *loc[2:])} if len(loc) > 1 else dict(err)
+
+
+def _unions_passing_with_encrypted_inputs(
+    errors: Collection[Mapping[str, Any]],
+    alias_to_field: Mapping[str, str],
+    unions: Collection[str],
+    ctx: _ConstraintErrorContext,
+) -> set[str]:
+    """The union fields one member of which fails only where an encrypted input stands.
+
+    A union passes when one member does: with the decrypted ``DATABASE__PASSWORD``,
+    ``database: Pg | My`` loads as ``Pg``, and failing it for ``Pg.password: Field
+    required`` failed a file the app loads. A member with any other error fails as before.
+    """
+    by_member: dict[str, dict[str, list[bool]]] = {}
+    for err in errors:
+        loc = tuple(err.get("loc") or ())
+        field_name = alias_to_field.get(str(loc[0]), str(loc[0])) if loc else ""
+        if field_name not in unions or len(loc) < 2:
+            continue
+        member_err = _without_union_member(err)
+        covered = _suppress_for_encryption(member_err, field_name, member_err["loc"], ctx)
+        by_member.setdefault(field_name, {}).setdefault(str(loc[1]), []).append(covered)
+    return {
+        field_name
+        for field_name, members in by_member.items()
+        if any(all(covered) for covered in members.values())
+    }
 
 
 def _encrypted_children_cover_too_short(

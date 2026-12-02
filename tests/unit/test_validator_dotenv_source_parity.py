@@ -8,6 +8,7 @@ write one input key were written in the wrong order.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 from pydantic import BaseModel, Field, field_validator
@@ -158,3 +159,54 @@ def test_fields_writing_one_input_key_write_in_declaration_order(
     assert _app_loads(settings_cls, tmp_path, text) is expected_valid
     result = _validate(settings_cls, text)
     assert result.valid is expected_valid, result.type_errors
+
+
+class _Pg(BaseModel):
+    kind: Literal["pg"] = "pg"
+    password: str
+
+
+class _My(BaseModel):
+    kind: Literal["my"] = "my"
+    password: str
+    host: str = "h"
+
+
+class _UnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    database: _Pg | _My
+
+
+class _TaggedUnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    database: Annotated[_Pg | _My, Field(discriminator="kind")]
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines", "expected_valid"),
+    [
+        # pydantic puts the member's tag after the field in each error's location; the
+        # union passes when one member does, here with the decrypted password.
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}"], True),
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}", "DATABASE__HOST=x"], True),
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}", "DATABASE__KIND=oracle"], False),
+        (_TaggedUnionSettings, ["DATABASE__KIND=my", "DATABASE__PASSWORD={secret}"], True),
+        (_TaggedUnionSettings, ["DATABASE__KIND=oracle", "DATABASE__PASSWORD={secret}"], False),
+    ],
+)
+def test_union_of_models_with_an_encrypted_leaf_passes_when_one_member_does(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: list[str],
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "DATABASE", "DATABASE__PASSWORD", "DATABASE__HOST", "DATABASE__KIND")
+    encrypted = "\n".join(lines).format(secret=_dotenvx_ciphertext(12)) + "\n"
+    decrypted = "\n".join(lines).format(secret="pw-plain") + "\n"
+
+    assert _app_loads(settings_cls, tmp_path, decrypted) is expected_valid
+    result = _validate(settings_cls, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+    if expected_valid is False:
+        assert "password" not in result.type_errors.get("database", "")
