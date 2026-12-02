@@ -1,32 +1,23 @@
 # Integration Tests CI Workflow
 #
-# Runs integration tests with Docker service containers
-# for LocalStack (AWS) and HashiCorp Vault.
+# Runs integration tests against Docker service containers: moto server (AWS
+# Secrets Manager and STS), HashiCorp Vault and Lowkey Vault (Azure Key Vault).
 #
 # Triggered on:
 # - Pull requests to main
 # - Pushes to main
 # - Manual dispatch
 #
-# REQUIRES the LOCALSTACK_AUTH_TOKEN repository secret. LocalStack has been
-# account-gated since 2026.03.0 and the container exits(55) with "License
-# activation failed" without it. A free Hobby token is sufficient.
-#
-# FORK PULL REQUESTS: GitHub does not expose secrets to PRs from forks, so
-# these jobs WILL fail at "Initialize containers" on a fork PR. That is a
-# deliberate POLICY CHOICE, not a technical impossibility: a job-level
-#   if: github.event.pull_request.head.repo.full_name == github.repository
-# is evaluated before service containers start, and a skipped required check
-# satisfies branch protection. We do not do that, because a required gate that
-# reports green without running is exactly the silent-pass this repo's
-# fail-closed rule exists to prevent — an honest red is better.
-#
-# Unblock path: a maintainer runs the suite locally with the token, or pushes
-# the contributor's branch to this repository so CI gets the secret. Re-running
-# the fork-PR workflow does NOT help — secrets are withheld even on re-run.
-# See "If you are contributing from a fork" in CONTRIBUTING.md.
-# Branches pushed to this repository (including Renovate/Dependabot) are
-# unaffected.
+# NO REPOSITORY SECRETS in the integration-tests job. Its four jobs are
+# required checks, and a pull request from a fork gets no repository secrets
+# (not even on a re-run), so a required job that needs one can never pass there.
+# Fork PR #1147 hit exactly that while the AWS emulator was LocalStack, which
+# is account-gated since 2026.03.0: a run with the token on a branch of this
+# repository, on the same commit, did not count for the fork PR, and nothing
+# may bypass the check (#1149). moto needs no account or token.
+# tests/unit/test_dev_stack_hygiene.py fails CI if this job reads a secret again.
+# Secrets are fine in the dispatch-only cloud job and the coverage upload,
+# which are not required checks.
 
 name: Integration Tests
 
@@ -63,30 +54,25 @@ jobs:
 
     # Service containers for integration tests
     services:
-      localstack:
-        image: localstack/localstack:2026.11.1 # Keep in sync with tests/docker-compose.test.yml
+      moto:
+        image: motoserver/moto:5.2.6 # Keep in sync with tests/docker-compose.test.yml
         ports:
           - 4566:4566
         env:
-          # Required since LocalStack 2026.03.0. Free Hobby token; see
-          # tests/docker-compose.test.yml for the tier constraints.
-          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
-          SERVICES: secretsmanager
-          DEBUG: "0"
-          EAGER_SERVICE_LOADING: "1"
-        # The image ships no curl since 2026.10 (it is purged after fetching
-        # Node.js), so a curl probe exits 127 forever and the container never
-        # turns healthy. Probe with python3, as the image's own HEALTHCHECK
-        # does: urlopen raises on a non-2xx status, so this fails like
-        # `curl -f`, and ProxyHandler({}) ignores any proxy variables in the
-        # container. Keep identical to tests/docker-compose.test.yml
+          # moto serves on 5000 by default. 4566 keeps AWS_ENDPOINT_URL at
+          # http://localhost:4566, inside the container and on the runner alike.
+          MOTO_PORT: "4566"
+        # Probe with python3, which moto_server itself runs on: urlopen raises
+        # on a non-2xx status, so this fails like `curl -f`, and
+        # ProxyHandler({}) ignores any proxy variables in the container. Keep
+        # identical to tests/docker-compose.test.yml
         # (tests/unit/test_dev_stack_hygiene.py enforces it).
         options: >-
-          --health-cmd="python3 -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=2)' http://localhost:4566/_localstack/health"
+          --health-cmd="python3 -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=2)' http://localhost:4566/moto-api/"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
-          --health-start-period=30s
+          --health-start-period=10s
 
       vault:
         image: hashicorp/vault:2.2.2 # Keep in sync with tests/docker-compose.test.yml
@@ -217,19 +203,19 @@ jobs:
           echo "Waiting for services to be fully ready..."
           sleep 10
           
-          echo "Checking LocalStack..."
-          LOCALSTACK_READY=false
+          echo "Checking moto..."
+          MOTO_READY=false
           for i in {1..30}; do
-            if curl -sf http://localhost:4566/_localstack/health > /dev/null 2>&1; then
-              echo "LocalStack is ready!"
-              LOCALSTACK_READY=true
+            if curl -sf http://localhost:4566/moto-api/ > /dev/null 2>&1; then
+              echo "moto is ready!"
+              MOTO_READY=true
               break
             fi
-            echo "Waiting for LocalStack... ($i/30)"
+            echo "Waiting for moto... ($i/30)"
             sleep 2
           done
-          if [ "$LOCALSTACK_READY" != "true" ]; then
-            echo "ERROR: LocalStack failed to become ready within timeout"
+          if [ "$MOTO_READY" != "true" ]; then
+            echo "ERROR: moto failed to become ready within timeout"
             exit 1
           fi
           
@@ -285,7 +271,7 @@ jobs:
 
       - name: Run integration tests
         env:
-          # AWS (LocalStack) configuration
+          # AWS (moto server) configuration
           AWS_ENDPOINT_URL: http://localhost:4566
           AWS_ACCESS_KEY_ID: test
           AWS_SECRET_ACCESS_KEY: test

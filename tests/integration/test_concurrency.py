@@ -402,13 +402,13 @@ class TestSyncEngineThreadSafety:
     def test_sync_engine_concurrent_operations(
         self,
         work_dir: Path,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_secrets_client,
         monkeypatch,
     ) -> None:
         """Test SyncEngine handles concurrent operations thread-safely."""
         # Set up AWS environment
-        monkeypatch.setenv("AWS_ENDPOINT_URL", localstack_endpoint)
+        monkeypatch.setenv("AWS_ENDPOINT_URL", aws_endpoint)
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
         monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")

@@ -38,74 +38,32 @@ npm ci
 npm run lint && npm run pretest && npm run test:unit
 ```
 
-## Integration tests need a free LocalStack token
+## Integration tests
 
-The integration suite drives a real container stack (LocalStack, HashiCorp
-Vault, Lowkey-Vault). Since LocalStack 2026.03.0 the image is account-gated:
-without `LOCALSTACK_AUTH_TOKEN` it exits with code 55 and
-`License activation failed`.
+The integration suite drives a real container stack: moto server (AWS Secrets
+Manager and STS), HashiCorp Vault and Lowkey-Vault (Azure Key Vault). None of it
+needs an account, token or secret, so you can run exactly what CI runs:
 
-A **free Hobby token** covers everything this suite needs — no paid plan, and
-there are no CI credit limits.
+```bash
+make test-integration-up
+uv run pytest -m integration
+make test-integration-down
+```
 
-1. Sign up at <https://app.localstack.cloud> and copy your **Personal Auth
-   Token** (also called a Developer Token). This one is for *local* use.
-2. Make it available locally, either way:
-
-   ```bash
-   export LOCALSTACK_AUTH_TOKEN=ls-...
-   # or, persisted and gitignored:
-   echo 'LOCALSTACK_AUTH_TOKEN=ls-...' > tests/.env
-   ```
-
-3. Start the stack and run the suite:
-
-   ```bash
-   make test-integration-up
-   uv run pytest -m integration
-   ```
-
-`make test-integration-up` fails with these instructions if no token is found.
-Never commit a token — a hygiene test fails the build if an `ls-...` literal
-appears in the stack files.
-
-Keep `SERVICES` inside the free Hobby set (`kms`, `lambda`, `s3`,
-`secretsmanager`, `sts`). Anything outside it requires a paid LocalStack plan,
-and `tests/unit/test_dev_stack_hygiene.py` will fail.
+Keep it that way: `tests/unit/test_dev_stack_hygiene.py` fails if the compose
+stack requires a variable to be set, or if the CI integration job reads a
+repository secret.
 
 ### If you are contributing from a fork
 
-GitHub does not expose repository secrets to pull requests opened from a fork,
-and service containers start before any workflow step runs. There is therefore
-no way for the four `Integration Tests` jobs to obtain a token on your PR —
-**they will fail at container initialisation, and that is expected**. It is a
-GitHub platform limitation, not something wrong with your change.
+A pull request from a fork runs every required check, including the four
+`Integration Tests` jobs, just as a branch of this repository does. GitHub gives
+fork-PR runs no repository secrets, not even on a re-run, so a required check
+that needed one could never pass there. That is why the AWS emulator is moto and
+not LocalStack, which has been account-gated since 2026.03.0 (#1149).
 
-Please do this instead, so your change is still verified:
-
-1. **Run the integration suite locally** using your own free token (steps
-   above) and say so in the PR description. This is the important one.
-2. Optionally, validate in your own fork's CI: add `LOCALSTACK_AUTH_TOKEN` as
-   an Actions secret under **Settings -> Secrets and variables -> Actions** in
-   *your fork*, then run the **Integration Tests** workflow from the Actions
-   tab via *Run workflow* (`workflow_dispatch`). Note this requires the
-   workflow file to exist on your fork's default branch, so sync your fork's
-   `main` first.
-
-   For CI, LocalStack recommends a dedicated **CI Auth Token** (workspace
-   scope, managed in the LocalStack console) rather than your personal
-   Developer Token. A personal token does activate the licence in CI, but it
-   ties shared automation to an individual identity — use a CI Auth Token if
-   your workspace has one.
-
-A maintainer will run the suite for your change before merging — either
-locally with the upstream token, or by pushing your branch to this repository
-so CI gets the secret. Re-running the failed workflow does **not** help:
-GitHub withholds repository secrets from fork-PR runs even on re-run, and
-"Approve and run" grants execution, not secrets.
-
-Branches pushed directly to this repository — including Renovate and
-Dependabot — are unaffected and get the token normally.
+If this is your first contribution here, a maintainer has to approve your
+workflow runs ("Approve and run") before they start.
 
 ## Pull requests
 

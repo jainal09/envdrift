@@ -155,7 +155,7 @@ class TestPartialSyncFailure:
     def test_some_secrets_fail_others_succeed(
         self,
         work_dir: Path,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_test_env: dict[str, str],
         aws_secrets_client,
         integration_pythonpath: str,
@@ -456,7 +456,7 @@ class TestVaultClientErrorHandling:
 
     def test_aws_client_authentication_failure(self, monkeypatch) -> None:
         """Test AWS client handles authentication failures gracefully."""
-        # Set invalid credentials and explicitly unset any LocalStack endpoint
+        # Set invalid credentials and explicitly unset any AWS emulator endpoint
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "invalid")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "invalid")
         monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")

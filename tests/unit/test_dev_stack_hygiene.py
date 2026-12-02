@@ -46,10 +46,10 @@ _INTEGRATION_WORKFLOW_PATH = _WORKFLOWS / "integration-tests.yml"
 _AUTOMERGE_WORKFLOW_PATH = _WORKFLOWS / "automerge-version-bump.yml"
 _RENOVATE_PATH = _REPO_ROOT / "renovate.json"
 
-# The backends the integration suite drives (LocalStack/AWS, HashiCorp Vault,
+# The backends the integration suite drives (moto/AWS, HashiCorp Vault,
 # Lowkey-Vault/Azure). Both stacks must define all three.
-_STACK_SERVICES = ("localstack", "vault", "lowkey-vault")
-_STACK_IMAGES = frozenset({"localstack/localstack", "hashicorp/vault", "nagyesta/lowkey-vault"})
+_STACK_SERVICES = ("moto", "vault", "lowkey-vault")
+_STACK_IMAGES = frozenset({"motoserver/moto", "hashicorp/vault", "nagyesta/lowkey-vault"})
 
 _IMAGE_LINE = re.compile(r"^\s*-?\s*image:\s")
 
@@ -105,9 +105,9 @@ def test_service_images_skips_build_only_services() -> None:
     """A ``build:``-only service must be skipped, not crash the scan (#500)."""
     services = {
         "helper": {"build": "."},
-        "localstack": {"image": "localstack/localstack:4.14"},
+        "vault": {"image": "hashicorp/vault:1.0.0"},
     }
-    assert _service_images(services) == {"localstack": "localstack/localstack:4.14"}
+    assert _service_images(services) == {"vault": "hashicorp/vault:1.0.0"}
 
 
 def test_sync_pointer_found_in_comment_block_above_image_line() -> None:
@@ -298,179 +298,101 @@ def test_renovate_pr_body_copy_matches_automerge_reality() -> None:
         )
 
 
-def test_localstack_pins_the_canonical_calver_form() -> None:
-    """LocalStack must stay on the canonical zero-padded CalVer tag.
+# A GitHub Actions expression that reads a repository secret, in any form:
+# ``${{ secrets.NAME }}``, ``${{ secrets['NAME'] }}`` or inside a function call,
+# scanning to the expression's closing ``}}`` (a format string holds single braces).
+_SECRET_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.DOTALL)
 
-    Upstream publishes 2026.07.1 alongside equivalent aliases (2026.7.1,
-    2026.07, 2026) that Renovate's docker versioning treats as EQUAL, so
-    without an allowedVersions constraint the pinned literal can silently flip
-    form between bumps and desynchronise the two stack files.
+# A compose interpolation that refuses to parse until the variable is set:
+# ``${VAR:?message}`` or ``${VAR?message}``.
+_REQUIRED_INTERPOLATION = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?\?")
 
-    The constraint also blocks a regression to the pre-2026.03 4.x line. 4.14.0
-    was the last tokenless release; everything after it is account-gated.
+
+def _secret_references(node: object, path: str = "") -> list[str]:
+    """Every place in a parsed workflow node that reads a repository secret."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            where = f"{path}.{key}" if path else str(key)
+            if key == "secrets":  # `secrets: inherit` on a reusable-workflow call
+                found.append(f"{where}: {value!r}")
+            found.extend(_secret_references(value, where))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            found.extend(_secret_references(value, f"{path}[{index}]"))
+    elif isinstance(node, str) and _SECRET_EXPRESSION.search(node):
+        found.append(f"{path}: {node.strip()[:80]}")
+    return found
+
+
+def test_integration_job_reads_no_repository_secret() -> None:
+    """The required integration job must run on a fork PR, so it reads no secret (#1149).
+
+    GitHub gives a pull request from a fork no repository secrets, not even on
+    a re-run, and service containers start before any step runs. LocalStack
+    needed ``LOCALSTACK_AUTH_TOKEN``, so on fork PR #1147 all four required
+    ``Integration Tests`` jobs died at "Initialize containers". A run with the
+    secret on a branch of this repository, on the very same commit, did not
+    count for the fork PR, and nothing may bypass the check, so the PR could
+    only land through a second PR. The AWS emulator is moto now, which needs no
+    credentials; this keeps every later change from reintroducing a secret.
     """
-    rules = _renovate_config().get("packageRules", [])
-    guard = [
-        rule
-        for rule in rules
-        if "localstack/localstack" in rule.get("matchPackageNames", [])
-        and "allowedVersions" in rule
-    ]
-    assert guard, (
-        "renovate.json must constrain localstack/localstack with allowedVersions "
-        "so the CalVer tag literal cannot flip between equivalent forms."
-    )
-    pattern = guard[0]["allowedVersions"].strip("/")
-    assert re.fullmatch(pattern, "2026.07.1"), (
-        f"allowedVersions {pattern!r} rejects the canonical padded form"
-    )
-    assert not re.fullmatch(pattern, "2026.7.1"), (
-        f"allowedVersions {pattern!r} admits the unpadded alias"
-    )
-
-    for source, images in (
-        ("tests/docker-compose.test.yml", _compose_images()),
-        ("integration-tests.yml", _ci_service_images()),
-    ):
-        _, _, tag = images.get("localstack", "").rpartition(":")
-        assert re.fullmatch(pattern, tag), (
-            f"{source}: localstack tag {tag!r} is not the canonical CalVer form."
-        )
-
-
-# Services the free Hobby tier actually exposes, confirmed 2026-08-02 by
-# booting localstack/localstack:2026.07.4 with a Hobby token and reading
-# /_localstack/health. Anything outside this set needs a PAID plan.
-_HOBBY_TIER_SERVICES = frozenset({"kms", "lambda", "s3", "secretsmanager", "sts"})
-
-
-def _declared_services() -> dict[str, set[str]]:
-    """SERVICES declared for localstack in the compose file and the CI job."""
-    compose = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
-    env = compose["services"]["localstack"]["environment"]
-    # compose uses a KEY=VALUE list; the workflow uses a mapping.
-    compose_services = ""
-    for item in env:
-        if isinstance(item, str) and item.startswith("SERVICES="):
-            compose_services = item.split("=", 1)[1]
-
     workflow = yaml.safe_load(_INTEGRATION_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    ci_env = workflow["jobs"]["integration-tests"]["services"]["localstack"]["env"]
-    return {
-        "tests/docker-compose.test.yml": {
-            s.strip() for s in compose_services.split(",") if s.strip()
-        },
-        "integration-tests.yml": {
-            s.strip() for s in str(ci_env.get("SERVICES", "")).split(",") if s.strip()
-        },
+    scope = {
+        "env": workflow.get("env", {}),
+        "jobs.integration-tests": workflow["jobs"]["integration-tests"],
     }
+    found = _secret_references(scope)
+    assert not found, (
+        "integration-tests.yml: the required integration-tests job reads repository "
+        f"secrets, which fork PRs never get, so their required checks cannot pass "
+        f"(#1149): {found}"
+    )
 
 
-def test_localstack_services_stay_within_the_free_hobby_tier() -> None:
-    """Never enable a LocalStack service that requires a paid plan.
-
-    LocalStack is account-gated since 2026.03.0 and this project runs on the
-    free Hobby tier. Hobby covers a subset of services; enabling one outside it
-    would make the stack silently require a paid licence — breaking CI for
-    anyone without one, including every fork.
-    """
-    for source, services in _declared_services().items():
-        assert services, f"{source}: localstack declares no SERVICES"
-        paid_only = sorted(services - _HOBBY_TIER_SERVICES)
-        assert not paid_only, (
-            f"{source}: SERVICES includes {paid_only}, which the free Hobby tier "
-            f"does not provide. Hobby exposes {sorted(_HOBBY_TIER_SERVICES)}. "
-            "Adding a paid-tier service would require a paid LocalStack plan."
-        )
+def test_secret_reference_matcher_actually_matches() -> None:
+    """Guard the guard: a matcher that finds nothing would pass vacuously."""
+    for value in (
+        "${{ secrets.LOCALSTACK_AUTH_TOKEN }}",
+        "${{secrets['TOKEN']}}",
+        "${{ format('Bearer {0}', secrets.TOKEN) }}",
+    ):
+        assert _secret_references({"env": {"X": value}}), value
+    assert _secret_references({"uses": "./.github/workflows/x.yml", "secrets": "inherit"})
+    assert not _secret_references({"env": {"X": "${{ github.sha }}", "Y": "secretsmanager"}})
 
 
-# A committed LocalStack token. Deliberately NOT anchored on a trailing hyphen:
-# real tokens are `ls-` followed by an opaque suffix that may be entirely
-# alphanumeric, so requiring a second hyphen missed a whole class of leak.
-_LITERAL_TOKEN = re.compile(r"ls-[A-Za-z0-9]{8,}")
+def test_compose_stack_needs_no_credentials() -> None:
+    """``make test-integration-up`` must start for anyone, with no account or token (#1149).
 
-
-def _localstack_env() -> dict[str, dict[str, str]]:
-    """The localstack environment as PARSED config, not raw text.
-
-    Parsing matters: a raw-text search for "LOCALSTACK_AUTH_TOKEN" is satisfied
-    by the surrounding comments alone, so the guard would still pass if the
-    actual setting were deleted.
+    A ``${VAR:?message}`` interpolation makes compose refuse every command,
+    ``down`` and ``ps`` included, until the variable is set; LocalStack's
+    ``LOCALSTACK_AUTH_TOKEN`` was such a guard. Contributors, fork PR authors
+    among them, need to run the same stack as CI without signing up anywhere.
     """
     compose = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
-    raw_env = compose["services"]["localstack"]["environment"]
-    compose_env: dict[str, str] = {}
-    for item in raw_env:  # compose uses a KEY=VALUE list
-        if isinstance(item, str) and "=" in item:
-            key, _, value = item.partition("=")
-            compose_env[key.strip()] = value
+    required: list[str] = []
 
-    workflow = yaml.safe_load(_INTEGRATION_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    ci_env = workflow["jobs"]["integration-tests"]["services"]["localstack"]["env"]
-    return {
-        "tests/docker-compose.test.yml": compose_env,
-        "integration-tests.yml": {k: str(v) for k, v in ci_env.items()},
-    }
+    def walk(node: object, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                walk(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                walk(value, f"{path}[{index}]")
+        elif isinstance(node, str):
+            required.extend(f"{path}: {name}" for name in _REQUIRED_INTERPOLATION.findall(node))
 
-
-def test_localstack_requires_an_auth_token_in_both_stacks() -> None:
-    """Both stacks must actually SET LOCALSTACK_AUTH_TOKEN, not just mention it."""
-    for source, env in _localstack_env().items():
-        assert "LOCALSTACK_AUTH_TOKEN" in env, (
-            f"{source}: localstack does not set LOCALSTACK_AUTH_TOKEN. The "
-            "container exits(55) without it since LocalStack 2026.03.0."
-        )
-        value = env["LOCALSTACK_AUTH_TOKEN"]
-        assert value.strip(), f"{source}: LOCALSTACK_AUTH_TOKEN is set but empty."
-        # Must be indirected through the environment or a GitHub secret.
-        assert value.lstrip().startswith("${"), (
-            f"{source}: LOCALSTACK_AUTH_TOKEN must be interpolated from the "
-            f"environment or a repository secret, got {value[:40]!r}."
-        )
+    walk(compose, "compose")
+    assert not required, (
+        "tests/docker-compose.test.yml requires variables to be set before the "
+        f"stack can start or stop: {required}"
+    )
 
 
-def test_no_literal_localstack_token_is_committed() -> None:
-    """A real token must never appear in the stack files."""
-    for source, path in (
-        ("tests/docker-compose.test.yml", _COMPOSE_PATH),
-        ("integration-tests.yml", _INTEGRATION_WORKFLOW_PATH),
-        (".gitignore", _REPO_ROOT / ".gitignore"),
-    ):
-        text = path.read_text(encoding="utf-8")
-        assert not _LITERAL_TOKEN.search(text), (
-            f"{source}: a literal LocalStack token appears to be committed. "
-            "Tokens must come from the environment or a repository secret."
-        )
-
-
-def test_literal_token_matcher_actually_matches_a_token() -> None:
-    """Guard the guard: a matcher that matches nothing is worse than none.
-
-    The previous pattern required a hyphen AFTER the suffix, so an
-    all-alphanumeric token was invisible to it. The sample below is assembled
-    by concatenation so the whole literal never appears in source (GitHub push
-    protection rejects realistic secret literals).
-    """
-    # Obviously-synthetic on purpose. The matcher only needs the SHAPE
-    # (`ls-` + 8 or more alphanumerics, optionally hyphenated), and a sample
-    # that reads like plausible token material invites secret-scanner noise and
-    # copy/paste confusion — in the very test whose job is keeping real tokens
-    # out of the tree. Still assembled by concatenation so no whole literal
-    # appears in source.
-    hyphenated = "ls-" + "testABCD" + "-fake-0000"
-    alphanumeric = "ls-" + "examplefake9999"
-    for sample in (hyphenated, alphanumeric):
-        assert _LITERAL_TOKEN.search(f"  - LOCALSTACK_AUTH_TOKEN={sample}\n"), (
-            f"the literal-token matcher fails to detect {sample[:6]}... — a "
-            "committed token of this shape would slip through."
-        )
-    # ...and it must not fire on the legitimate interpolated form.
-    assert not _LITERAL_TOKEN.search("- LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_AUTH_TOKEN:?msg}")
-
-
-# The endpoint both stacks' LocalStack health checks must probe: the gateway
-# port and health path, as seen from inside the container.
-_LOCALSTACK_HEALTH_URL = "http://localhost:4566/_localstack/health"
+# The endpoint both stacks' moto health checks must probe: moto's own API page
+# on MOTO_PORT, as seen from inside the container.
+_MOTO_HEALTH_URL = "http://localhost:4566/moto-api/"
 
 
 def _healthcheck_argv(test: object) -> list[str]:
@@ -490,14 +412,14 @@ def _healthcheck_argv(test: object) -> list[str]:
     raise AssertionError(f"unsupported compose healthcheck test: {test!r}")
 
 
-def _localstack_healthchecks() -> dict[str, list[str]]:
-    """The LocalStack health-check argv that each stack makes Docker run."""
+def _moto_healthchecks() -> dict[str, list[str]]:
+    """The moto health-check argv that each stack makes Docker run."""
     compose = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
-    compose_test = compose["services"]["localstack"].get("healthcheck", {}).get("test")
-    assert compose_test, "tests/docker-compose.test.yml: localstack has no healthcheck test."
+    compose_test = compose["services"]["moto"].get("healthcheck", {}).get("test")
+    assert compose_test, "tests/docker-compose.test.yml: moto has no healthcheck test."
 
     workflow = yaml.safe_load(_INTEGRATION_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    options = workflow["jobs"]["integration-tests"]["services"]["localstack"].get("options", "")
+    options = workflow["jobs"]["integration-tests"]["services"]["moto"].get("options", "")
     # The runner hands `options` to `docker create`, which stores --health-cmd
     # as CMD-SHELL: the value runs through /bin/sh -c inside the container.
     tokens = shlex.split(options)
@@ -508,7 +430,7 @@ def _localstack_healthchecks() -> dict[str, list[str]]:
         elif token == "--health-cmd" and index + 1 < len(tokens):
             health_cmds.append(tokens[index + 1])
     assert len(health_cmds) == 1, (
-        f"integration-tests.yml: expected one localstack --health-cmd, got {health_cmds}."
+        f"integration-tests.yml: expected one moto --health-cmd, got {health_cmds}."
     )
     return {
         "tests/docker-compose.test.yml": _healthcheck_argv(compose_test),
@@ -516,51 +438,48 @@ def _localstack_healthchecks() -> dict[str, list[str]]:
     }
 
 
-def test_localstack_healthcheck_uses_python3_not_curl() -> None:
-    """The LocalStack health check must run python3: the image has no curl.
+def test_moto_healthcheck_is_a_python3_probe_of_the_moto_api() -> None:
+    """Both stacks must probe moto with a ``python3 -c`` command ending in its URL.
 
-    Since 2026.10.0 the localstack/localstack image installs curl only to
-    download Node.js and purges it in the same layer (there is no wget
-    either), so the old ``curl -f .../_localstack/health`` probe exits 127
-    ("curl: not found") on every attempt. The service container never turns
-    healthy and all four Integration Tests jobs die at "Initialize containers"
-    although LocalStack logs "Ready." (Renovate's 2026.09.1 -> 2026.10.4 bump,
-    PR #883). The image's own HEALTHCHECK moved to python3 in the same
-    release; python3 is the interpreter LocalStack itself runs on.
+    python3 is always in the image, since moto_server runs on it, and the
+    probe ignores any proxy variables Docker injects. It is also the command the
+    fail-closed tests below execute, so a probe swapped for something they cannot
+    run would go unchecked. An image-dependent probe has broken CI here before:
+    LocalStack 2026.10 dropped curl, and its ``curl -f`` health check never
+    passed again (PR #883).
     """
-    for source, argv in _localstack_healthchecks().items():
+    for source, argv in _moto_healthchecks().items():
         assert argv[:2] == ["python3", "-c"], (
-            f"{source}: the localstack health check runs {argv[:2]}, but the "
-            "LocalStack image ships no curl or wget since 2026.10. Probe with "
-            "`python3 -c`, as the image's own HEALTHCHECK does."
+            f"{source}: the moto health check runs {argv[:2]}; probe with "
+            "`python3 -c`, the interpreter moto_server itself runs on."
         )
-        assert argv[-1] == _LOCALSTACK_HEALTH_URL, (
-            f"{source}: the localstack health check must end with the URL it "
-            f"probes, {_LOCALSTACK_HEALTH_URL} (got {argv[-1]!r})."
+        assert argv[-1] == _MOTO_HEALTH_URL, (
+            f"{source}: the moto health check must end with the URL it "
+            f"probes, {_MOTO_HEALTH_URL} (got {argv[-1]!r})."
         )
 
 
-def test_localstack_healthcheck_is_identical_in_both_stacks() -> None:
-    """Compose and CI must probe LocalStack with the same command (#500 parity).
+def test_moto_healthcheck_is_identical_in_both_stacks() -> None:
+    """Compose and CI must probe moto with the same command (#500 parity).
 
     CI only ever runs the workflow's copy; the compose copy runs only under
     ``make test-integration-up`` (``--wait``). A probe fixed in one file and
     not the other leaves the second broken with nothing to flag it.
     """
-    checks = _localstack_healthchecks()
+    checks = _moto_healthchecks()
     assert len({tuple(argv) for argv in checks.values()}) == 1, (
-        f"The localstack health checks differ between the stacks: {checks}"
+        f"The moto health checks differ between the stacks: {checks}"
     )
 
 
 @contextlib.contextmanager
 def _health_endpoint(status: int) -> Iterator[str]:
-    """Serve ``status`` for /_localstack/health on an ephemeral localhost port."""
+    """Serve ``status`` for /moto-api/ on an ephemeral localhost port."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # http.server handler API name
-            body = b'{"services": {"secretsmanager": "running"}}'
-            self.send_response(status if self.path == "/_localstack/health" else 404)
+            body = b"<html>moto</html>"
+            self.send_response(status if self.path == "/moto-api/" else 404)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -572,7 +491,7 @@ def _health_endpoint(status: int) -> Iterator[str]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/_localstack/health"
+        yield f"http://127.0.0.1:{server.server_port}/moto-api/"
     finally:
         server.shutdown()
         thread.join(timeout=5)
@@ -585,13 +504,13 @@ def _unused_local_port() -> int:
         return sock.getsockname()[1]
 
 
-def _run_localstack_probes(url: str) -> dict[str, subprocess.CompletedProcess[str]]:
-    """Run each stack's committed LocalStack probe against ``url``.
+def _run_moto_probes(url: str) -> dict[str, subprocess.CompletedProcess[str]]:
+    """Run each stack's committed moto probe against ``url``.
 
     Only the interpreter (the host may have no ``python3`` on PATH) and the
     target URL are swapped. A dead HTTP proxy is configured and no_proxy is
     cleared: Docker can inject proxy variables into containers, and the probe
-    must still reach the local gateway directly.
+    must still reach the local server directly.
     """
     dead_proxy = f"http://127.0.0.1:{_unused_local_port()}"
     env = {
@@ -601,9 +520,9 @@ def _run_localstack_probes(url: str) -> dict[str, subprocess.CompletedProcess[st
     }
     env["HTTP_PROXY"] = env["HTTPS_PROXY"] = dead_proxy
     results = {}
-    for source, argv in _localstack_healthchecks().items():
-        assert argv[:2] == ["python3", "-c"] and argv[-1] == _LOCALSTACK_HEALTH_URL, (
-            f"{source}: not a `python3 -c <code> {_LOCALSTACK_HEALTH_URL}` probe: {argv}"
+    for source, argv in _moto_healthchecks().items():
+        assert argv[:2] == ["python3", "-c"] and argv[-1] == _MOTO_HEALTH_URL, (
+            f"{source}: not a `python3 -c <code> {_MOTO_HEALTH_URL}` probe: {argv}"
         )
         results[source] = subprocess.run(
             [sys.executable, *argv[1:-1], url],
@@ -617,14 +536,14 @@ def _run_localstack_probes(url: str) -> dict[str, subprocess.CompletedProcess[st
 
 
 @pytest.mark.parametrize(("status", "healthy"), [(200, True), (503, False)])
-def test_localstack_probe_passes_only_on_a_2xx_health_response(status: int, healthy: bool) -> None:
-    """The probe must fail closed like ``curl -f`` did: healthy on 2xx only.
+def test_moto_probe_passes_only_on_a_2xx_health_response(status: int, healthy: bool) -> None:
+    """The probe must fail closed like ``curl -f``: healthy on 2xx only.
 
     A probe that cannot fail (one ending in ``|| exit 0``, say) would let CI
-    run the suite against a LocalStack that never came up.
+    run the suite against a moto that never came up.
     """
     with _health_endpoint(status) as url:
-        results = _run_localstack_probes(url)
+        results = _run_moto_probes(url)
     for source, result in results.items():
         assert (result.returncode == 0) is healthy, (
             f"{source}: probe exited {result.returncode} for HTTP {status} "
@@ -632,8 +551,8 @@ def test_localstack_probe_passes_only_on_a_2xx_health_response(status: int, heal
         )
 
 
-def test_localstack_probe_fails_when_nothing_listens() -> None:
-    """Before the gateway binds :4566 the probe must report unhealthy."""
-    url = f"http://127.0.0.1:{_unused_local_port()}/_localstack/health"
-    for source, result in _run_localstack_probes(url).items():
+def test_moto_probe_fails_when_nothing_listens() -> None:
+    """Before moto binds :4566 the probe must report unhealthy."""
+    url = f"http://127.0.0.1:{_unused_local_port()}/moto-api/"
+    for source, result in _run_moto_probes(url).items():
         assert result.returncode != 0, f"{source}: probe passed with nothing listening."

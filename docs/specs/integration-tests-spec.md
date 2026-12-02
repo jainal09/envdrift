@@ -15,42 +15,28 @@
 
 Most of the work described in this spec has shipped. The integration suite now
 drives real emulators via container-backed tests: `test_aws_integration.py`
-exercises a real `boto3` Secrets Manager client against LocalStack, and
-`test_hashicorp_integration.py` drives a real `hvac` client against a Vault dev
-container. Azure tests run against a Lowkey Vault container. The sections below
-are retained as the original design record; treat the "Proposed" infrastructure,
-phases, and test categories as largely implemented rather than purely
-forward-looking.
+exercises a real `boto3` Secrets Manager client against a moto server
+container, and `test_hashicorp_integration.py` drives a real `hvac` client against
+a Vault dev container. Azure tests run against a Lowkey Vault container. The
+sections below are retained as the original design record; treat the "Proposed"
+infrastructure, phases, and test categories as largely implemented rather than
+purely forward-looking. Section 1 describes the AWS emulator as it is now: moto
+replaced LocalStack in December 2026 (#1149), and the later sections still name
+LocalStack where they record the original plan.
 
 ---
 
 ## Proposed Infrastructure
 
-### 1. LocalStack (AWS Secrets Manager)
+### 1. moto server (AWS Secrets Manager)
 
-**Auth token required.** Since LocalStack 2026.03.0 the image is account-gated:
-without `LOCALSTACK_AUTH_TOKEN` the container exits with code 55 and
-`License activation failed`. The tokenless community image is gone and the
-`LOCALSTACK_ACKNOWLEDGE_ACCOUNT_REQUIREMENT` grace period ended 2026-04-06.
-
-A **free Hobby token** covers everything this suite needs. Hobby exposes `kms`,
-`lambda`, `s3`, `secretsmanager` and `sts`; `tests/unit/test_dev_stack_hygiene.py`
-fails if `SERVICES` ever strays outside that set, since anything else would
-require a paid plan.
-
-- **Locally:** get a token from <https://app.localstack.cloud>, then either
-  `export LOCALSTACK_AUTH_TOKEN=ls-...` or write `tests/.env` (gitignored).
-  `make test-integration-up` fails with setup instructions if neither exists.
-- **In CI:** supplied from the `LOCALSTACK_AUTH_TOKEN` repository secret.
-- **Fork PRs:** GitHub does not expose secrets to pull requests from forks, so
-  the four `Integration Tests` jobs cannot start LocalStack there and will fail
-  at container initialisation. This is a platform limitation, not a repo bug.
-  Renovate and Dependabot branches live in this repository, so they are
-  unaffected. A maintainer must run the integration suite for an external
-  contribution (e.g. by pushing the branch to this repo).
-
-Never commit a token; the hygiene test also fails on a committed `ls-...`
-literal.
+The AWS tests run against the server mode of [moto](https://docs.getmoto.org/),
+which emulates Secrets Manager and STS (the only AWS APIs the suite drives) with
+no account, token or secret. It replaced LocalStack in December 2026: LocalStack
+has been account-gated since 2026.03.0, and GitHub gives pull requests from forks
+no repository secrets, so on a fork PR the four required `Integration Tests` jobs
+could never start it (#1149). `tests/unit/test_dev_stack_hygiene.py` fails if that
+job reads a secret again, or if the compose stack requires a variable to be set.
 
 **Container Setup:**
 
@@ -58,44 +44,25 @@ literal.
 # docker-compose.test.yml — canonical image pins live in tests/docker-compose.test.yml,
 # kept identical to the integration-tests.yml CI service containers (#500)
 services:
-  localstack:
-    image: localstack/localstack:2026.11.1
+  moto:
+    image: motoserver/moto:5.2.6
     ports:
       - "4566:4566"
     environment:
-      # Mandatory since 2026.03.0 — the container exits(55) without it.
-      # Supplied from the environment or the gitignored tests/.env locally,
-      # and from the LOCALSTACK_AUTH_TOKEN repository secret in CI.
-      - LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_AUTH_TOKEN:?get a free Hobby token at https://app.localstack.cloud}
-      - SERVICES=secretsmanager
-      - DEBUG=0
-    volumes:
-      - "/var/run/docker.sock:/var/run/docker.sock"
+      # moto serves on 5000 by default; 4566 keeps AWS_ENDPOINT_URL at http://localhost:4566.
+      - MOTO_PORT=4566
 ```
 
-**Health check.** Since 2026.10 the image no longer ships `curl` (it is purged
-after the Node.js download), so a `curl -f .../_localstack/health` probe exits
-127 on every attempt: the container never turns healthy,
-`make test-integration-up` fails, and CI dies at "Initialize containers". Both
-stacks probe with the image's `python3` instead, as LocalStack's own
-`HEALTHCHECK` does; `tests/docker-compose.test.yml` holds the command.
+**Health check.** Both stacks probe `http://localhost:4566/moto-api/` with the
+image's `python3`, the interpreter moto_server runs on;
+`tests/docker-compose.test.yml` holds the command, and
 `tests/unit/test_dev_stack_hygiene.py` keeps the two copies identical and checks
 that the probe fails on a non-2xx response.
 
-**Test Configuration:**
-
-```python
-@pytest.fixture(scope="session")
-def localstack_aws():
-    """Start LocalStack and return endpoint URL."""
-    # Use testcontainers-python or docker-compose
-    endpoint = "http://localhost:4566"
-    os.environ["AWS_ENDPOINT_URL"] = endpoint
-    os.environ["AWS_ACCESS_KEY_ID"] = "test"
-    os.environ["AWS_SECRET_ACCESS_KEY"] = "test"
-    os.environ["AWS_DEFAULT_REGION"] = "us-east-1"
-    yield endpoint
-```
+**Test Configuration:** the `aws_endpoint`, `aws_test_env` and
+`aws_secrets_client` fixtures in `tests/integration/conftest.py` point boto3 and
+the envdrift CLI at `http://localhost:4566` with the dummy credentials
+`test`/`test` in `us-east-1`, and skip when the server is not reachable.
 
 ### 2. HashiCorp Vault (Dev Mode Container)
 
@@ -635,7 +602,7 @@ tests/
 [tool.pytest.ini_options]
 markers = [
     "integration: Integration tests that download dotenvx/sops binaries.",
-    "aws: Tests requiring LocalStack (AWS Secrets Manager).",
+    "aws: Tests requiring the moto server (AWS Secrets Manager emulator).",
     "vault: Tests requiring HashiCorp Vault container.",
     "azure: Tests requiring Lowkey Vault (Azure Key Vault emulator).",
     "gcp: Tests requiring GCP credentials (skipped by default).",

@@ -180,7 +180,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "integration: Integration tests that download dotenvx/sops binaries.",
-    "aws: Tests requiring LocalStack (AWS Secrets Manager).",
+    "aws: Tests requiring the moto server (AWS Secrets Manager emulator).",
     "vault: Tests requiring HashiCorp Vault container.",
     "azure: Tests requiring Lowkey Vault (Azure Key Vault emulator).",
     "gcp: Tests requiring GCP credentials (skipped by default).",

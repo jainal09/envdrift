@@ -39,7 +39,7 @@ class TestPullDecryptWorkflow:
     @pytest.mark.aws
     def test_e2e_pull_decrypt_workflow(
         self,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_test_env: dict,
         aws_secrets_client,
         work_dir: Path,
@@ -49,12 +49,12 @@ class TestPullDecryptWorkflow:
         """Test full envdrift pull from vault → decrypt cycle.
 
         This test:
-        1. Creates a secret in LocalStack (simulating vault)
+        1. Creates a secret in the moto server (simulating vault)
         2. Creates a project with pyproject.toml config
         3. Runs `envdrift pull` to fetch keys from vault
         4. Verifies the .env.keys file was populated
         """
-        # Step 1: Create secret in LocalStack
+        # Step 1: Create secret in the moto server
         secret_name = "e2e-test/pull-decrypt-key"
         secret_value = "DOTENV_PRIVATE_KEY=ec1234567890abcdef"
 
@@ -131,7 +131,7 @@ class TestLockPushWorkflow:
     @pytest.mark.aws
     def test_e2e_lock_push_workflow(
         self,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_test_env: dict,
         work_dir: Path,
         integration_pythonpath: str,
@@ -197,7 +197,7 @@ class TestMonorepoMultiService:
     @pytest.mark.aws
     def test_e2e_monorepo_multi_service(
         self,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_test_env: dict,
         aws_secrets_client,
         work_dir: Path,
@@ -687,9 +687,9 @@ class TestContainerMarkerContract:
 
     ``cross-platform-integration.yml`` deselects container tests on macOS/Windows
     runners (no Docker there) with ``-m "integration and not aws and not vault and
-    not azure and not gcp"``. A LocalStack-consuming test without ``@pytest.mark.aws``
+    not azure and not gcp"``. An AWS-emulator test without ``@pytest.mark.aws``
     is *selected* by that expression and only escapes failure because the
-    ``localstack_endpoint`` fixture ``pytest.skip()``s when the port is closed.
+    ``aws_endpoint`` fixture ``pytest.skip()``s when the port is closed.
     This meta-test makes the marker — not fixture luck — the enforced contract.
     """
 
@@ -708,8 +708,8 @@ class TestContainerMarkerContract:
         )
         return selectors.pop()
 
-    def test_cross_platform_selector_excludes_localstack_e2e_tests(self) -> None:
-        """The Docker-less CI marker expression deselects the LocalStack e2e tests."""
+    def test_cross_platform_selector_excludes_aws_e2e_tests(self) -> None:
+        """The Docker-less CI marker expression deselects the AWS-emulator e2e tests."""
         module = Path(__file__).resolve()
         repo_root = module.parents[2]
         result = subprocess.run(
@@ -738,14 +738,14 @@ class TestContainerMarkerContract:
 
         # Derived from the real test functions (not string literals) so a rename
         # or move breaks this meta-test loudly instead of passing vacuously.
-        localstack_backed = [
+        aws_backed = [
             TestPullDecryptWorkflow.test_e2e_pull_decrypt_workflow.__name__,
             TestLockPushWorkflow.test_e2e_lock_push_workflow.__name__,
             TestMonorepoMultiService.test_e2e_monorepo_multi_service.__name__,
         ]
-        for name in localstack_backed:
+        for name in aws_backed:
             assert name not in result.stdout, (
-                f"{name} consumes LocalStack fixtures but is selected by the "
+                f"{name} consumes AWS-emulator fixtures but is selected by the "
                 f"Docker-less CI marker expression — it is missing "
                 f"@pytest.mark.aws (#453)\n{result.stdout}"
             )

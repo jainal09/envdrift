@@ -82,7 +82,7 @@ dotenvx-v2 regression that CI caught only because CI runs everything.
 ## 3. Testing & verification standards
 
 - **Real backends, not mocks of the thing under test.** Integration tests drive the
-  container stack (LocalStack / Vault / Lowkey-Vault via
+  container stack (moto / Vault / Lowkey-Vault via
   `tests/docker-compose.test.yml`), real binaries (`dotenvx`, `sops`, the scanners),
   or the real `envdrift` CLI as a subprocess. `monkeypatch`/`unittest.mock` is fine
   for env vars / cwd, not for faking the behavior you're testing.
