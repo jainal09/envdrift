@@ -24,7 +24,7 @@ from envdrift.encryption.base import EncryptionBackendError, EncryptionResult
 from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
 from envdrift.vault.base import SecretNotFoundError, SecretValue, VaultError
-from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
+from tests.helpers import DOTENVX_KEY_PAIRS, DotenvxStandIn, DummyEncryptionBackend
 
 runner = CliRunner()
 # A key dotenvx can use: lock checks the key held for an encrypted file (#938).
@@ -57,11 +57,12 @@ def _patch_engine(monkeypatch, sync_result: SyncResult) -> MagicMock:
 
 @pytest.fixture
 def no_git_hook(monkeypatch):
-    """ensure_git_hook_setup returns no errors."""
+    """ensure_git_hook_setup returns no errors; DotenvxStandIn handles held-key checks."""
     monkeypatch.setattr(
         "envdrift.integrations.hook_check.ensure_git_hook_setup",
         lambda **kwargs: [],
     )
+    DotenvxStandIn().install(monkeypatch)
 
 
 @pytest.fixture
@@ -1180,11 +1181,11 @@ class TestLockCanonicalEncryptionState:
         """>=90% ciphertext lines no longer bless a fresh plaintext secret."""
         backend = DummyEncryptionBackend()
         mock_resolve.return_value = (backend, EncryptionProvider.DOTENVX, None)
-        lines = ['DOTENV_PUBLIC_KEY_PRODUCTION="pub"']
+        lines = [f'DOTENV_PUBLIC_KEY_PRODUCTION="{DOTENVX_KEY_PAIRS[0][1]}"']
         lines += [f"SECRET_{i}=encrypted:cipher{i}" for i in range(1, 19)]
         lines += ["NEW_SECRET=plaintext-added-later"]
         (tmp_path / ".env.production").write_text("\n".join(lines) + "\n")
-        (tmp_path / ".env.keys").write_text("DOTENV_PRIVATE_KEY_PRODUCTION=k\n")
+        (tmp_path / ".env.keys").write_text(f"DOTENV_PRIVATE_KEY_PRODUCTION={HELD_KEY}\n")
         mapping = ServiceMapping(secret_name="s", folder_path=tmp_path, environment="production")
         loaded_config(_sync_config([mapping]))
 
@@ -1200,11 +1201,11 @@ class TestLockCanonicalEncryptionState:
         """lock --force re-encrypts the mixed file instead of skipping it."""
         backend = DummyEncryptionBackend()
         mock_resolve.return_value = (backend, EncryptionProvider.DOTENVX, None)
-        lines = ['DOTENV_PUBLIC_KEY_PRODUCTION="pub"']
+        lines = [f'DOTENV_PUBLIC_KEY_PRODUCTION="{DOTENVX_KEY_PAIRS[0][1]}"']
         lines += [f"SECRET_{i}=encrypted:cipher{i}" for i in range(1, 19)]
         lines += ["NEW_SECRET=plaintext-added-later"]
         (tmp_path / ".env.production").write_text("\n".join(lines) + "\n")
-        (tmp_path / ".env.keys").write_text("DOTENV_PRIVATE_KEY_PRODUCTION=k\n")
+        (tmp_path / ".env.keys").write_text(f"DOTENV_PRIVATE_KEY_PRODUCTION={HELD_KEY}\n")
         mapping = ServiceMapping(secret_name="s", folder_path=tmp_path, environment="production")
         loaded_config(_sync_config([mapping]))
 

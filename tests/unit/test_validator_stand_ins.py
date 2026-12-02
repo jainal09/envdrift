@@ -7,8 +7,13 @@ find one, and the ciphertext for the field's own checks (#1032, #1034, #1127).
 
 from __future__ import annotations
 
+import builtins
+import functools
 import re
-from typing import Annotated
+import sys
+import threading
+import typing
+from typing import Annotated, TypedDict
 
 import pytest
 from pydantic import (
@@ -423,3 +428,332 @@ class TestStandIns:
 
         assert result.valid is False
         assert "takes info" in result.type_errors["payload"], result.type_errors
+
+
+_SAVED_TYPE = type
+
+
+def _helper_asks_type(value: object) -> bool:
+    return type(value) in (str, bytes)
+
+
+def _helper_default_type(value: object, get_type=type) -> bool:
+    return get_type(value) is str
+
+
+def _typing_optional_probe(value: object) -> bool:
+    import typing
+
+    return isinstance(value, typing.Optional[str])  # noqa: UP045
+
+
+_PY311_TYPE_GAP = pytest.mark.xfail(
+    sys.version_info < (3, 12),
+    strict=False,
+    raises=AssertionError,
+    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1138)",
+)
+
+
+class TestStandInTypeChecks:
+    """``type()`` and ``typing.Union`` checks on encrypted stand-ins via ``sys.monitoring`` (#1126)."""
+
+    @_PY311_TYPE_GAP
+    @pytest.mark.parametrize(
+        "probe",
+        [
+            lambda v: type(v) == str,  # noqa: E721
+            _helper_asks_type,
+            _helper_default_type,
+            lambda v: _SAVED_TYPE(v) is str,
+            lambda v: __import__("functools").partial(type)(v) is str,
+            lambda v: __import__("functools").partial(type, v)() is str,
+            _typing_optional_probe,
+        ],
+        ids=[
+            "eq_str",
+            "helper_in_tuple",
+            "helper_default_type",
+            "saved_type_ref",
+            "functools_partial_type",
+            "functools_partial_bound_type",
+            "typing_optional",
+        ],
+    )
+    def test_type_probes_on_encrypted_stand_in_fail_closed(self, tmp_path, monkeypatch, probe):
+        """Direct, helper, default-arg, saved-ref, and ``typing.Optional`` probes fail closed."""
+
+        class Settings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if probe(self.API_KEY) and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("API_KEY=sk-live-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    @_PY311_TYPE_GAP
+    def test_after_validator_saved_type_fails_closed(self, tmp_path, monkeypatch):
+        """``Annotated[..., AfterValidator]`` saved ``type`` ref fails closed via monitoring."""
+        holder: list[object] = []
+
+        def check_port_with_saved_type(port: int) -> int:
+            if holder and _SAVED_TYPE(holder[0]) is str and port <= 0:
+                raise ValueError("PORT must be positive")
+            return port
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: Annotated[int, AfterValidator(check_port_with_saved_type)] = 8080
+
+            @model_validator(mode="after")
+            def capture_and_recheck(self):
+                holder.append(self.API_KEY)
+                check_port_with_saved_type(self.PORT)
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    @_PY311_TYPE_GAP
+    def test_type_probe_reached_only_during_none_recheck_fails_closed(self, tmp_path, monkeypatch):
+        """A ``type()`` read reached only when another encrypted field becomes ``None`` fails."""
+
+        class Settings(BaseSettings):
+            FALLBACK_KEY: str | None = None
+            PRIMARY_KEY: str = ""
+            PORT: int = 8080
+
+            @field_validator("FALLBACK_KEY", mode="before")
+            @classmethod
+            def blank_is_none(cls, value):
+                return None if value == "none" else value
+
+            @model_validator(mode="after")
+            def check_port_when_fallback_disabled(self):
+                if self.FALLBACK_KEY is not None:
+                    return self
+                if type(self.PRIMARY_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "FALLBACK_KEY", "PRIMARY_KEY", "PORT")
+        decrypted = tmp_path / ".env.decrypted"
+        decrypted.write_text("FALLBACK_KEY=none\nPRIMARY_KEY=live\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=decrypted)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"FALLBACK_KEY={_dotenvx_ciphertext(4)}\nPRIMARY_KEY={_dotenvx_ciphertext(4)}\nPORT=0\n"
+        )
+        result = _validate(env_file, Settings)
+
+        assert result.valid is False
+        assert MODEL_ERROR_KEY in result.type_errors
+
+    def test_builtins_type_metaclass_typeddict_and_overlapping_threads_stay_intact(
+        self, tmp_path, monkeypatch
+    ):
+        """``builtins.type`` is never swapped: metaclasses, ``TypedDict``, and threads work."""
+        real_type = builtins.type
+
+        class Meta(type):
+            def __new__(mcs, name, bases, ns):
+                return type.__new__(mcs, name, bases, ns)
+
+        barrier = threading.Barrier(2)
+        observations: list[tuple[bool, bool, bool, bool]] = []
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_runtime_type_invariants(self):
+                barrier.wait(timeout=5)
+
+                class Sub(metaclass=Meta):
+                    pass
+
+                class Payload(TypedDict):
+                    count: int
+
+                observations.append(
+                    (
+                        builtins.type is real_type,
+                        type(Sub) is Meta,
+                        typing.is_typeddict(Payload) and hasattr(Payload, "__required_keys__"),
+                        type(int) is type and type(self.PORT) is int,
+                    )
+                )
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(8)}\nPORT=8080\n")
+
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(_validate(env_file, Settings)))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert [r.valid for r in results] == [True, True]
+        assert len(observations) >= 2
+        assert all(obs == (True, True, True, True) for obs in observations)
+        assert builtins.type is real_type
+
+    @pytest.mark.parametrize(
+        "probe",
+        [
+            lambda value: next(map(type, (value,))),
+            lambda value: next(map(functools.partial(type), (value,))),
+            lambda value: type.__call__(type, value),
+        ],
+        ids=["map-type", "map-partial-type", "type-dunder-call"],
+    )
+    def test_indirect_type_call_probe_fails_closed(self, tmp_path, monkeypatch, probe):
+        """Calls that reach ``type`` indirectly are not seen by the guard (tracked in #1138).
+
+        ``map`` calls ``type`` from C, and ``type.__call__(type, value)`` passes ``type`` as
+        the first argument, so ``sys.monitoring`` never sees the stand-in. Only that known
+        gap, a valid verdict, is an expected failure. Any other verdict must carry the
+        diagnostic the direct ``type()`` probe gets, not just any model error.
+        """
+
+        class Settings(BaseSettings):
+            API_KEY: str = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if probe(self.API_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        _without_env(monkeypatch, "API_KEY", "PORT")
+        # The decrypted file: the probe sees a str, so the check runs and the app rejects
+        # PORT=0, and so does validate.
+        control = tmp_path / ".env.decrypted"
+        control.write_text("API_KEY=decrypted-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=str(control))
+        control_result = _validate(control, Settings)
+        assert "PORT must be positive" in control_result.type_errors[MODEL_ERROR_KEY]
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
+        result = _validate(env_file, Settings)
+
+        if result.valid:
+            pytest.xfail("an indirect call reaches type without a CALL event on the value (#1138)")
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
+
+    def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):
+        """If ``_start_type_monitoring`` raises, active count and thread depth reset cleanly."""
+        import envdrift.core.validator as validator_mod
+
+        real_type = builtins.type
+
+        def boom():
+            raise RuntimeError("monitoring boom")
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", boom)
+
+        with (
+            pytest.raises(RuntimeError, match="monitoring boom"),
+            validator_mod._guard_stand_in_type(True),
+        ):
+            pass
+
+        assert builtins.type is real_type
+        assert validator_mod._GUARD_ACTIVE_COUNT == 0
+        assert not validator_mod._is_guard_active()
+
+    @_PY311_TYPE_GAP
+    def test_exhausted_sys_monitoring_tool_ids_fail_closed(self, monkeypatch):
+        """On Python 3.12+, occupied ``sys.monitoring`` slots fail validation closed."""
+        import envdrift.core.validator as validator_mod
+
+        class GuardedSettings(BaseSettings):
+            API_KEY: str | None = ""
+            PORT: int = 8080
+
+            @model_validator(mode="after")
+            def check_port(self):
+                if type(self.API_KEY) is str and self.PORT <= 0:
+                    raise ValueError("PORT must be positive")
+                return self
+
+        monkeypatch.setattr(validator_mod, "_start_type_monitoring", lambda: None)
+        cipher = "encrypted:BD" + "1" * 34
+        env = EnvParser().parse_string(f'API_KEY="{cipher}"\nPORT=0\n')
+        schema = SchemaLoader().extract_metadata(GuardedSettings)
+        res = Validator().validate(env, schema, check_encryption=False)
+        assert res.valid is False
+        assert validator_mod.MODEL_ERROR_KEY in res.type_errors
+        assert "sys.monitoring" in res.type_errors[validator_mod.MODEL_ERROR_KEY]
+
+    @_PY311_TYPE_GAP
+    def test_validate_cli_rejects_type_check_on_encrypted_field(self, tmp_path, monkeypatch):
+        """``envdrift validate --ci`` exits non-zero when a validator checks ``type(API_KEY)``."""
+        from typer.testing import CliRunner
+
+        from envdrift.cli import app
+
+        schema_py = tmp_path / "settings_type_probe.py"
+        schema_py.write_text(
+            "from pydantic import model_validator\n"
+            "from pydantic_settings import BaseSettings\n\n"
+            "class Settings(BaseSettings):\n"
+            "    API_KEY: str | None = ''\n"
+            "    PORT: int = 8080\n\n"
+            "    @model_validator(mode='after')\n"
+            "    def check_port(self):\n"
+            "        if type(self.API_KEY) is str and self.PORT <= 0:\n"
+            "            raise ValueError('PORT must be positive')\n"
+            "        return self\n"
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"API_KEY={_dotenvx_ciphertext(10)}\nPORT=0\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        _without_env(monkeypatch, "API_KEY", "PORT")
+
+        res = CliRunner().invoke(
+            app,
+            [
+                "validate",
+                str(env_file),
+                "--schema",
+                "settings_type_probe:Settings",
+                "--no-check-encryption",
+                "--ci",
+            ],
+        )
+        assert res.exit_code != 0
+        normalized = " ".join(res.output.split())
+        assert "read the encrypted API_KEY" in normalized

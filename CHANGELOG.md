@@ -1,5 +1,29 @@
 # Changelog
 
+## [11.1.12](https://github.com/jainal09/envdrift/compare/v11.1.11...v11.1.12) (2026-12-02)
+
+
+### Bug Fixes
+
+* **diff:** compare env_parse_none_str values as None on bool | None fields ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **diff:** compare raw dotenv fallbacks as the text the app receives ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **encrypt:** ignore continuation lines after a colon in checks and key rewrites ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **encrypt:** name sops in the KEY: value warning under --backend sops ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **lock:** keep --check --sync-keys read-only ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **lock:** verify ciphertext values decrypt under the held key ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **schema:** honor env_prefix_target in validate, diff, and encrypt --check ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** apply no env prefix when env_prefix_target is None ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** count encrypted nested keys toward a mapping's length limits ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** fail closed on type() and typing.Union checks of stand-ins ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** fail closed when a settings class's own __init__ cannot take the file alone ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** fail encrypted nested keys a strict nested model does not declare ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** judge the file alone, independent of hash seed and process environment ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** keep checking a model when extra checks are off ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** match pydantic-settings env-source decoding, nesting, and aliases ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** pass a union of models whose one member fails only on ciphertext ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** preserve NoDecode and ForceDecode on generic PEP 695 aliases ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+* **validate:** read nested inputs, repeated keys and shared input keys like the app ([309c74f](https://github.com/jainal09/envdrift/commit/309c74fd2a02c74bba36eecf95539382540afd3d))
+
 ## [11.1.11](https://github.com/jainal09/envdrift/compare/v11.1.10...v11.1.11) (2026-12-01)
 
 

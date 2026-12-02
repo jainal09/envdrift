@@ -320,12 +320,31 @@ class TestEphemeralLeftoverKeysFile:
 class TestHeldKeyEncryptedFile:
     """A mapping whose keys file holds its key: an encrypted file must decrypt with that key."""
 
-    @pytest.mark.xfail(
-        strict=False,
-        reason="lock checks an encrypted file's public-key header against the held key, "
-        "not its values (see #1116)",
-    )
     def test_a_value_the_held_key_cannot_decrypt_is_an_error(
+        self, lock_project, tmp_path: Path
+    ) -> None:
+        held_key, sibling_key = _new_key(), _new_key()
+        svc = lock_project(_Vault({}))
+        env_file = svc / ".env.production"
+        env_file.write_text("OWN_TOKEN=plain\n", encoding="utf-8")
+        _encrypt_under(env_file, held_key)
+        (svc / ".env.keys").write_text(
+            f"{KEY_NAME}={held_key}\nDOTENV_PRIVATE_KEY_STAGING={sibling_key}\n",
+            encoding="utf-8",
+        )
+        value = _value_encrypted_under(tmp_path / "other", sibling_key, "API_TOKEN")
+        env_file.write_text(env_file.read_text(encoding="utf-8") + value + "\n", encoding="utf-8")
+        before = env_file.read_bytes()
+
+        result = runner.invoke(app, ["lock", "--force"])
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert f"{KEY_NAME} in" in out and "cannot decrypt every value in it" in out
+        assert "already encrypted)" not in out
+        assert env_file.read_bytes() == before
+
+    def test_a_partially_encrypted_file_with_an_undecryptable_value_is_an_error(
         self, lock_project, tmp_path: Path
     ) -> None:
         held_key = _new_key()
@@ -335,11 +354,17 @@ class TestHeldKeyEncryptedFile:
         _encrypt_under(env_file, held_key)
         (svc / ".env.keys").write_text(f"{KEY_NAME}={held_key}\n", encoding="utf-8")
         value = _value_encrypted_under(tmp_path / "other", _new_key(), "API_TOKEN")
-        env_file.write_text(env_file.read_text(encoding="utf-8") + value + "\n", encoding="utf-8")
+        env_file.write_text(
+            env_file.read_text(encoding="utf-8") + value + "\nLEFT=plain\n",
+            encoding="utf-8",
+        )
         before = env_file.read_bytes()
 
-        result = runner.invoke(app, ["lock", "--force"])
-
-        assert result.exit_code == 1, result.output
-        assert "already encrypted)" not in _flat(result.output)
-        assert env_file.read_bytes() == before
+        for args in (["lock", "--check"], ["lock", "--force"]):
+            result = runner.invoke(app, args)
+            out = _flat(result.output)
+            assert result.exit_code == 1, result.output
+            assert "cannot decrypt every value in it" in out
+            assert "already encrypted)" not in out
+            assert "+ " not in out
+            assert env_file.read_bytes() == before

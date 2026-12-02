@@ -1,7 +1,11 @@
 """Tests for EncryptionDetector."""
 
-from envdrift.core.encryption import EncryptionDetector
-from envdrift.core.parser import EnvParser
+import pytest
+from typer.testing import CliRunner
+
+from envdrift.cli import app
+from envdrift.core.encryption import EncryptionDetector, without_continuation_lines
+from envdrift.core.parser import EncryptionStatus, EnvParser
 
 
 def _sops_value(data: str) -> str:
@@ -463,3 +467,301 @@ NEW_FEATURE_FLAG=enabled
 
         assert detector.is_value_encrypted("ENC[AES256_GCM,data:abc]") is True
         assert detector.is_value_encrypted("plaintext") is False
+
+
+class TestSplitAndContinuationAssignments:
+    """Regression tests for dotenvx split/multiline assignments and SOPS continuation gating."""
+
+    @pytest.mark.parametrize(
+        ("content", "expected_name", "expected_value"),
+        [
+            (
+                "DB_PASSWORD=\n`start\nAPI_KEY=plain_secret\nend`\n",
+                "DB_PASSWORD",
+                "start\nAPI_KEY=plain_secret\nend",
+            ),
+            (
+                'DB_PASSWORD=\n"start\nAPI_KEY=plain_secret\nend"\n',
+                "DB_PASSWORD",
+                "start\nAPI_KEY=plain_secret\nend",
+            ),
+            (
+                "DB_PASSWORD=\n'start\nAPI_KEY=plain_secret\nend'\n",
+                "DB_PASSWORD",
+                "start\nAPI_KEY=plain_secret\nend",
+            ),
+            (
+                "DB_PASSWORD\n=plain_secret\n",
+                "DB_PASSWORD",
+                "plain_secret",
+            ),
+            (
+                "CONFIG=`" + "sk-" + "live-123456\nend`\n",
+                "CONFIG",
+                "sk-" + "live-123456\nend",
+            ),
+        ],
+    )
+    def test_without_continuation_lines_reconstructs_split_plaintext_secrets(
+        self, content: str, expected_name: str, expected_value: str
+    ):
+        """Split non-colon assignments keep their full dotenvx value and block commits."""
+        parser = EnvParser()
+        raw_env = parser.parse_string(content, lenient=True)
+        filtered = without_continuation_lines(raw_env, content)
+
+        assert "API_KEY" not in filtered.variables
+        var = filtered.variables[expected_name]
+        assert var.value == expected_value
+        assert var.encryption_status == EncryptionStatus.PLAINTEXT
+
+        detector = EncryptionDetector()
+        report = detector.analyze(filtered, include_overridden_assignments=True)
+        assert expected_name in report.plaintext_secrets
+        assert detector.should_block_commit(report) is True
+
+    def test_without_continuation_lines_handles_split_ciphertext_and_unquoted_next_line(self):
+        """Quoted/split-= ciphertexts classify as encrypted; unquoted next-line stays empty."""
+        parser = EnvParser()
+        detector = EncryptionDetector()
+        cipher = "encrypted:BD" + "1" * 32
+
+        for encrypted_content in (
+            f'DB_PASSWORD=\n"{cipher}"\n',
+            f"DB_PASSWORD=\n`{cipher}`\n",
+            f"DB_PASSWORD\n={cipher}\n",
+        ):
+            filtered = without_continuation_lines(
+                parser.parse_string(encrypted_content, lenient=True),
+                encrypted_content,
+            )
+            var = filtered.variables["DB_PASSWORD"]
+            assert var.value == cipher
+            assert var.encryption_status == EncryptionStatus.ENCRYPTED
+            assert var.encryption_backend == "dotenvx"
+            report = detector.analyze(filtered, include_overridden_assignments=True)
+            assert report.is_fully_encrypted is True
+            assert detector.should_block_commit(report) is False
+
+        cut_content = f"DB_PASSWORD\n={cipher}#plaintext_tail\n"
+        cut_filtered = without_continuation_lines(
+            parser.parse_string(cut_content, lenient=True),
+            cut_content,
+        )
+        assert cut_filtered.variables["DB_PASSWORD"].encryption_status == EncryptionStatus.PLAINTEXT
+
+        # Real dotenvx reads ``DB_PASSWORD=`` followed by an unquoted next line as ``""``.
+        for unquoted_next in ("DB_PASSWORD=\nplain_secret\n", f"DB_PASSWORD=\n{cipher}\n"):
+            filtered = without_continuation_lines(
+                parser.parse_string(unquoted_next, lenient=True),
+                unquoted_next,
+            )
+            var = filtered.variables["DB_PASSWORD"]
+            assert var.value == ""
+            assert var.encryption_status == EncryptionStatus.EMPTY
+            report = detector.analyze(filtered, include_overridden_assignments=True)
+            assert report.encrypted_vars == set()
+            assert report.empty_vars == {"DB_PASSWORD"}
+
+    def test_without_continuation_lines_reclassifies_shadowed_duplicates(self):
+        """Shadowed split assignments are reclassified in ``assignments`` when overridden."""
+        parser = EnvParser()
+        detector = EncryptionDetector()
+        cipher = "encrypted:BD" + "1" * 32
+
+        shadowed_plain = f'DB_PASSWORD=\n`plain_secret`\nDB_PASSWORD="{cipher}"\n'
+        filtered = without_continuation_lines(
+            parser.parse_string(shadowed_plain, lenient=True),
+            shadowed_plain,
+        )
+        assert filtered.variables["DB_PASSWORD"].encryption_status == EncryptionStatus.ENCRYPTED
+        assert filtered.assignments[0].value == "plain_secret"
+        assert filtered.assignments[0].encryption_status == EncryptionStatus.PLAINTEXT
+        report = detector.analyze(filtered, include_overridden_assignments=True)
+        assert "DB_PASSWORD" in report.plaintext_secrets
+        assert detector.should_block_commit(report) is True
+
+        shadowing_enc = f'DB_PASSWORD="plain_secret"\nDB_PASSWORD=\n"{cipher}"\n'
+        filtered_rev = without_continuation_lines(
+            parser.parse_string(shadowing_enc, lenient=True),
+            shadowing_enc,
+        )
+        assert filtered_rev.variables["DB_PASSWORD"].encryption_status == EncryptionStatus.ENCRYPTED
+        assert filtered_rev.assignments[0].encryption_status == EncryptionStatus.PLAINTEXT
+        assert detector.should_block_commit(
+            detector.analyze(filtered_rev, include_overridden_assignments=True)
+        )
+        assert not detector.should_block_commit(
+            detector.analyze(filtered_rev, include_overridden_assignments=False)
+        )
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "DB_PASSWORD=\n`start\nAPI_KEY=plain_secret\nend`\n",
+            'DB_PASSWORD=\n"start\nAPI_KEY=plain_secret\nend"\n',
+            "DB_PASSWORD\n=plain_secret\n",
+        ],
+    )
+    def test_cli_encrypt_check_blocks_split_plaintext_secret(
+        self, tmp_path, monkeypatch, content: str
+    ):
+        """CLI ``encrypt --check`` exits 1 on split non-colon plaintext secrets."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text(content, encoding="utf-8")
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        assert "DB_PASSWORD" in normalized
+
+    def test_cli_encrypt_check_accepts_split_ciphertext_and_handles_unquoted_line(
+        self, tmp_path, monkeypatch
+    ):
+        """CLI ``encrypt --check`` accepts quoted/split-= ciphertext on the next line."""
+        monkeypatch.chdir(tmp_path)
+        cipher = "encrypted:BD" + "1" * 32
+        runner = CliRunner()
+
+        for content in (f'DB_PASSWORD=\n"{cipher}"\n', f"DB_PASSWORD\n={cipher}\n"):
+            env_file = tmp_path / ".env"
+            env_file.write_text(content, encoding="utf-8")
+            result = runner.invoke(app, ["encrypt", "--check", str(env_file)])
+            assert result.exit_code == 0, " ".join(result.output.split())
+
+        # Unquoted next-line values are read as empty by dotenvx, not as ciphertext.
+        for content in ("DB_PASSWORD=\nplain_secret\n", f"DB_PASSWORD=\n{cipher}\n"):
+            env_file = tmp_path / ".env"
+            env_file.write_text(content, encoding="utf-8")
+            filtered = without_continuation_lines(
+                EnvParser().parse_string(content, lenient=True), content
+            )
+            report = EncryptionDetector().analyze(filtered)
+            assert report.encrypted_vars == set()
+            assert report.empty_vars == {"DB_PASSWORD"}
+            result = runner.invoke(app, ["encrypt", "--check", str(env_file)])
+            assert result.exit_code == 0, " ".join(result.output.split())
+
+    def test_cli_encrypt_check_blocks_multiline_value_starting_with_ciphertext(
+        self, tmp_path, monkeypatch
+    ):
+        """A multiline value that merely starts with ``encrypted:`` is plaintext, not ciphertext."""
+        monkeypatch.chdir(tmp_path)
+        cipher = "encrypted:BD" + "1" * 40
+        runner = CliRunner()
+
+        for content in (
+            f"API_TOKEN=`{cipher}\nDB_PASSWORD=hunter2`\n",
+            f"API_TOKEN=`{cipher}\nplain_tail`\n",
+            f'API_TOKEN="{cipher}\nplain_tail"\n',
+        ):
+            env_file = tmp_path / ".env"
+            env_file.write_text(content, encoding="utf-8")
+            filtered = without_continuation_lines(
+                EnvParser().parse_string(content, lenient=True), content
+            )
+            report = EncryptionDetector().analyze(filtered)
+            assert report.encrypted_vars == set()
+            assert "API_TOKEN" in report.plaintext_vars
+            result = runner.invoke(app, ["encrypt", "--check", str(env_file)])
+            assert result.exit_code == 1, " ".join(result.output.split())
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["NOTE:", "DB_PASSWORD:"],
+    )
+    def test_cli_encrypt_check_sops_does_not_apply_dotenvx_colon_continuations(
+        self, tmp_path, monkeypatch, prefix: str
+    ):
+        """``encrypt --check --backend sops`` flags both ``KEY=value`` after ``KEY:`` and ``KEY: value``."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{prefix}\nAPI_KEY=plain_secret\n", encoding="utf-8")
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", "--backend", "sops", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        assert "API_KEY" in normalized
+
+    def test_cli_encrypt_check_sops_blocks_colon_secrets(self, tmp_path, monkeypatch):
+        """``encrypt --check --backend sops`` still flags ``KEY: value`` plaintext secrets."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        secret_key = "sk_live_" + "abcdef123456"
+        env_file.write_text(
+            f"OTHER=1\nAPI_KEY: {secret_key}\nDB_PASSWORD: hunter2\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", "--backend", "sops", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        assert "API_KEY" in normalized
+        assert "DB_PASSWORD" in normalized
+
+    def test_cli_encrypt_check_sops_colon_warning_names_sops(self, tmp_path, monkeypatch):
+        """The ``KEY: value`` warning says what sops does with the line, not dotenvx."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text("OTHER=1\nDB_PASSWORD: hunter2#note\n", encoding="utf-8")
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", "--backend", "sops", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        # sops refuses the whole file ("invalid dotenv input line") and keeps a `#` in a
+        # value, so neither dotenvx's behaviour nor its `#` advice applies.
+        assert "sops rejects" in normalized
+        assert "dotenvx" not in normalized
+        assert "in quotes" not in normalized
+
+    @pytest.mark.parametrize(
+        ("content", "owner_name", "secret_name"),
+        [
+            ("DATABASE:\nDB_PASSWORD=hunter2\n", "DATABASE", "DB_PASSWORD"),
+            ("NOTE=\n`start\nAPI_KEY=plain_secret\nend`\n", "NOTE", "API_KEY"),
+        ],
+        ids=["colon-continuation-secret", "multiline-backtick-continuation-secret"],
+    )
+    def test_dropped_continuation_binding_keeps_counts_clean_but_blocks_plaintext_secret(
+        self, tmp_path, monkeypatch, content: str, owner_name: str, secret_name: str
+    ):
+        """Dropped continuation bindings stay out of counts while blocking ``encrypt --check``."""
+        monkeypatch.chdir(tmp_path)
+        parser = EnvParser()
+        detector = EncryptionDetector()
+
+        filtered = without_continuation_lines(parser.parse_string(content, lenient=True), content)
+        report = detector.analyze(filtered)
+        detector.add_colon_assignments(report, content)
+
+        assert report.total_vars == 1
+        assert report.plaintext_vars == {owner_name}
+        assert secret_name in report.plaintext_secrets
+        assert detector.should_block_commit(report) is True
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(content, encoding="utf-8")
+        cli_res = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+        normalized = " ".join(cli_res.output.split())
+        assert cli_res.exit_code == 1
+        assert secret_name in normalized
+
+    def test_continuation_secret_respects_include_overridden_assignments(self):
+        """Overridden continuation secret is skipped unless ``include_overridden_assignments=True``."""
+        cipher = "encrypted:BD" + "1" * 34
+        content = f"NOTE:\nAPI_KEY=plain_secret\nAPI_KEY={cipher}\n"
+        filtered = without_continuation_lines(
+            EnvParser().parse_string(content, lenient=True), content
+        )
+        detector = EncryptionDetector()
+
+        default_report = detector.analyze(filtered, include_overridden_assignments=False)
+        assert "API_KEY" not in default_report.plaintext_secrets
+
+        all_report = detector.analyze(filtered, include_overridden_assignments=True)
+        assert "API_KEY" in all_report.plaintext_secrets

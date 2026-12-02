@@ -25,19 +25,86 @@ Type validation mirrors what the real app does at startup:
   pydantic-settings actually passes through, so an empty `int`/`float`/`bool`
   field fails like the real app (unless the schema sets `env_ignore_empty=True`,
   in which case the value counts as unset).
-- `SettingsConfigDict(env_prefix="MYAPP_")` is applied to plain field names, so
-  `api_key` binds to `MYAPP_API_KEY` under the default case-insensitive matching.
-  Explicit field aliases and validation aliases bypass the prefix, including every
-  candidate in `AliasChoices`. If several choices are present, the first declared
-  choice supplies the value; every choice is still recognized as a schema variable
-  and, for sensitive fields, as sensitive. `case_sensitive=True` requires each
-  binding's casing to match exactly.
+- `SettingsConfigDict(env_prefix="MYAPP_")` is applied according to `env_prefix_target`
+  (`"variable"` by default, `"alias"`, or `"all"`). With `"variable"`, plain field names
+  take the prefix (`api_key` binds to `MYAPP_API_KEY` under the default case-insensitive
+  matching) while explicit field aliases and validation aliases bypass it, including every
+  candidate in `AliasChoices`. With `"alias"`, aliases take the prefix (`MYAPP_TOK` for
+  `alias="TOK"`) while plain field names stay unprefixed; with `"all"`, both take it. If
+  several choices are present, the first declared choice supplies the value; every choice
+  is still recognized as a schema variable and, for sensitive fields, as sensitive.
+  `case_sensitive=True` requires each binding's casing to match exactly. Under
+  `env_prefix_target="alias"` when `extra` is not `"forbid"`, `DotEnvSettingsSource` also
+  passes unconsumed prefixed variables through with `env_prefix` stripped (`MYAPP_PORT`
+  for `port`). `populate_by_name=True` and `validate_by_name=True` also accept the field's
+  own name alongside an alias, and `validate_by_alias=False` binds only the field's name.
+  Undeclared empty variables (`LEGACY_FLAG=`) are ignored as extras even under
+  `extra="forbid"`, matching `DotEnvSettingsSource`.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
-  while `TAGS=["a","b","c"]` passes.
+  while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
+  `SettingsConfigDict(enable_decoding=False)` are respected so custom `mode="before"`
+  validators receive raw strings when decoding is disabled.
+- `SettingsConfigDict(env_nested_delimiter="__")` (and `env_nested_max_split`) explodes
+  nested variables (`DATABASE__URL`, `DATABASE__POOL_SIZE`) into complex fields, satisfying
+  required nested models without flagging the exploded names as extra variables and
+  validating nested field types and constraints. An encrypted nested key still counts as a
+  key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
+  declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
+  `dict[int, str]`), and a mapping's `max_length` and `min_length` count it as the
+  mapping's key type reads it under its model's config (`"1"` and `"+1"` are one `int`
+  key; with `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model
+  gives under `nested_model_default_partial_update`. Under a union, one member must take
+  the whole mapping at once: every key name, plain or encrypted, the plain values beside
+  them, and the member's own length limits (a model takes a key it declares, or any key
+  unless it forbids extras). The union's own limits count the keys by the member it picks:
+  with `union_mode="left_to_right"` its first that takes them; otherwise, for values read
+  exactly (`str`, a `Literal`), the member that reads the keys and plain values most exactly
+  (`dict[str, str]` in `dict[int, str] | dict[str, str]`, which keeps `"1"` and `"+1"`
+  apart, unless a plain value is coerced), and for coerced values (a number, an enum) its
+  first. Limits and `union_mode` hold as pydantic sets them, from its own markers (`MinLen`,
+  `MaxLen`, `Len`, `Field`; an app's own marker sets none): on a mapping the last limit
+  does (an alias's own come before the ones around it), on a union each of the field's
+  limits does, and the last `union_mode` holds. A member's own `too_short` error is judged
+  by that member's keys, under its `Tag` if it has one. When the
+  encrypted values decide the pick, the file passes if every count the union may read
+  passes and fails if every one fails; when some pass and some do not, or a member
+  validate does not read (`Any`, a model) may take the keys, validation fails because it
+  cannot check the length. A key validator that raises fails the file. Validate asks it
+  about a rejected key once; it can ask again about the keys of a member's mapping that it
+  checks as a whole. A nested input the model never reads is not checked. The field, or a
+  parent within it, may
+  be set directly to a value that is not a mapping (`DATABASE=null`,
+  `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it
+  may assign its parent whole (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not
+  `env_parse_none_str`, which the source writes only over a missing or empty parent), or
+  assign the same key again through another of the field's aliases (`LEGACY__HOST` after
+  `PRIMARY__HOST`). Or a
+  field declared later writes the same input key: the model then reads that later field's
+  value, so the earlier field's nested input is not checked.
+- `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
+  before validation, so non-nullable fields reject that literal and nullable fields accept
+  it.
 - Integer parsing is ASCII-only, matching Pydantic (fullwidth digits are rejected).
 - Model-level `SettingsConfigDict(str_min_length=..., str_max_length=...)` limits
   are enforced even when string fields have no individual `Field` constraints.
+- The model's own checks judge the file alone: envdrift builds the model from the file's
+  values as its one settings source, not from the process environment or the model's own
+  `env_file`. A settings class whose own `__init__` has a fixed signature (no `**kwargs`) can
+  take the values only as init kwargs, which also read the process environment and the
+  model's own `env_file`, and one that takes `**kwargs` without passing them on to
+  `BaseSettings.__init__` reads those instead of the file. One that adds a settings source
+  of its own to the ones it is passed, such as an `EnvSettingsSource`, also gets that
+  source's values beside the file's, and one that runs the sources it is passed a second
+  time may have built the model from others. When such a class has checks to run,
+  validation fails and says its validators could not judge the file. One that runs them
+  once and then builds the model from fresh sources is not caught yet, so its checks can
+  follow the shell ([#1146](https://github.com/jainal09/envdrift/issues/1146)). A field
+  whose type is itself a settings class (a `BaseSettings` subclass, not a `BaseModel`) is
+  built by that class's own `__init__`, which reads the process environment and its own
+  `env_file` too, so the checks on it can follow the shell
+  ([#1145](https://github.com/jainal09/envdrift/issues/1145)). Declare nested models as
+  `BaseModel`s to have them judged on the file alone.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
   checked against its field's constraints, since its plaintext is unknown. Nor is the
@@ -83,11 +150,15 @@ Type validation mirrors what the real app does at startup:
   empty `API_KEY=` too, and `str_strip_whitespace` makes `""` of a value of spaces. So a
   model that requires `API_KEY` to be true fails `validate` while the key is encrypted:
   validate the decrypted file to check it. A value's type is a read too:
-  `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read `API_KEY`.
-  `type(API_KEY) is str` asks the value nothing, so envdrift cannot catch it: the check sees
-  the stand-in, which is no `str`, and goes the way it would for a value that is not text, as
-  `isinstance(API_KEY, typing.Optional[str])` does on Python 3.11
-  ([#1126](https://github.com/jainal09/envdrift/issues/1126)).
+  `isinstance(API_KEY, str)` and `case str():` fail validation, saying they read
+  `API_KEY`, and on Python 3.12 and later `type(API_KEY)`, `functools.partial(type)(API_KEY)`,
+  and `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; on Python
+  3.11, which has no `sys.monitoring`, those `type(...)` and `typing.Optional` checks are
+  undetected, as are calls that reach `type` indirectly, such as `map(type, ...)`,
+  `map(functools.partial(type), ...)` and `type.__call__(type, API_KEY)`,
+  on all Python versions — both tracked in [#1138](https://github.com/jainal09/envdrift/issues/1138); if
+  all six `sys.monitoring` tool IDs are already occupied on Python 3.12+, `validate` fails
+  closed). Calling `type()` on plaintext fields or unrelated classes continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
   `payload`, all get the value of the field declared last, as pydantic-settings gives them.
   A plaintext value there is checked against every one of those fields, by the validators of
@@ -265,8 +336,9 @@ DATABASE_URL=
 
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
-`env_prefix="MYAPP_"`, and the alias for an aliased field (the first choice of an
-`AliasChoices` that a plain value binds and a `.env` file can hold).
+`env_prefix="MYAPP_"`, and the alias for an aliased field (prefixed when
+`env_prefix_target` is `"alias"` or `"all"`, using the first choice of an `AliasChoices`
+that a plain value binds and a `.env` file can hold).
 
 An `AliasPath` with more than one component, such as `AliasPath("PAYLOAD", "token")`,
 reads its field from inside the JSON value of `PAYLOAD` (`PAYLOAD={"token": "..."}`), and

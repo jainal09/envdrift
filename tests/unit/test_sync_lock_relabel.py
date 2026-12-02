@@ -228,3 +228,150 @@ def test_a_failed_relabel_puts_back_the_files_symlinks_point_to(
     assert env_link.is_symlink()
     assert keys_link.is_symlink(), "the put-back replaced the keys file's link"
     assert {path: path.read_bytes() for path in before} == before
+
+
+def _build_relabel_lock_fixture(tmp_path: Path):
+    """Build a minimal ``_LockFile`` and ``LockRequest`` for relabel helper tests."""
+    from types import SimpleNamespace
+
+    from envdrift.cli_commands.sync_lock_helpers import LockRequest, _LockFile
+
+    env_file = tmp_path / ".env.production"
+    keys_file = tmp_path / ".env.keys"
+    env_file.write_text("A=encrypted:x\n", encoding="utf-8")
+    keys_file.write_text(f"DOTENV_PRIVATE_KEY={K1}\n", encoding="utf-8")
+    request = LockRequest(
+        config_file=None,
+        provider=None,
+        vault_url=None,
+        region=None,
+        project_id=None,
+        force=False,
+        profile=None,
+        verify_vault=False,
+        sync_keys=False,
+        check_only=False,
+        all_files=False,
+    )
+    lock_file = _LockFile(
+        mapping=SimpleNamespace(),  # type: ignore[arg-type]
+        env_file=env_file,
+        keys_file=keys_file,
+        environment="production",
+    )
+    return request, lock_file
+
+
+@pytest.mark.parametrize(
+    ("action", "message", "expect_warning"),
+    [
+        ("none", "", False),
+        ("no_key", "keys file has no matching key", True),
+    ],
+)
+def test_maybe_relabel_mismatched_key_returns_false_on_concurrent_non_relabel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    message: str,
+    expect_warning: bool,
+):
+    """Concurrent ``"none"``/``"no_key"`` returns ``False`` so mismatch checking runs."""
+    from types import SimpleNamespace
+
+    import envdrift.cli_commands.sync_lock_helpers as helpers_mod
+    from envdrift.cli_commands.sync_lock_helpers import (
+        _handle_dotenvx_relabel,
+        _LockEncryptContext,
+        _LockState,
+    )
+    from envdrift.cli_commands.sync_lock_relabel import RelabelOutcome
+    from envdrift.encryption import EncryptionProvider
+
+    monkeypatch.setattr(helpers_mod, "_key_cannot_decrypt", lambda *_a, **_kw: None)
+    request, lock_file = _build_relabel_lock_fixture(tmp_path)
+    calls = 0
+
+    def fake_non_relabel(_env: Path, _keys: Path, _expected: str, *, apply: bool) -> RelabelOutcome:
+        nonlocal calls
+        calls += 1
+        if not apply:
+            return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
+        return RelabelOutcome(action, message=message)  # type: ignore[arg-type]
+
+    ctx = _LockEncryptContext(
+        request=request,
+        command=SimpleNamespace(),  # type: ignore[arg-type]
+        encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
+        sops_kwargs={},
+        partial_clear=set(),
+        partial_combined=set(),
+        runtime=SimpleNamespace(relabel_key=fake_non_relabel),  # type: ignore[arg-type]
+    )
+    state = _LockState()
+    assert _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", ctx, state) is False
+    assert calls == 2
+    assert state.relabeled == 0
+    assert state.errors == []
+    assert any("keys file has no matching key" in w for w in state.warnings) is expect_warning
+
+
+def test_maybe_relabel_mismatched_key_fails_closed_on_concurrent_key_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Concurrent key-value swap during relabel fails closed instead of normalizing."""
+    from types import SimpleNamespace
+
+    import envdrift.cli_commands.sync_lock_helpers as helpers_mod
+    from envdrift.cli_commands.sync_lock_helpers import (
+        _handle_dotenvx_relabel,
+        _LockEncryptContext,
+        _LockState,
+    )
+    from envdrift.cli_commands.sync_lock_relabel import RelabelOutcome
+    from envdrift.encryption import EncryptionProvider
+
+    monkeypatch.setattr(helpers_mod, "_key_cannot_decrypt", lambda *_a, **_kw: None)
+    request, lock_file = _build_relabel_lock_fixture(tmp_path)
+
+    def fake_swapped(_env: Path, _keys: Path, _expected: str, *, apply: bool) -> RelabelOutcome:
+        if not apply:
+            return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K1)
+        return RelabelOutcome("relabeled", old_name="DOTENV_PRIVATE_KEY", key_value=K2)
+
+    ctx = _LockEncryptContext(
+        request=request,
+        command=SimpleNamespace(),  # type: ignore[arg-type]
+        encryption=SimpleNamespace(provider=EncryptionProvider.DOTENVX),  # type: ignore[arg-type]
+        sops_kwargs={},
+        partial_clear=set(),
+        partial_combined=set(),
+        runtime=SimpleNamespace(relabel_key=fake_swapped),  # type: ignore[arg-type]
+    )
+    state = _LockState()
+    assert _handle_dotenvx_relabel(lock_file, "A=encrypted:x\n", ctx, state) is True
+    assert state.relabeled == 0
+    assert any("key file changed during relabel" in err for err in state.errors)
+
+
+def test_key_cannot_decrypt_treats_chained_timeout_expired_as_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``subprocess.TimeoutExpired`` chained into ``DotenvxError`` reports timeout, not bad key."""
+    import subprocess
+
+    from envdrift.cli_commands.sync_lock_helpers import _key_cannot_decrypt, _LockState
+    from envdrift.integrations.dotenvx import DotenvxError, DotenvxWrapper
+
+    _, lock_file = _build_relabel_lock_fixture(tmp_path)
+
+    def raise_timeout_expired(*_a, **_kw):
+        err = DotenvxError("dotenvx check aborted")
+        err.__cause__ = subprocess.TimeoutExpired(cmd=["dotenvx"], timeout=5)
+        raise err
+
+    monkeypatch.setattr(DotenvxWrapper, "check_decryption", raise_timeout_expired)
+    state = _LockState()
+    assert _key_cannot_decrypt(lock_file, K1, "A=encrypted:x\n", state) is True
+    assert any("could not check that" in err for err in state.errors)
+    assert not any("Replace each value" in err for err in state.errors)

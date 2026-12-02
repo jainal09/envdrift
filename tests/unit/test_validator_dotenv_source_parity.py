@@ -1,0 +1,1881 @@
+"""validate reads the file the way the app's dotenv source does (#1129 review).
+
+Three false passes: a fallback fed a field a nested input another field consumes, a
+repeated key was ordered by its last line instead of its first, and two fields that
+write one input key were written in the wrong order.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, Literal, NamedTuple, TypeVar, Union
+
+import pytest
+from annotated_types import Len, MaxLen, MinLen
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    Json,
+    Tag,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic._internal._fields import PydanticMetadata
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+from typing_extensions import TypeAliasType
+
+from envdrift.core.diff import DiffEngine
+from envdrift.core.parser import EnvParser
+from envdrift.core.schema import SchemaLoader
+from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
+from tests.validator_helpers import _dotenvx_ciphertext, _without_env
+
+
+def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> bool:
+    """Whether the app starts on ``text``; only its own startup errors count as a refusal."""
+    env_file = tmp_path / ".env.app"
+    env_file.write_text(text, encoding="utf-8")
+    try:
+        settings_cls(_env_file=str(env_file))
+    except (ValidationError, SettingsError):
+        return False
+    return True
+
+
+def _validate(settings_cls: type[BaseSettings], text: str) -> ValidationResult:
+    """Validate ``text`` parsed as ``envdrift validate`` parses a file: keys like ``DB__+1`` too."""
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    env = EnvParser().parse_string(text, lenient=True)
+    return Validator().validate(env, schema, check_encryption=False)
+
+
+class _NestedFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int]
+    port: int = Field(alias="db__port")
+
+
+class _NoDelimiterFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
+    db: dict[str, int] = {}
+    port: int = Field(alias="db__port")
+
+
+class _UpperDelimiterSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="_X_", extra="ignore")
+    db: dict[str, int] = {}
+    port: int = Field(alias="db_x_port")
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # The names are folded but not the delimiter, so ``app_db_x_port`` is not nested
+        # under ``_X_``: the prefix-stripped fallback feeds ``port``.
+        (_UpperDelimiterSettings, "APP_DB_X_PORT=42\n", True),
+        # ``db`` consumes APP_DB__PORT, so nothing feeds ``port``.
+        (_NestedFallbackSettings, "APP_DB__PORT=42\n", False),
+        (_NestedFallbackSettings, "APP_DB__PORT=42\ndb__port=42\n", True),
+        # Without a delimiter ``db`` claims no prefixed name: the prefix-stripped
+        # fallback ``db__port`` feeds ``port``.
+        (_NoDelimiterFallbackSettings, "APP_DB__PORT=42\n", True),
+    ],
+)
+def test_nested_input_of_a_complex_field_feeds_no_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    _without_env(
+        monkeypatch, "APP_DB", "APP_DB__PORT", "DB__PORT", "DB", "APP_DB_X_PORT", "DB_X_PORT"
+    )
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, (result.missing_required, result.type_errors)
+
+
+class _Opts(BaseModel):
+    host: str
+    port: int
+
+
+class _Parent(BaseModel):
+    options: _Opts
+
+
+class _NestedOrderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _Parent
+
+
+_PARENT_JSON = '{"host":"h","port":5432}'
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected_valid"),
+    [
+        # python-dotenv keeps a repeated key at its first line, with its last value:
+        # the parent comes first, so PORT=bad is applied over it.
+        (["DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}"], False),
+        # PORT=bad comes first, so the parent replaces it.
+        (["DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad"], True),
+        (["DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}"], True),
+        (["DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad"], False),
+    ],
+)
+def test_repeated_key_takes_the_place_of_its_first_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lines: list[str], expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "DB", "DB__OPTIONS", "DB__OPTIONS__PORT")
+    cipher = _dotenvx_ciphertext(24)
+    encrypted = "\n".join(lines).format(parent=cipher) + "\n"
+    decrypted = "\n".join(lines).format(parent=_PARENT_JSON) + "\n"
+
+    assert _app_loads(_NestedOrderSettings, tmp_path, decrypted) is expected_valid
+    result = _validate(_NestedOrderSettings, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+
+
+def _no_zero_port(value: dict[str, int]) -> dict[str, int]:
+    if value.get("port") == 0:
+        raise ValueError("port 0 rejected")
+    return value
+
+
+class _NestedFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    db: dict[str, int]
+    other: dict[str, int] = Field(alias="db")
+
+    _check_db = field_validator("db")(_no_zero_port)
+
+
+class _NestedLastSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    other: dict[str, int] = Field(alias="db")
+    db: dict[str, int]
+
+    _check_db = field_validator("db")(_no_zero_port)
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # Both fields write the input key ``db``; the field declared last writes last.
+        (_NestedFirstSettings, 'APP_DB__PORT=1\nDB={"port":0}\n', False),
+        (_NestedFirstSettings, 'APP_DB__PORT=1\nDB={"port":2}\n', True),
+        (_NestedFirstSettings, 'APP_DB__PORT=0\nDB={"port":2}\n', True),
+        (_NestedLastSettings, 'APP_DB__PORT=0\nDB={"port":1}\n', False),
+        (_NestedLastSettings, 'APP_DB__PORT=1\nDB={"port":0}\n', True),
+        # A later field whose JSON is null writes nothing, so the earlier write stands.
+        (_NestedFirstSettings, "APP_DB__PORT=1\nDB=null\nDB__PORT=2\n", True),
+        (_NestedFirstSettings, "APP_DB__PORT=0\nDB=null\n", False),
+    ],
+)
+def test_fields_writing_one_input_key_write_in_declaration_order(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "APP_DB", "APP_DB__PORT", "DB", "DB__PORT")
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, result.type_errors
+
+
+class _Pg(BaseModel):
+    kind: Literal["pg"] = "pg"
+    password: str
+
+
+class _My(BaseModel):
+    kind: Literal["my"] = "my"
+    password: str
+    host: str = "h"
+
+
+class _UnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    database: _Pg | _My
+
+
+class _TaggedUnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    database: Annotated[_Pg | _My, Field(discriminator="kind")]
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines", "expected_valid"),
+    [
+        # pydantic puts the member's tag after the field in each error's location; the
+        # union passes when one member does, here with the decrypted password.
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}"], True),
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}", "DATABASE__HOST=x"], True),
+        (_UnionSettings, ["DATABASE__PASSWORD={secret}", "DATABASE__KIND=oracle"], False),
+        (_TaggedUnionSettings, ["DATABASE__KIND=my", "DATABASE__PASSWORD={secret}"], True),
+        (_TaggedUnionSettings, ["DATABASE__KIND=oracle", "DATABASE__PASSWORD={secret}"], False),
+    ],
+)
+def test_union_of_models_with_an_encrypted_leaf_is_judged_by_its_members(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: list[str],
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "DATABASE", "DATABASE__PASSWORD", "DATABASE__HOST", "DATABASE__KIND")
+    encrypted = "\n".join(lines).format(secret=_dotenvx_ciphertext(12)) + "\n"
+    decrypted = "\n".join(lines).format(secret="pw-plain") + "\n"
+
+    assert _app_loads(settings_cls, tmp_path, decrypted) is expected_valid
+    result = _validate(settings_cls, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+    if expected_valid is False:
+        # Both members reject ``kind``; the encrypted password is not the reason.
+        assert "kind" in result.type_errors["database"], result.type_errors
+        assert "password" not in result.type_errors["database"]
+
+
+class _NoPrefixTargetSettings(BaseSettings):
+    # The typed dict allows only the three targets; pydantic-settings accepts None at runtime.
+    model_config = SettingsConfigDict(
+        env_prefix="APP_",
+        env_prefix_target=None,  # pyrefly: ignore[bad-argument-type]
+    )
+    port: int = Field(default=1, ge=1)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_valid"),
+    [
+        # An explicit None names no target: no name gets the prefix, and APP_PORT is extra.
+        ("PORT=5\n", True),
+        ("APP_PORT=5\n", False),
+        ("PORT=0\n", False),
+    ],
+)
+def test_env_prefix_target_none_applies_no_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str, expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "PORT", "APP_PORT")
+
+    assert _app_loads(_NoPrefixTargetSettings, tmp_path, text) is expected_valid
+    result = _validate(_NoPrefixTargetSettings, text)
+    assert result.valid is expected_valid, (result.extra_vars, result.type_errors)
+
+
+_T = TypeVar("_T")
+# A generic alias whose Annotated metadata is unhashable: substituting ``_T`` must not hash
+# the whole node, or the field keeps ``_T`` and stops being complex (#1129 review).
+_Labeled = TypeAliasType("_Labeled", Annotated[_T, {"label": "example"}], type_params=(_T,))
+
+
+class _LabeledSettings(BaseSettings):
+    tags: _Labeled[list[str]] = []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_valid"),
+    [('TAGS=["a","b"]\n', True), ("TAGS=a,b\n", False)],
+)
+def test_generic_alias_with_unhashable_metadata_keeps_its_type_argument(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str, expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "TAGS")
+
+    assert _app_loads(_LabeledSettings, tmp_path, text) is expected_valid
+    result = _validate(_LabeledSettings, text)
+    assert result.valid is expected_valid, result.type_errors
+
+
+class _ExtraBlocksChecksSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="forbid")
+    tok: int = Field(validation_alias=AliasChoices("TOK", "old"))
+
+    @model_validator(mode="after")
+    def _tok_not_zero(self) -> _ExtraBlocksChecksSettings:
+        if self.tok == 0:
+            raise ValueError("tok must not be 0")
+        return self
+
+
+def test_ignored_extra_does_not_skip_the_models_other_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``check_extra=False``, the unused ``old`` is not fed to the model.
+
+    Fed under ``extra="forbid"``, it failed the model before its after-validator ran, the
+    extra error was then ignored, and ``APP_TOK=0`` passed.
+    """
+    _without_env(monkeypatch, "APP_TOK", "TOK", "OLD")
+    schema = SchemaLoader().extract_metadata(_ExtraBlocksChecksSettings)
+    env = EnvParser().parse_string("APP_TOK=0\nold=1\n")
+
+    ignoring = Validator().validate(env, schema, check_encryption=False, check_extra=False)
+    checking = Validator().validate(env, schema, check_encryption=False)
+
+    assert ignoring.valid is False
+    assert "tok must not be 0" in ignoring.type_errors[MODEL_ERROR_KEY]
+    assert checking.valid is False
+    assert "old" in checking.extra_vars
+
+
+class _StrictDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int
+
+
+class _LaxDb(BaseModel):
+    port: int
+
+
+class _StrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictDb
+
+
+class _LaxNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxDb
+
+
+class _OptionalStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictDb | None = None
+
+
+class _AliasedStrictDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(alias="p")
+
+
+class _AliasedStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasedStrictDb
+
+
+class _NilStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _StrictDb | None = None
+
+
+class _ConnPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasPath("conn", "port"))
+
+
+class _PortListDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasPath("ports", 0))
+
+
+class _ChoiceOrPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _ConnPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDb
+
+
+class _PortListSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _PortListDb
+
+
+class _ChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ChoiceOrPathDb
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines", "expected_valid"),
+    [
+        # The nested model forbids the undeclared ``typo`` whatever its decrypted value.
+        (_StrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
+        (_StrictNestedSettings, ["DB__PORT={secret}"], True),
+        (_LaxNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], True),
+        (_OptionalStrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
+        # ``p`` is the field's alias, so the model declares it.
+        (_AliasedStrictNestedSettings, ["DB__P={secret}"], True),
+        # ``DB=NIL`` reaches the model as None, whole: no nested input is merged into it.
+        (_NilStrictNestedSettings, ["DB=NIL", "DB__TYPO={secret}"], True),
+        (_NilStrictNestedSettings, ['DB={{"port": 1}}', "DB__TYPO={secret}"], False),
+        (_NilStrictNestedSettings, ["DB__PORT=1", "DB__TYPO={secret}"], False),
+        # A model that reads ``conn`` by path still forbids a key it does not read.
+        (_ConnPathSettings, ['DB__CONN={{"port": 5432}}', "DB__TYPO={secret}"], False),
+    ],
+)
+def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: list[str],
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "DB", "DB__PORT", "DB__TYPO", "DB__CONN", "DB__P")
+    encrypted = "\n".join(lines).format(secret=_dotenvx_ciphertext(8)) + "\n"
+    decrypted = "\n".join(lines).format(secret="5433") + "\n"
+
+    assert _app_loads(settings_cls, tmp_path, decrypted) is expected_valid
+    result = _validate(settings_cls, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+    if expected_valid is False:
+        assert "typo" in result.type_errors["db"]
+
+
+class _ValidationAliasDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(alias="legacy", validation_alias="p")
+
+
+class _ValidationAliasSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", case_sensitive=True)
+    db: _ValidationAliasDb
+
+
+class _CipherParentSharedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int] = Field(min_length=1)
+    other: dict[str, int] = Field(default_factory=dict, alias="db")
+
+
+class _MinTwoKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(min_length=2)
+
+
+class _MaxOneKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(max_length=1)
+
+
+# ``other`` reads ``db``'s input key too, and is declared after it: it writes the key last.
+class _WrittenOverStrictSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: _StrictDb
+    other: dict[str, int] = Field(default_factory=dict, alias="db")
+
+
+class _WrittenOverMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(max_length=1)
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+class _Port(BaseModel):
+    port: int
+
+
+# Declared first, ``other`` reads ``DB__PORT``; ``db`` writes the shared key ``db`` last.
+class _AliasFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    other: _Port = Field(alias="db")
+    db: dict[str, str] = Field(default_factory=dict)
+
+
+class _ByAliasOnlyDb(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, validate_by_name=False)
+    port: int = Field(alias="p")
+
+
+class _ByAliasOnlySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", case_sensitive=True)
+    db: _ByAliasOnlyDb
+
+
+class _OptionsMax(BaseModel):
+    options: dict[str, str] = Field(max_length=1)
+
+
+class _OptionsMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OptionsMax
+
+
+class _OptionsMin(BaseModel):
+    options: dict[str, str] = Field(min_length=2)
+
+
+class _OptionsMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OptionsMin
+
+
+class _StrictY(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    y: str = ""
+
+
+class _StrictOptions(BaseModel):
+    options: _StrictY
+
+
+class _StrictOptionsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictOptions
+
+
+class _IntKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] = Field(max_length=1)
+
+
+class _NilCheckedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _StrictDb | None = None
+
+    @model_validator(mode="after")
+    def _checked(self) -> _NilCheckedSettings:
+        return self
+
+
+class _NilKeptDb(BaseModel):
+    options: _StrictDb | None = None
+
+
+class _NilKeptSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _NilKeptDb
+
+
+class _DefaultOptions(BaseModel):
+    options: dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+class _PartialDefaultSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", nested_model_default_partial_update=True
+    )
+    db: _DefaultOptions = _DefaultOptions(options={"host": "x"})
+
+
+class _LowerKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", str_to_lower=True)
+    db: dict[str, str] = Field(max_length=1)
+
+
+class _LowerKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", str_to_lower=True)
+    db: dict[str, str] = Field(min_length=2)
+
+
+class _IntKeysMin(BaseModel):
+    options: dict[int, str] = Field(min_length=2)
+
+
+class _IntKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _IntKeysMin
+
+
+class _FrozenKey(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    v: str = ""
+
+
+class _ModelKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_FrozenKey, str] = Field(default_factory=dict, max_length=1)
+
+
+class _UnionKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict)
+
+
+class _UnionKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+class _UnionKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(min_length=2)
+
+
+class _AbcField(BaseModel):
+    abc: str = ""
+
+
+class _KeysOrModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _AbcField = Field(default_factory=dict)
+
+
+class _KeysOrTextSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | str = Field(default_factory=dict)
+
+
+class _KeysOrStrictModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _StrictY = Field(default_factory=dict)
+
+
+class _OptionalIntKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | None = Field(default=None, max_length=1)
+
+
+class _LeftToRightMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], Field(union_mode="left_to_right"), Field(min_length=2)
+    ]
+
+
+class _LeftToRightMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _NullableOptions(BaseModel):
+    options: dict[int, str] | None = None
+
+
+class _NullableOptionsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NullableOptions
+
+
+# A union member's own limits: ``"1"`` and ``"+1"`` are one ``int`` key, short of two.
+_MinTwoIntKeys = Annotated[dict[int, str], Field(min_length=2)]
+_MaxOneStrKey = Annotated[dict[str, str], Field(max_length=1)]
+_MaxTwoStrKeys = Annotated[dict[str, str], Field(max_length=2)]
+_MinFourIntKeys = Annotated[dict[int, str], Field(min_length=4)]
+
+
+class _MemberMinLeftToRightSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinTwoIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _MemberLimitsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | _MaxOneStrKey = Field(default_factory=dict)
+
+
+class _ValuesDecideWithinMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(default_factory=dict, max_length=2)
+
+
+class _ValuesDecideWithinMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(min_length=1)
+
+
+class _CoercedValuesMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, int] | dict[str, int] = Field(min_length=2)
+
+
+class _CoercedValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, int] | dict[str, int] = Field(default_factory=dict, max_length=1)
+
+
+class _AnyMemberMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[Union[dict[int, str], Any], Field(max_length=1)] = Field(  # noqa: UP007
+        default_factory=dict
+    )
+
+
+class _PickSwitchMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MaxTwoStrKeys | dict[int, str] = Field(min_length=2)
+
+
+class _MemberOwnMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinFourIntKeys | dict[str, int] = Field(default_factory=dict)
+
+
+class _KeysOrNumbersSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, int] = Field(default_factory=dict)
+
+
+_MinTwoStrKeys = Annotated[dict[str, str], Field(min_length=2)]
+
+
+class _SharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
+class _CoercedNumbersMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", coerce_numbers_to_str=True)
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+# A member's unhashable marker: CPython 3.11 before gh-112281 cannot hash it in a Union.
+_NotedIntKeys = TypeAliasType("_NotedIntKeys", Annotated[dict[int, str], {"note": "x"}])
+
+
+class _NotedKeysMaxTwoSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NotedIntKeys | dict[str, str] = Field(default_factory=dict, max_length=2)
+
+
+class _NotedKeysMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NotedIntKeys | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+class _LiteralValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Literal["a"]] | dict[str, Literal["a"]] = Field(
+        default_factory=dict, max_length=2
+    )
+
+
+class _LooseDb(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    port: int
+
+
+class _KeysOrLooseModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _LooseDb = Field(default_factory=dict)
+
+
+# pydantic applies a mapping's markers in order: on the mapping the last limit holds, an
+# alias's own before the ones around it, and ``Len(0, 5)`` sets no minimum.
+_RepeatedMinIntKeys = Annotated[dict[int, str], MinLen(1), MinLen(2)]
+_LoweredMinIntKeys = Annotated[dict[int, str], MinLen(2), MinLen(1)]
+_MinOneIntKeys = Annotated[dict[int, str], MinLen(1)]
+_AliasMinTwoIntKeys = TypeAliasType("_AliasMinTwoIntKeys", Annotated[dict[int, str], MinLen(2)])
+_MinTwoUpToFiveIntKeys = Annotated[dict[int, str], MinLen(2), Len(0, 5)]
+
+
+class _RepeatedMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _RepeatedMinIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _MinOneFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinOneIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _LoweredMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _LoweredMinIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _AliasMinLoweredFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[_AliasMinTwoIntKeys, MinLen(1)] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+class _LenKeepsMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinTwoUpToFiveIntKeys | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# On a union each of the field's limits checks the member it picks.
+class _UnionRepeatedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], MinLen(1), MinLen(2)]
+
+
+class _UnionRepeatedMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], MaxLen(2), MaxLen(1)] = Field(
+        default_factory=dict
+    )
+
+
+_AliasUnionMaxOne = TypeAliasType(
+    "_AliasUnionMaxOne", Annotated[dict[int, str] | dict[str, str], MaxLen(1)]
+)
+_AliasUnionMaxThree = TypeAliasType(
+    "_AliasUnionMaxThree", Annotated[dict[int, str] | dict[str, str], MaxLen(3)]
+)
+
+
+_AliasLeftToRightUnion = TypeAliasType(
+    "_AliasLeftToRightUnion",
+    Annotated[dict[int, str] | dict[str, str], Field(union_mode="left_to_right")],
+)
+
+
+class _AliasLeftToRightMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasLeftToRightUnion = Field(default_factory=dict, max_length=1)
+
+
+class _AliasUnionMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasUnionMaxOne = Field(default_factory=dict)
+
+
+class _AliasUnionMaxThreeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasUnionMaxThree = Field(default_factory=dict)
+
+
+# A lone mapping's limits, its type's own and the field's, are set on it in turn.
+class _RepeatedMinMappingSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str], MinLen(2), MinLen(1)]
+
+
+class _RepeatedMaxMappingSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str], MaxLen(2), MaxLen(1)] = Field(default_factory=dict)
+
+
+class _OptionalMemberMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | None = Field(min_length=1)
+
+
+_AliasMaxOneIntKeys = TypeAliasType("_AliasMaxOneIntKeys", Annotated[dict[int, str], MaxLen(1)])
+
+
+class _AliasMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasMaxOneIntKeys = Field(default_factory=dict)
+
+
+class _AliasMaxRaisedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasMaxOneIntKeys = Field(default_factory=dict, max_length=2)
+
+
+class _Color(Enum):
+    RED = "red"
+
+
+class _LiteralValuesMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Literal["a"]] | dict[str, Literal["a"]] = Field(min_length=2)
+
+
+class _EnumValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _Color] | dict[str, _Color] = Field(default_factory=dict, max_length=1)
+
+
+class _DecimalValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Decimal] | dict[str, Decimal] = Field(default_factory=dict, max_length=1)
+
+
+_NumberOrX = int | Literal["x"]
+
+
+class _MixedValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _NumberOrX] | dict[str, _NumberOrX] = Field(default_factory=dict, max_length=2)
+
+
+class _TitledSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", title="Application settings")
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
+class _TitledShortTextSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", title="Application settings", str_max_length=10
+    )
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
+# pydantic applies the last ``union_mode`` it reads, the field's after its alias's.
+class _AliasLeftToRightSmartMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[_AliasLeftToRightUnion, Field(union_mode="smart"), Field(max_length=1)] = Field(
+        default_factory=dict
+    )
+
+
+class _LeftToRightThenSmartMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(union_mode="smart"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# An app's own markers, which pydantic does not read.
+@dataclass(frozen=True)
+class _UiHint:
+    min_length: int
+
+
+@dataclass(frozen=True)
+class _ModeHint:
+    union_mode: str
+
+
+class _HintedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[str, str], _UiHint(min_length=2), MaxLen(5)] = Field(default_factory=dict)
+
+
+class _RealMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[str, str], MinLen(2), MaxLen(5)] = Field(default_factory=dict)
+
+
+class _HintedModeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], _ModeHint(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _HintedMemberMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[dict[int, str], _UiHint(min_length=2)] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# pydantic's own metadata class, used as the marker unmade, sets its class attributes.
+class _MinTwoMarker(PydanticMetadata):
+    min_length = 2
+
+
+class _LeftToRightMarker(PydanticMetadata):
+    union_mode = "left_to_right"
+
+
+class _UnmadeMinMemberSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[dict[int, str], _MinTwoMarker] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+class _UnmadeModeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], _LeftToRightMarker, Field(max_length=1)] = Field(
+        default_factory=dict
+    )
+
+
+# An explicit ``Tag`` labels a member's errors in place of ``dict[int,str]``.
+class _TaggedSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: (
+        Annotated[dict[int, str], Field(min_length=2), Tag("numeric")]
+        | Annotated[dict[str, str], Field(min_length=2), Tag("text")]
+    ) = Field(default_factory=dict)
+
+
+class _AppCase(NamedTuple):
+    settings_cls: type[BaseSettings]
+    lines: list[str]
+    plain: str  # what ``{secret}`` decrypts to
+    app_loads: bool
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # ``legacy`` is only the field's alias: pydantic reads ``p``, its validation alias.
+        _AppCase(_ValidationAliasSettings, ["db__p=5432", "db__legacy={secret}"], "1", False),
+        _AppCase(_ValidationAliasSettings, ["db__p={secret}"], "5432", True),
+        # ``DB`` (``other``) is written after ``db``'s nested override, and wins.
+        _AppCase(
+            _CipherParentSharedSettings,
+            ["APP_DB={secret}", "APP_DB__PORT=bad", 'DB={{"port":2}}'],
+            "{}",
+            True,
+        ),
+        _AppCase(_CipherParentSharedSettings, ["APP_DB={secret}", "APP_DB__PORT=bad"], "{}", False),
+        # The child read from ``DB__HOST`` is ``host``, beside the JSON key ``HOST``.
+        _AppCase(_MinTwoKeysSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", True),
+        _AppCase(_MinTwoKeysSettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", False),
+        # The encrypted key counts toward the limit, whatever it holds.
+        _AppCase(_MaxOneKeySettings, ["DB__HOST=x", "DB__PASSWORD={secret}"], "pw", False),
+        _AppCase(_MaxOneKeySettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", True),
+        # A ciphertext parent with encrypted children only: nothing plaintext to judge.
+        _AppCase(_MinTwoKeysSettings, ["DB={secret}", "DB__C={secret}"], '{"a":"b"}', True),
+        # ``other`` writes ``db`` after it, so ``APP_DB__TYPO`` never reaches the model.
+        _AppCase(
+            _WrittenOverStrictSettings,
+            ["APP_DB__PORT=1", "APP_DB__TYPO={secret}", 'DB={{"port":2}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _WrittenOverStrictSettings,
+            ["APP_DB__PORT=1", "APP_DB__TYPO={secret}", "DB__PORT=2"],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _WrittenOverStrictSettings, ["APP_DB__PORT=1", "APP_DB__TYPO={secret}"], "x", False
+        ),
+        _AppCase(
+            _WrittenOverMaxSettings, ["APP_DB__X={secret}", "APP_DB__Y=1", "DB__A=1"], "y", True
+        ),
+        # The model reads ``db``'s empty ``APP_DB``, which has no ``port``: the encrypted
+        # ``DB__PORT`` of ``other`` never reaches it, and once hid the missing ``port``.
+        _AppCase(_AliasFirstSettings, ["DB__PORT={secret}", "APP_DB={{}}"], "5433", False),
+        _AppCase(_AliasFirstSettings, ["DB__PORT={secret}"], "5433", True),
+        # ``DB__`` is the empty key under ``db``, which the strict model does not declare.
+        _AppCase(_StrictNestedSettings, ["DB__PORT=1", "DB__={secret}"], "5", False),
+        # An explicit ``validate_by_name=False`` wins over ``populate_by_name=True``.
+        _AppCase(_ByAliasOnlySettings, ["db__p=1", "db__port={secret}"], "2", False),
+        _AppCase(_ByAliasOnlySettings, ["db__p={secret}"], "2", True),
+        # A parent assigned after an encrypted child replaces it; one assigned before keeps it.
+        _AppCase(
+            _OptionsMaxSettings,
+            ["DB__OPTIONS__X={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _OptionsMaxSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__X={secret}"],
+            "x",
+            False,
+        ),
+        _AppCase(
+            _OptionsMinSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__X={secret}"],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _OptionsMinSettings,
+            ["DB__OPTIONS__X={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            False,
+        ),
+        _AppCase(
+            _StrictOptionsSettings,
+            ["DB__OPTIONS__TYPO={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _StrictOptionsSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__TYPO={secret}"],
+            "x",
+            False,
+        ),
+        # The model reads ``"1"`` and ``"+1"`` as one ``int`` key, and ``"2"`` as a second.
+        _AppCase(_IntKeysSettings, ['DB={{"1":"x"}}', "DB__+1={secret}"], "y", True),
+        _AppCase(_IntKeysSettings, ['DB={{"1":"x"}}', "DB__2={secret}"], "y", False),
+        # ``DB=NIL`` takes no nested input, so nothing encrypted stops the model's checks.
+        _AppCase(_NilCheckedSettings, ["DB=NIL", "DB__TYPO={secret}"], "5", True),
+        _AppCase(_NilCheckedSettings, ["DB__PORT=1", "DB__TYPO={secret}"], "5", False),
+        # A later ``NIL`` does not replace a parent that already holds a key: ``typo`` stays.
+        _AppCase(
+            _NilKeptSettings,
+            ["DB__OPTIONS__PORT=1", "DB__OPTIONS__TYPO={secret}", "DB__OPTIONS=NIL"],
+            "x",
+            False,
+        ),
+        _AppCase(_NilKeptSettings, ["DB__OPTIONS__PORT={secret}", "DB__OPTIONS=NIL"], "1", True),
+        # Under ``nested_model_default_partial_update`` the default's ``host`` is a key too.
+        _AppCase(_PartialDefaultSettings, ["DB__OPTIONS__PASSWORD={secret}"], "s", False),
+        _AppCase(_PartialDefaultSettings, ["DB__OPTIONS__HOST={secret}"], "s", True),
+        # ``str_to_lower`` makes the JSON key ``HOST`` and the child ``host`` one key.
+        _AppCase(_LowerKeysMaxSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", True),
+        _AppCase(_LowerKeysMaxSettings, ['DB={{"HOST":"x"}}', "DB__PASSWORD={secret}"], "y", False),
+        _AppCase(_LowerKeysMinSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", False),
+        _AppCase(_LowerKeysMinSettings, ['DB={{"HOST":"x"}}', "DB__PASSWORD={secret}"], "y", True),
+        # ``"1"`` and ``"+1"`` are one ``int`` key, short of ``min_length=2``; ``"2"`` is not.
+        _AppCase(
+            _IntKeysMinSettings, ['DB__OPTIONS={{"1":"x"}}', "DB__OPTIONS__+1={secret}"], "y", False
+        ),
+        _AppCase(
+            _IntKeysMinSettings, ['DB__OPTIONS={{"1":"x"}}', "DB__OPTIONS__2={secret}"], "y", True
+        ),
+        # An encrypted key's name is plain text: the mapping's key type rejects ``abc``.
+        _AppCase(_IntKeysSettings, ["DB__ABC={secret}"], "y", False),
+        # A key type with a config of its own: its validator once crashed validate.
+        _AppCase(_ModelKeySettings, ["DB__X={secret}"], "y", False),
+        # A union reads a key by any of its members: ``abc`` is a ``str`` key, or a field.
+        _AppCase(_UnionKeysSettings, ["DB__ABC={secret}"], "y", True),
+        _AppCase(_KeysOrModelSettings, ["DB__ABC={secret}"], "y", True),
+        _AppCase(_KeysOrTextSettings, ["DB__ABC={secret}"], "y", False),
+        # A model that forbids extras takes only a key it declares.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__ABC={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__Y={secret}"], "y", True),
+        # One member must take every key: the mapping rejects ``y`` and the model ``1``.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__1=v", "DB__Y={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__Y=v", "DB__1={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__1={secret}", "DB__Y={secret}"], "y", False),
+        # A plain key no member takes is the model's own build's to report.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__ABC=v", "DB__Y={secret}"], "y", False),
+        # ``left_to_right`` reads ``"1"`` and ``"+1"`` by the first mapping: one ``int`` key.
+        _AppCase(_LeftToRightMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_LeftToRightMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # ``Optional`` adds no mapping: ``"1"`` and ``"+1"`` are still one ``int`` key.
+        _AppCase(_OptionalIntKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_OptionalIntKeysMaxSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
+        # Its ``str`` keys keep ``"1"`` and ``"+1"`` apart, as the app's smart union reads them.
+        _AppCase(_UnionKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnionKeysMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # A parent read as null gets none of its keys; an empty one gets them all.
+        _AppCase(
+            _NullableOptionsSettings, ["DB__OPTIONS=null", "DB__OPTIONS__ABC={secret}"], "y", True
+        ),
+        _AppCase(
+            _NullableOptionsSettings, ["DB__OPTIONS={{}}", "DB__OPTIONS__ABC={secret}"], "y", False
+        ),
+        # The ``int`` member's own ``min_length=2`` rejects one key, so ``left_to_right`` reads
+        # two ``str`` keys, over ``max_length=1``; without that limit the ``int`` member reads
+        # them (``left-to-right-max-same``). The model built from ``{}`` passed.
+        _AppCase(_MemberMinLeftToRightSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MemberMinLeftToRightSettings, ["DB__1=y", "DB__+1={secret}"], "y", False),
+        # No member takes ``"1"`` and ``"+1"`` within its own limits, with no limit of the
+        # union's own; ``"1"`` and ``"2"`` are two ``int`` keys.
+        _AppCase(_MemberLimitsSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MemberLimitsSettings, ["DB__1={secret}", "DB__2={secret}"], "y", True),
+        # The values decide the member, but one ``int`` key and two ``str`` keys both fit.
+        _AppCase(_ValuesDecideWithinMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_ValuesDecideWithinMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        _AppCase(_ValuesDecideWithinMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_ValuesDecideWithinMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # Coerced (``int``) values tie the members in smart mode: the first, ``int`` keys, wins.
+        _AppCase(_CoercedValuesMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", False),
+        _AppCase(_CoercedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # Smart mode picks ``Any``, which keeps both keys; validate does not count for it.
+        _AppCase(_AnyMemberMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        # A third key breaks the ``str`` member's own limit, and the ``int`` member reads one.
+        _AppCase(_PickSwitchMinSettings, ["DB__1=y", "DB__+1=y", "DB__01={secret}"], "y", False),
+        # A member's own ``min_length`` counts its own keys, not another member's; the
+        # ``int`` member rejects ``x``, so its limit is not met.
+        _AppCase(
+            _MemberOwnMinSettings,
+            ["DB__3=notint", "DB__1={secret}", "DB__+1={secret}", "DB__2={secret}"],
+            "7",
+            False,
+        ),
+        _AppCase(_MemberOwnMinSettings, ["DB__3=notint", "DB__X={secret}"], "7", False),
+        # A ``Literal`` reads its value exactly: the ``str`` member keeps two keys, within two.
+        _AppCase(_LiteralValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "a", True),
+        # One member must take the plain values and the encrypted key names together.
+        _AppCase(_KeysOrNumbersSettings, ["DB__1=notint", "DB__ABC={secret}"], "7", False),
+        _AppCase(_KeysOrNumbersSettings, ["DB__1=5", "DB__ABC={secret}"], "7", True),
+        _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__Y={secret}"], "7", False),
+        _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__PORT={secret}"], "7", True),
+        # Both members' own ``min_length=2``: the ``str`` member takes ``"1"`` and ``"+1"``,
+        # which the ``int`` member reads as one key; one key alone fits neither.
+        _AppCase(_SharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_SharedMinSettings, ["DB__1={secret}"], "y", False),
+        # A plain number reads coerced as a ``str`` value, so both members tie and the
+        # ``int`` member, first, reads ``"1"`` and ``"+1"`` as one key; the text ``"7"``
+        # reads exactly, and the ``str`` member keeps two keys.
+        _AppCase(_CoercedNumbersMaxSettings, ['DB={{"1":7}}', "DB__+1={secret}"], "y", True),
+        _AppCase(_CoercedNumbersMaxSettings, ['DB={{"1":"7"}}', "DB__+1={secret}"], "y", False),
+        # A member's unhashable marker once raised ``TypeError`` out of validate on 3.11.6.
+        _AppCase(_NotedKeysMaxTwoSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_NotedKeysMaxOneSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        # A member's last limit holds: the ``int`` member's one key is short of
+        # ``MinLen(2)``, and the ``str`` member's two keys break the field's ``max_length``.
+        _AppCase(_RepeatedMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MinOneFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_LoweredMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_AliasMinLoweredFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_LenKeepsMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnionRepeatedMinSettings, ["DB__1={secret}"], "y", False),
+        _AppCase(_UnionRepeatedMaxSettings, ["DB__A={secret}", "DB__B={secret}"], "y", False),
+        _AppCase(_AliasUnionMaxOneSettings, ["DB__A={secret}", "DB__B={secret}"], "y", False),
+        _AppCase(_AliasUnionMaxThreeSettings, ["DB__A={secret}", "DB__B={secret}"], "y", True),
+        # An alias's ``union_mode`` picks the first member, which reads one ``int`` key.
+        _AppCase(_AliasLeftToRightMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_RepeatedMinMappingSettings, ["DB__1={secret}"], "y", True),
+        _AppCase(_RepeatedMaxMappingSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
+        _AppCase(_OptionalMemberMinSettings, ["DB__1={secret}"], "y", True),
+        _AppCase(_AliasMaxOneSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
+        _AppCase(_AliasMaxRaisedSettings, ["DB__1={secret}", "DB__2={secret}"], "y", True),
+        # A ``Literal`` reads its value exactly, so the ``str`` member keeps two keys; an
+        # enum or a ``Decimal`` coerces it, so the members tie and the ``int`` one, first,
+        # reads one key.
+        _AppCase(_LiteralValuesMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "a", True),
+        _AppCase(_EnumValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "red", True),
+        _AppCase(_DecimalValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "1", True),
+        # Values that may read exactly (``x``) or coerced (``5``) leave both picks, which fit.
+        _AppCase(_MixedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "x", True),
+        _AppCase(_MixedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # The model's title names no member; its other config shapes their labels.
+        _AppCase(_TitledSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_TitledSharedMinSettings, ["DB__1={secret}"], "y", False),
+        _AppCase(
+            _TitledShortTextSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True
+        ),
+        # The last ``union_mode`` holds: smart mode keeps the ``str`` member's two keys.
+        _AppCase(
+            _AliasLeftToRightSmartMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False
+        ),
+        _AppCase(
+            _LeftToRightThenSmartMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False
+        ),
+        # pydantic reads no limit or mode from an app's own marker; a real ``MinLen`` holds.
+        _AppCase(_HintedMinSettings, ["DB__A={secret}"], "y", True),
+        _AppCase(_RealMinSettings, ["DB__A={secret}"], "y", False),
+        _AppCase(_HintedModeSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_HintedMemberMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_UnmadeMinMemberSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnmadeModeSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # A member's own error comes under its ``Tag``, which matches it.
+        _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}"], "y", False),
+    ],
+    ids=[
+        "legacy",
+        "p",
+        "later-db",
+        "override",
+        "HOST",
+        "host",
+        "max-over",
+        "max-same",
+        "cipher-parent",
+        "written-over",
+        "written-over-nested",
+        "typo-read",
+        "max-written-over",
+        "port-hidden",
+        "port-read",
+        "empty-key",
+        "by-alias-only",
+        "by-alias-only-p",
+        "max-replaced",
+        "max-kept",
+        "min-kept",
+        "min-replaced",
+        "typo-replaced",
+        "typo-kept",
+        "int-keys-one",
+        "int-keys-two",
+        "nil-checks-run",
+        "nil-checks-blocked",
+        "nil-keeps-typo",
+        "nil-keeps-port",
+        "partial-default-over",
+        "partial-default-same",
+        "lower-max-same",
+        "lower-max-over",
+        "lower-min-short",
+        "lower-min-enough",
+        "int-keys-min-one",
+        "int-keys-min-two",
+        "int-key-rejected",
+        "model-key-rejected",
+        "union-str-key",
+        "union-model-key",
+        "union-text-key-rejected",
+        "union-strict-model-key-rejected",
+        "union-strict-model-field",
+        "union-no-member-takes-plain-and-encrypted",
+        "union-no-member-takes-encrypted-and-plain",
+        "union-no-member-takes-both-encrypted",
+        "union-plain-key-no-member-takes",
+        "left-to-right-min-short",
+        "left-to-right-max-same",
+        "optional-int-keys-max-same",
+        "optional-int-keys-max-over",
+        "union-max-over",
+        "union-min-enough",
+        "null-parent-gets-no-key",
+        "empty-parent-gets-key",
+        "member-min-left-to-right-encrypted",
+        "member-min-left-to-right-plain-and-encrypted",
+        "member-limits-none-takes",
+        "member-limits-first-takes",
+        "values-decide-within-max-text",
+        "values-decide-within-max-number",
+        "values-decide-within-min-text",
+        "values-decide-within-min-number",
+        "coerced-values-min-first-member",
+        "coerced-values-max-first-member",
+        "any-member-max-unjudged",
+        "pick-switch-min-short",
+        "member-own-min-own-count",
+        "member-own-min-rejects-a-key",
+        "literal-values-max-str-member-fits",
+        "plain-value-and-key-name-apart",
+        "plain-value-and-key-name-together",
+        "model-member-misses-a-field",
+        "model-member-takes-the-field",
+        "shared-min-str-member-takes",
+        "shared-min-one-key-short",
+        "coerced-number-ties-first-member",
+        "text-number-keeps-two-keys",
+        "unhashable-marker-max-two",
+        "unhashable-marker-max-one",
+        "member-repeated-min-last-holds",
+        "member-single-min-takes-one-key",
+        "member-lowered-min-takes-one-key",
+        "member-alias-min-lowered-around-it",
+        "member-len-sets-no-min",
+        "union-repeated-min-each-holds",
+        "union-repeated-max-each-holds",
+        "union-alias-max-one",
+        "union-alias-max-three",
+        "union-alias-left-to-right-max-one",
+        "mapping-repeated-min-last-holds",
+        "mapping-repeated-max-last-holds",
+        "optional-member-min-lowered-by-field",
+        "alias-mapping-max-one",
+        "alias-mapping-max-raised-by-field",
+        "literal-values-min-str-member",
+        "enum-values-tie-first-member",
+        "decimal-values-tie-first-member",
+        "mixed-values-text-both-picks-fit",
+        "mixed-values-number-both-picks-fit",
+        "titled-shared-min-str-member-takes",
+        "titled-shared-min-one-key-short",
+        "titled-short-text-shared-min",
+        "union-alias-left-to-right-overridden-smart",
+        "union-left-to-right-overridden-smart",
+        "app-marker-sets-no-min",
+        "real-min-still-holds",
+        "app-marker-sets-no-union-mode",
+        "member-app-marker-sets-no-min",
+        "member-unmade-pydantic-marker-min",
+        "union-unmade-pydantic-marker-mode",
+        "tagged-shared-min-str-member-takes",
+        "tagged-shared-min-one-key-short",
+    ],
+)
+def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """Each verdict on an encrypted nested key matches the app's on the decrypted file."""
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _AliasedChecksSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices("DB", "DB_LEGACY")
+    )
+
+    @model_validator(mode="after")
+    def _checked(self) -> _AliasedChecksSettings:
+        return self
+
+
+@pytest.mark.parametrize(
+    ("lines", "checks_run"),
+    [
+        # The app reads ``ok``, written last through the other alias, and checks it.
+        (["DB__HOST={secret}", "DB_LEGACY__HOST=ok"], True),
+        (["DB_LEGACY__HOST={secret}", "DB__HOST=ok"], True),
+        # The ciphertext is written last, so the model's validators would read its value.
+        (["DB_LEGACY__HOST=ok", "DB__HOST={secret}"], False),
+    ],
+    ids=["plain-legacy-last", "plain-primary-last", "ciphertext-last"],
+)
+def test_a_key_written_again_through_another_alias_replaces_the_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lines: list[str], checks_run: bool
+) -> None:
+    """A key the app takes from a later variable, through another alias, replaces the first."""
+    _without_env(monkeypatch, "DB", "DB_LEGACY")
+    text = "\n".join(lines) + "\n"
+
+    assert _app_loads(_AliasedChecksSettings, tmp_path, text.format(secret="y"))
+    result = _validate(_AliasedChecksSettings, text.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is checks_run, result.type_errors
+    if not checks_run:
+        assert "could not run" in " ".join(result.type_errors["db"].split())
+
+
+class _MixedValuesMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _NumberOrX] | dict[str, _NumberOrX] = Field(default_factory=dict, max_length=1)
+
+
+def test_values_that_decide_the_pick_leave_the_length_unchecked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``x`` reads exactly and the ``str`` member keeps two keys; ``5`` is coerced, one key."""
+    _without_env(monkeypatch, "DB", "APP_DB")
+    text = "DB__1={secret}\nDB__+1={secret}\n"
+
+    assert not _app_loads(_MixedValuesMaxOneSettings, tmp_path, text.format(secret="x"))
+    assert _app_loads(_MixedValuesMaxOneSettings, tmp_path, text.format(secret="5"))
+    result = _validate(_MixedValuesMaxOneSettings, text.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "could not check its length" in " ".join(result.type_errors["db"].split())
+
+
+def _no_key_named_boom(key: str) -> str:
+    if key == "boom":
+        raise TypeError("no key may be named boom")
+    return key
+
+
+_BoomCheckedKey = Annotated[str, BeforeValidator(_no_key_named_boom)]
+
+
+class _RaisingKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_BoomCheckedKey, str] = Field(default_factory=dict)
+
+
+class _RaisingKeyMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_BoomCheckedKey, str] = Field(min_length=2)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    ["DB__BOOM={secret}\nDB__X={secret}\n", "DB__BOOM=y\nDB__X={secret}\n"],
+    ids=["encrypted-key", "plain-key"],
+)
+@pytest.mark.parametrize("settings_cls", [_RaisingKeySettings, _RaisingKeyMinSettings])
+def test_key_validator_that_raises_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings], lines: str
+) -> None:
+    """A key validator that raises ``TypeError`` fails the file; it once crashed validate.
+
+    The app does not start on the key ``boom``. Validate's probe of the encrypted key's name
+    raised the same ``TypeError`` out of ``Validator.validate`` instead of failing the file;
+    a plain ``boom`` beside an encrypted key is left to the model's own build.
+    """
+    _without_env(monkeypatch, "DB")
+    with pytest.raises(TypeError, match="no key may be named boom"):
+        _app_loads(settings_cls, tmp_path, lines.format(secret="y"))
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "db" in result.type_errors
+
+
+_BOOM_READS: list[str] = []
+
+
+def _boom_rejected_then_raising(key: str) -> str:
+    """Reject ``boom`` the first time it is read, and raise ``TypeError`` after: user state."""
+    if key == "boom":
+        _BOOM_READS.append(key)
+        if len(_BOOM_READS) > 1:
+            raise TypeError("boom was read a second time")
+        raise ValueError("no key may be named boom")
+    return key
+
+
+class _BoomRejectedOnceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[Annotated[str, BeforeValidator(_boom_rejected_then_raising)], str] = Field(
+        default_factory=dict
+    )
+
+
+def test_key_validator_reads_an_encrypted_key_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Validate asks a key validator about an encrypted key's name once (#1129 review).
+
+    This one rejects ``boom``, and raises ``TypeError`` when asked again. Validate asked
+    again for the rejection's message, outside its guard, and the ``TypeError`` left
+    ``Validator.validate`` instead of failing the file.
+    """
+    _without_env(monkeypatch, "DB")
+    _BOOM_READS.clear()
+    assert _app_loads(_BoomRejectedOnceSettings, tmp_path, "DB__BOOM=y\n") is False
+    _BOOM_READS.clear()
+
+    result = _validate(_BoomRejectedOnceSettings, f"DB__BOOM={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert "db" in result.type_errors
+    assert _BOOM_READS == ["boom"]
+
+
+@dataclass
+class _PlainRecord:
+    abc: str = ""
+
+
+class _RawInputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _keep_known(cls, data: Any) -> Any:
+        return data
+
+
+def test_key_readers_reads_each_union_member() -> None:
+    """A union's mappings give their key types and its models take keys as fields.
+
+    A member whose reading validate does not judge (``Any``, a validator of its own, a
+    dataclass, a model that reads its raw input) leaves every key unjudged.
+    """
+    from envdrift.core.validator import _key_readers
+
+    assert _key_readers(dict[int, str] | None) == ([int], [], False)
+    assert _key_readers(dict[int, str] | dict) == ([int, Any], [], False)
+    assert _key_readers(dict[int, str] | str) == ([int], [], False)
+    assert _key_readers(dict[int, str] | _AbcField) == ([int], [_AbcField], False)
+    assert _key_readers(Union[dict[int, str], Any]) == ([int], [], True)  # noqa: UP007
+    assert _key_readers(dict[int, str] | _BoomCheckedKey) == ([int], [], True)
+    assert _key_readers(dict[int, str] | _PlainRecord) == ([int], [], True)
+    assert _key_readers(dict[int, str] | _RawInputModel) == ([int], [], True)
+    assert _key_readers(int) == ([], [], False)
+
+
+class _CheckRaisesModel(BaseModel):
+    port: int = 1
+
+    @model_validator(mode="after")
+    def _check(self) -> _CheckRaisesModel:
+        raise TypeError("the check itself fails")
+
+
+def test_a_count_probe_that_cannot_run_leaves_the_count_unjudged() -> None:
+    """A key validator that raises while validate counts the keys leaves the count unjudged.
+
+    An unjudged count fails the file (``_count_verdict``) rather than dropping out of the
+    possible counts, where it could leave a file reported valid. pydantic tags a union
+    member's errors with its label, which ``_member_label`` gives.
+    """
+    from envdrift.core.validator import (
+        _mapping_members,
+        _MappingMember,
+        _member_label,
+        _possible_key_counts,
+    )
+
+    info = _RaisingKeySettings.model_fields["db"]
+    members = _mapping_members(info.annotation)
+
+    assert _possible_key_counts(info, members, {"x": "v"}, None) == {1}
+    assert _possible_key_counts(info, members, {"boom": "v"}, None) is None
+    assert _member_label(_MappingMember(int, str, ()), None) == "dict[int,str]"
+
+
+def test_model_member_takes_plain_values_but_where_encrypted() -> None:
+    """A union's model member takes plain values; an error at an encrypted key is no fault.
+
+    A model whose own check raises takes nothing: validate cannot tell what it would read.
+    """
+    from envdrift.core.validator import _model_takes_values
+
+    assert _model_takes_values(_LooseDb, {"x": "v"}, {"port"}, case_sensitive=False)
+    assert not _model_takes_values(_LooseDb, {"x": "v"}, {"y"}, case_sensitive=False)
+    assert not _model_takes_values(_LooseDb, {"port": "nan"}, set(), case_sensitive=False)
+    assert not _model_takes_values(_CheckRaisesModel, {}, set(), case_sensitive=False)
+
+
+def test_an_exported_nested_variable_does_not_decide_an_app_control(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An exported ``DB__OPTIONS__DEBUG`` no longer reaches the app control (#1129 review).
+
+    pydantic-settings merged it into ``options``, where ``_StrictDb`` rejected ``debug``,
+    so the control for ``NIL`` after an encrypted child failed before validate ran.
+    """
+    monkeypatch.setenv("DB__OPTIONS__DEBUG", "1")
+    case = _AppCase(_NilKeptSettings, ["DB__OPTIONS__PORT={secret}", "DB__OPTIONS=NIL"], "1", True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is True, result.type_errors
+
+
+class _ValuesDecideMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, int] | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _ValuesDecideMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, int] | dict[str, str], Field(union_mode="left_to_right"), Field(min_length=2)
+    ]
+
+
+class _ValuesDecideSmartMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, int] | dict[int, str] = Field(min_length=2)
+
+
+@pytest.mark.parametrize(
+    "settings_cls",
+    [_ValuesDecideMaxSettings, _ValuesDecideMinSettings, _ValuesDecideSmartMinSettings],
+)
+def test_union_whose_values_decide_the_key_count_fails_unchecked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """When the encrypted values decide which mapping of a union reads its keys, the file fails.
+
+    ``DB__1`` and ``DB__+1`` are one ``int`` key or two ``str`` keys, by the member the union
+    picks, and the pick turns on whether the values read as numbers: the app's verdict
+    changes with the ciphertext, so validate fails the file rather than guess.
+    """
+    _without_env(monkeypatch, "DB")
+    lines = "DB__1={secret}\nDB__+1={secret}\n"
+    verdicts = {
+        _app_loads(settings_cls, tmp_path, lines.format(secret=plain)) for plain in ("5", "y")
+    }
+    assert verdicts == {True, False}
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "encrypted values decide" in " ".join(result.type_errors["db"].split())
+
+
+def _app_case_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> ValidationResult:
+    """Check the app's verdict on the decrypted file, and validate the encrypted one."""
+    _without_env(monkeypatch, "DB", "APP_DB")  # and every nested variable under them
+    lines = "\n".join(case.lines) + "\n"
+
+    assert (
+        _app_loads(case.settings_cls, tmp_path, lines.format(secret=case.plain)) is case.app_loads
+    )
+    return _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+
+class _NamedFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: _Port
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+class _NamedFirstMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+@pytest.mark.parametrize(
+    ("case", "known_error"),
+    [
+        (
+            _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
+            "port: Field required",
+        ),
+        (
+            _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
+            "Dictionary should have at least 2 items after validation, not 1",
+        ),
+        # ``other`` reads the ``db`` the later ``db`` writes, encrypted ``port`` and all.
+        (
+            _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
+            "port: Field required",
+        ),
+    ],
+    ids=["required", "min-length", "earlier-reader"],
+)
+def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase, known_error: str
+) -> None:
+    """An error at the key ``db`` that both fields read is judged against ``other``'s inputs.
+
+    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate checks the error against
+    ``other``, which reads the same key by alias (#1143).
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    clean = not (result.missing_required or result.extra_vars)
+    if clean and result.type_errors == {"other": known_error}:
+        pytest.xfail("an error at db is judged against other's inputs, by its alias (#1143)")
+    assert result.valid is case.app_loads, result.type_errors
+
+
+def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``db`` writes ``{}`` over ``other``'s encrypted ``DB``, so ``other`` gets no ``port``.
+
+    The ciphertext of ``other`` is left out of the check, and validate passed (#1144).
+    """
+    case = _AppCase(_AliasFirstSettings, ["DB={secret}", "APP_DB={{}}"], '{"port": 5433}', False)
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    if result.valid:
+        pytest.xfail("a ciphertext a later field writes over still excuses its errors (#1144)")
+    assert result.valid is case.app_loads, result.type_errors
+
+
+def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
+    """The helpers find nothing where a path leaves mappings, or names no field."""
+    from envdrift.core.validator import _mapping_at, _model_input_keys
+
+    # A path's first key heads it; a key that names the whole field does not.
+    path_field = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    assert _model_input_keys("port", path_field, {}) == [("p", False), ("conn", True)]
+    assert _mapping_at({"db": "x"}, ("db", "inner"), case_sensitive=False) is None
+    assert _mapping_at({}, ("missing",), case_sensitive=False) == {}
+
+
+# Each line with its decrypted value; the app loads every one of them. The model reads into
+# the key's value by path, so it does not forbid the key.
+_ALIAS_PATH_CASES: list[tuple[type[BaseSettings], str, str]] = [
+    (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+    (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
+    (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
+    (_ConnPathSettings, "DB__CONN__PORT={secret}", "5433"),
+    (_ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+]
+# Lines validate still fails (#1141), each with the error the omitted ciphertext causes.
+_ALIAS_PATH_GAPS: dict[tuple[type[BaseSettings], str], str] = {
+    (_ConnPathSettings, "DB__CONN__PORT={secret}"): "conn: Extra inputs are not permitted",
+    (_ChoiceOrPathSettings, "DB__CONN={secret}"): "p: Field required",
+}
+_ALIAS_PATH_ENV = ("DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
+
+
+@pytest.mark.parametrize(("settings_cls", "line", "plain"), _ALIAS_PATH_CASES)
+def test_the_app_loads_each_alias_path_case(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    line: str,
+    plain: str,
+) -> None:
+    """The verdict the next test expects is the app's, for the known gaps too."""
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
+
+    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is True
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "line"), [(cls, line) for cls, line, _ in _ALIAS_PATH_CASES]
+)
+def test_encrypted_nested_key_an_alias_path_reads_passes(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], line: str
+) -> None:
+    """An encrypted key that heads a model's ``AliasPath`` is declared, as the app reads it.
+
+    ``DB__CONN=encrypted:...`` failed as ``conn: Extra inputs are not permitted`` under a
+    model that reads ``conn.port``, a file the app loads. A known gap xfails only on its own
+    error, so any other verdict or exception still fails the test.
+    """
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
+
+    result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
+    known_gap = _ALIAS_PATH_GAPS.get((settings_cls, line))
+    if known_gap is not None and result.type_errors == {"db": known_gap}:
+        pytest.xfail(f"{known_gap}: the omitted ciphertext causes it (#1141)")
+    assert result.valid is True, result.type_errors
+
+
+class _RawFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="ignore")
+    values_: list[int] | str = Field(default="x", alias="items")
+
+
+@pytest.mark.parametrize(
+    ("text1", "text2", "expected_drift"),
+    [
+        # A fallback hands the field the raw text: two different strings to the app.
+        ("items=[1]\n", "items=[ 1 ]\n", True),
+        ("items=[1]\n", "items=[1]\n", False),
+        # The primary binding is JSON-decoded: both are [1] to the app.
+        ("APP_items=[1]\n", "APP_items=[ 1 ]\n", False),
+    ],
+)
+def test_diff_compares_a_raw_fallback_as_the_text_the_app_gets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    text1: str,
+    text2: str,
+    expected_drift: bool,
+) -> None:
+    _without_env(monkeypatch, "ITEMS", "APP_ITEMS", "VALUES_")
+    app1 = tmp_path / "one.env"
+    app2 = tmp_path / "two.env"
+    app1.write_text(text1, encoding="utf-8")
+    app2.write_text(text2, encoding="utf-8")
+    loaded1 = _RawFallbackSettings(_env_file=str(app1))
+    loaded2 = _RawFallbackSettings(_env_file=str(app2))
+    assert (loaded1.values_ != loaded2.values_) is expected_drift
+
+    schema = SchemaLoader().extract_metadata(_RawFallbackSettings)
+    result = DiffEngine().diff(
+        EnvParser().parse_string(text1), EnvParser().parse_string(text2), schema=schema
+    )
+
+    assert result.has_drift is expected_drift
+
+
+class _SharedRawFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="ignore")
+    parsed: Json[list[int]] = Field(default_factory=list, alias="items")
+    text: list[int] | str = Field(default="", alias="items")
+
+
+def test_diff_compares_every_field_a_raw_fallback_sets_as_raw_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Both fields read ``items`` raw: ``text`` holds two strings, so the files drift.
+
+    The second field was compared with JSON decoding, and only ``parsed`` reads the two the
+    same, so ``diff`` reported no drift.
+    """
+    _without_env(monkeypatch, "ITEMS", "APP_ITEMS")
+    app1 = tmp_path / "one.env"
+    app2 = tmp_path / "two.env"
+    app1.write_text("items=[1]\n", encoding="utf-8")
+    app2.write_text("items=[ 1 ]\n", encoding="utf-8")
+    loaded1 = _SharedRawFallbackSettings(_env_file=str(app1))
+    loaded2 = _SharedRawFallbackSettings(_env_file=str(app2))
+    assert loaded1.parsed == loaded2.parsed
+    assert loaded1.text != loaded2.text
+
+    schema = SchemaLoader().extract_metadata(_SharedRawFallbackSettings)
+    result = DiffEngine().diff(
+        EnvParser().parse_string("items=[1]\n"),
+        EnvParser().parse_string("items=[ 1 ]\n"),
+        schema=schema,
+    )
+
+    assert [(d.name, d.diff_type.value) for d in result.differences] == [("items", "changed")]

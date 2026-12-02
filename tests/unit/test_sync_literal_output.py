@@ -24,7 +24,7 @@ from envdrift.cli import app
 from envdrift.encryption import EncryptionProvider
 from envdrift.encryption.sops import SOPSEncryptionBackend
 from envdrift.vault.base import SecretNotFoundError, SecretValue
-from tests.helpers import DOTENVX_KEY_PAIRS, DummyEncryptionBackend
+from tests.helpers import DOTENVX_KEY_PAIRS, DotenvxStandIn, DummyEncryptionBackend
 
 runner = CliRunner()
 
@@ -101,6 +101,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     use_vault({})
     use_backend(backend)
+    DotenvxStandIn().install(monkeypatch)
     return tmp_path, use_vault, use_backend
 
 

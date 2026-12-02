@@ -47,14 +47,14 @@ def _venv_bin(venv: Path, name: str) -> Path:
     return venv / "bin" / name
 
 
-@pytest.fixture(scope="module")
-def typer_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Install envdrift with typer pinned to its declared floor; yield the CLI path."""
+def _install_floor_cli(tmp_path_factory: pytest.TempPathFactory, package: str) -> Path:
+    """Install envdrift with ``package`` pinned to its declared floor; return the CLI path."""
     if _UV is None:
         pytest.skip("uv binary not available")
 
-    floor = declared_dependency_floor("typer")
-    venv = tmp_path_factory.mktemp("typer-floor") / "venv"
+    floor = declared_dependency_floor(package)
+    slug = package.replace("_", "-")
+    venv = tmp_path_factory.mktemp(f"{slug}-floor") / "venv"
 
     create = subprocess.run(
         [_UV, "venv", "--python", sys.executable, str(venv)],
@@ -74,7 +74,7 @@ def typer_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "--python",
             str(_venv_bin(venv, "python")),
             str(REPO_ROOT),
-            f"typer=={floor}",
+            f"{package}=={floor}",
         ],
         capture_output=True,
         text=True,
@@ -83,13 +83,19 @@ def typer_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
         check=False,
     )
     assert install.returncode == 0, (
-        f"installing envdrift with typer=={floor} (the declared floor) failed: "
+        f"installing envdrift with {package}=={floor} (the declared floor) failed: "
         f"{install.stdout}\n{install.stderr}"
     )
     return _venv_bin(venv, "envdrift")
 
 
-def _run_cli(cli: Path, *args: str) -> subprocess.CompletedProcess[str]:
+@pytest.fixture(scope="module")
+def typer_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Install envdrift with typer pinned to its declared floor; yield the CLI path."""
+    return _install_floor_cli(tmp_path_factory, "typer")
+
+
+def _run_cli(cli: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = _uv_env()
     env["COLUMNS"] = "200"
     return subprocess.run(
@@ -97,6 +103,7 @@ def _run_cli(cli: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
         timeout=_CLI_TIMEOUT,
         check=False,
     )
@@ -122,3 +129,73 @@ def test_cli_version_runs_at_declared_typer_floor(typer_floor_cli: Path) -> None
     )
     assert result.returncode == 0, f"envdrift version crashed at the typer floor: {combined}"
     assert "envdrift" in combined
+
+
+@pytest.fixture(scope="module")
+def pydantic_settings_floor_cli(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Install envdrift with pydantic-settings pinned to its declared floor (#1132)."""
+    return _install_floor_cli(tmp_path_factory, "pydantic-settings")
+
+
+def test_validate_parity_at_declared_pydantic_settings_floor(
+    pydantic_settings_floor_cli: Path, tmp_path: Path
+) -> None:
+    """``envdrift validate`` matches ``BaseSettings`` at the declared floor (#1132)."""
+    alias_rhs = (
+        "Annotated[list[str], NoDecode, "
+        "BeforeValidator(lambda v: v.split(',') if isinstance(v, str) else v)]"
+    )
+    alias_stmt = (
+        f"type RawTags = {alias_rhs}\n"
+        if sys.version_info >= (3, 12)
+        else f"RawTags = {alias_rhs}\n"
+    )
+    schema_file = tmp_path / "settings.py"
+    schema_file.write_text(
+        "from typing import Annotated\n"
+        "from pydantic import BeforeValidator, Field\n"
+        "from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict\n"
+        + alias_stmt
+        + "class Settings(BaseSettings):\n"
+        "    model_config = SettingsConfigDict(\n"
+        "        env_prefix='APP_',\n"
+        "        env_prefix_target='alias',\n"
+        "        populate_by_name=True,\n"
+        "        case_sensitive=True,\n"
+        "        extra='forbid',\n"
+        "    )\n"
+        "    token: int = Field(alias='TOK')\n"
+        "    tags: RawTags = Field(default_factory=list, alias='TAGS')\n",
+        encoding="utf-8",
+    )
+    env_ok = tmp_path / ".env.ok"
+    env_ok.write_text("APP_TOK=42\nAPP_TAGS=a,b\n", encoding="utf-8")
+    ok_res = _run_cli(
+        pydantic_settings_floor_cli,
+        "validate",
+        str(env_ok),
+        "--schema",
+        "settings:Settings",
+        "--no-check-encryption",
+        "--ci",
+        cwd=tmp_path,
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+
+    env_bad = tmp_path / ".env.bad"
+    env_bad.write_text("TOK=1\ntoken=2\n", encoding="utf-8")
+    bad_res = _run_cli(
+        pydantic_settings_floor_cli,
+        "validate",
+        str(env_bad),
+        "--schema",
+        "settings:Settings",
+        "--no-check-encryption",
+        "--ci",
+        cwd=tmp_path,
+    )
+    bad_out = " ".join((bad_res.stdout + bad_res.stderr).split())
+    assert bad_res.returncode == 1, bad_out
+    # ``token`` is an extra (the field binds TOK); it is not reported missing.
+    assert "EXTRA VARIABLES (not in schema): * token" in bad_out
+    assert "MISSING REQUIRED VARIABLES" not in bad_out
