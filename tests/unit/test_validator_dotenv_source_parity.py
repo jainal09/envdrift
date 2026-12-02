@@ -456,6 +456,30 @@ class _MaxOneKeySettings(BaseSettings):
     db: dict[str, str] = Field(max_length=1)
 
 
+# ``other`` reads ``db``'s input key too, and is declared after it: it writes the key last.
+class _WrittenOverStrictSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: _StrictDb
+    other: dict[str, int] = Field(default_factory=dict, alias="db")
+
+
+class _WrittenOverMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(max_length=1)
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+class _Port(BaseModel):
+    port: int
+
+
+# Declared first, ``other`` reads ``DB__PORT``; ``db`` writes the shared key ``db`` last.
+class _AliasFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    other: _Port = Field(alias="db")
+    db: dict[str, str] = Field(default_factory=dict)
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -473,12 +497,10 @@ class _AppCase(NamedTuple):
         _AppCase(
             _CipherParentSharedSettings,
             ["APP_DB={secret}", "APP_DB__PORT=bad", 'DB={{"port":2}}'],
-            "{{}}",
+            "{}",
             True,
         ),
-        _AppCase(
-            _CipherParentSharedSettings, ["APP_DB={secret}", "APP_DB__PORT=bad"], "{{}}", False
-        ),
+        _AppCase(_CipherParentSharedSettings, ["APP_DB={secret}", "APP_DB__PORT=bad"], "{}", False),
         # The child read from ``DB__HOST`` is ``host``, beside the JSON key ``HOST``.
         _AppCase(_MinTwoKeysSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", True),
         _AppCase(_MinTwoKeysSettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", False),
@@ -486,7 +508,30 @@ class _AppCase(NamedTuple):
         _AppCase(_MaxOneKeySettings, ["DB__HOST=x", "DB__PASSWORD={secret}"], "pw", False),
         _AppCase(_MaxOneKeySettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", True),
         # A ciphertext parent with encrypted children only: nothing plaintext to judge.
-        _AppCase(_MinTwoKeysSettings, ["DB={secret}", "DB__C={secret}"], '{{"a":"b"}}', True),
+        _AppCase(_MinTwoKeysSettings, ["DB={secret}", "DB__C={secret}"], '{"a":"b"}', True),
+        # ``other`` writes ``db`` after it, so ``APP_DB__TYPO`` never reaches the model.
+        _AppCase(
+            _WrittenOverStrictSettings,
+            ["APP_DB__PORT=1", "APP_DB__TYPO={secret}", 'DB={{"port":2}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _WrittenOverStrictSettings,
+            ["APP_DB__PORT=1", "APP_DB__TYPO={secret}", "DB__PORT=2"],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _WrittenOverStrictSettings, ["APP_DB__PORT=1", "APP_DB__TYPO={secret}"], "x", False
+        ),
+        _AppCase(
+            _WrittenOverMaxSettings, ["APP_DB__X={secret}", "APP_DB__Y=1", "DB__A=1"], "y", True
+        ),
+        # The model reads ``db``'s empty ``APP_DB``, which has no ``port``: the encrypted
+        # ``DB__PORT`` of ``other`` never reaches it, and once hid the missing ``port``.
+        _AppCase(_AliasFirstSettings, ["DB__PORT={secret}", "APP_DB={{}}"], "5433", False),
+        _AppCase(_AliasFirstSettings, ["DB__PORT={secret}"], "5433", True),
     ],
     ids=[
         "legacy",
@@ -498,28 +543,99 @@ class _AppCase(NamedTuple):
         "max-over",
         "max-same",
         "cipher-parent",
+        "written-over",
+        "written-over-nested",
+        "typo-read",
+        "max-written-over",
+        "port-hidden",
+        "port-read",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
 ) -> None:
     """Each verdict on an encrypted nested key matches the app's on the decrypted file."""
-    _without_env(
-        monkeypatch,
-        "DB",
-        "DB__P",
-        "DB__LEGACY",
-        "DB__HOST",
-        "DB__PASSWORD",
-        "DB__C",
-        "APP_DB",
-        "APP_DB__PORT",
-    )
-    lines = "\n".join(case.lines) + "\n"
-    plain = case.plain.replace("{{", "{").replace("}}", "}")
+    result = _app_case_result(monkeypatch, tmp_path, case)
 
-    assert _app_loads(case.settings_cls, tmp_path, lines.format(secret=plain)) is case.app_loads
-    result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+    assert result.valid is case.app_loads, result.type_errors
+
+
+_APP_CASE_ENV = (
+    "DB",
+    "DB__P",
+    "DB__LEGACY",
+    "DB__HOST",
+    "DB__PASSWORD",
+    "DB__C",
+    "DB__PORT",
+    "DB__A",
+    "APP_DB",
+    "APP_DB__PORT",
+    "APP_DB__TYPO",
+    "APP_DB__X",
+    "APP_DB__Y",
+)
+
+
+def _app_case_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> ValidationResult:
+    """Check the app's verdict on the decrypted file, and validate the encrypted one."""
+    _without_env(monkeypatch, *_APP_CASE_ENV)
+    lines = "\n".join(case.lines) + "\n"
+
+    assert (
+        _app_loads(case.settings_cls, tmp_path, lines.format(secret=case.plain)) is case.app_loads
+    )
+    return _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+
+class _NamedFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: _Port
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+class _NamedFirstMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[str, str] = Field(default_factory=dict, alias="db")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
+        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
+    ],
+    ids=["required", "min-length"],
+)
+def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """The model reports ``db``'s error at the key ``other`` reads by alias too (#1143).
+
+    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate puts it on ``other``.
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    if not result.valid and set(result.type_errors) == {"other"}:
+        pytest.xfail("an error in db's value is put on other, by its alias (#1143)")
+    assert result.valid is case.app_loads, result.type_errors
+
+
+def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``db`` writes ``{}`` over ``other``'s encrypted ``DB``, so ``other`` gets no ``port``.
+
+    The ciphertext of ``other`` is left out of the check, and validate passed (#1144).
+    """
+    case = _AppCase(_AliasFirstSettings, ["DB={secret}", "APP_DB={{}}"], '{"port": 5433}', False)
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    if result.valid:
+        pytest.xfail("a ciphertext a later field writes over still excuses its errors (#1144)")
     assert result.valid is case.app_loads, result.type_errors
 
 

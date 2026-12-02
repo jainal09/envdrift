@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from types import UnionType
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, get_args, get_origin
 
-import annotated_types
 import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
@@ -770,8 +769,10 @@ class _NestedConstraintState:
     # Fields whose direct value reaches the model whole (``DB=null``, ``env_parse_none_str``),
     # with no nested input merged into it, as the env source merges only into a mapping.
     unmerged_fields: set[str] = field(default_factory=set)
-    # The mapping each field's nested pass feeds the model, ancestors of encrypted leaves seeded.
+    # The value each field's nested pass feeds the model, ancestors of encrypted leaves seeded.
     field_inputs: dict[str, Any] = field(default_factory=dict)
+    # The input key each field's nested pass writes its value under.
+    field_keys: dict[str, str] = field(default_factory=dict)
 
 
 def _partition_nested_vars(
@@ -830,12 +831,9 @@ def _model_input_keys(name: str, info: Any, config: Mapping[str, Any]) -> list[t
     ``validation_alias="p"``, ``legacy`` is an extra input.
     """
     alias = info.validation_alias if info.validation_alias is not None else info.alias
-    by_alias = config.get("validate_by_alias") is not False
-    keys: list[tuple[str, bool]] = []
-    if alias is None or not by_alias or _validates_by_name(config):
-        keys.append((name, False))
-    if alias is None or not by_alias:
-        return keys
+    if alias is None or config.get("validate_by_alias") is False:
+        return [(name, False)]
+    keys: list[tuple[str, bool]] = [(name, False)] if _validates_by_name(config) else []
     for choice in alias.choices if isinstance(alias, pydantic.AliasChoices) else [alias]:
         if isinstance(choice, str):
             keys.append((choice, False))
@@ -901,9 +899,7 @@ def _record_undeclared_encrypted_keys(
     rejects it whatever its value: ``DB__TYPO=encrypted:...`` under a ``Db`` that forbids
     extras passed a file the app rejects.
     """
-    for field_name, rel_path in sorted(state.encrypted_locs):
-        if field_name in state.unmerged_fields:
-            continue
+    for field_name, rel_path in sorted(state.encrypted_locs):  # of fields the model reads
         field_meta = schema.fields.get(field_name)
         if field_meta is None:  # pragma: no cover - locations come from the schema's fields
             continue
@@ -924,17 +920,10 @@ def _record_encrypted_keys_over_max_length(
     ``dict[str, str]`` with ``max_length=1`` two keys, and validate passed a file the app
     rejects. A key the mapping already holds as written counts once.
     """
-    children: dict[tuple[str, tuple[str, ...]], set[str]] = {}
-    for field_name, rel_path, is_enc in state.nested_var_order:
-        if is_enc and field_name in state.field_inputs:
-            children.setdefault((field_name, rel_path[:-1]), set()).add(rel_path[-1])
-    for (field_name, parent), keys in sorted(children.items()):
-        max_len = _mapping_max_length(schema, field_name, parent)
-        mapping = _mapping_at(state.field_inputs[field_name], parent, schema.case_sensitive)
-        if max_len is None or mapping is None:
-            continue
-        count = len(set(mapping) | keys)
-        if count > max_len:
+    for (field_name, parent), keys in sorted(_encrypted_keys_by_mapping(state).items()):
+        over = _key_count_over_max_length(schema, state, (field_name, parent), keys)
+        if over is not None:
+            max_len, count = over
             where = f"{'.'.join(parent)}: " if parent else ""
             result.type_errors.setdefault(
                 field_name,
@@ -942,6 +931,33 @@ def _record_encrypted_keys_over_max_length(
                 f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
                 "counting its encrypted keys",
             )
+
+
+def _encrypted_keys_by_mapping(
+    state: _NestedConstraintState,
+) -> dict[tuple[str, tuple[str, ...]], set[str]]:
+    """The encrypted keys under each mapping a field's nested pass feeds the model."""
+    children: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    for field_name, rel_path, is_enc in state.nested_var_order:
+        if is_enc and field_name in state.field_inputs:
+            children.setdefault((field_name, rel_path[:-1]), set()).add(rel_path[-1])
+    return children
+
+
+def _key_count_over_max_length(
+    schema: SchemaMetadata,
+    state: _NestedConstraintState,
+    at: tuple[str, tuple[str, ...]],
+    keys: set[str],
+) -> tuple[int, int] | None:
+    """The ``max_length`` of the mapping ``at`` and its key count with ``keys``, when over it."""
+    field_name, parent = at
+    max_len = _mapping_max_length(schema, field_name, parent)
+    mapping = _mapping_at(state.field_inputs[field_name], parent, schema.case_sensitive)
+    if max_len is None or mapping is None:
+        return None
+    count = len(set(mapping) | keys)
+    return (max_len, count) if count > max_len else None
 
 
 def _mapping_max_length(
@@ -956,10 +972,9 @@ def _mapping_max_length(
             return None
     if info is None:
         return None
-    limits = (
-        m for m in info.metadata if isinstance(m, (annotated_types.MaxLen, annotated_types.Len))
-    )
-    return next((m.max_length for m in limits if m.max_length is not None), None)
+    # ``Field(max_length=...)`` and ``Len`` both carry it as ``max_length``.
+    limits = (getattr(m, "max_length", None) for m in info.metadata)
+    return next((limit for limit in limits if isinstance(limit, int)), None)
 
 
 def _mapping_at(
@@ -1057,6 +1072,11 @@ class _NestedWrite(NamedTuple):
     # A field declared later writes the same input key (``_key_written_later``).
     written_later: bool
 
+    @property
+    def merges_nested_input(self) -> bool:
+        """Whether the env source merges nested input into the value: only into a mapping."""
+        return not self.has_direct_input or isinstance(self.prepared, dict)
+
 
 def _store_nested_field_value(
     dotenv_source: _ParsedDotEnvSource,
@@ -1075,6 +1095,9 @@ def _store_nested_field_value(
     when the file sets the field directly: ``DATABASE=null`` merges no nested input in the
     app, which reports ``DATABASE`` missing.
     """
+    state.field_keys[field_name] = write.field_key
+    if not write.merges_nested_input:
+        state.unmerged_fields.add(field_name)
     _drop_own_direct_inputs(field_name, field_meta, values, key_owners)
     if write.written_later:
         return
@@ -1208,17 +1231,9 @@ def _collect_nested_constraint_values(
                 found,
                 prepared,
                 bool(enc_vars),
-                _effective_field_binding(
-                    field_meta,
-                    env_by_name,
-                    schema.case_sensitive,
-                    ignore_empty=schema.env_ignore_empty,
-                )
-                is not None,
+                _binds_directly(field_meta, env_by_name, schema),
                 _key_written_later(field_key, later, owners, ciphertext_fields),
             )
-            if write.has_direct_input and not isinstance(prepared, dict):
-                state.unmerged_fields.add(field_name)
             _store_nested_field_value(
                 dotenv_source,
                 field_name,
@@ -1230,7 +1245,49 @@ def _collect_nested_constraint_values(
                 owners,
             )
 
+    _forget_unread_nested_inputs(state, declared, owners, ciphertext_fields)
     return state
+
+
+def _binds_directly(
+    field_meta: FieldMetadata, env_by_name: dict[str, EnvVar], schema: SchemaMetadata
+) -> bool:
+    """Whether the file binds the field directly too (``DATABASE=...``), even to JSON null."""
+    binding = _effective_field_binding(
+        field_meta, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
+    )
+    return binding is not None
+
+
+def _forget_unread_nested_inputs(
+    state: _NestedConstraintState,
+    declared: list[str],
+    key_owners: Mapping[str, set[str]],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+) -> None:
+    """Forget the nested input of each field the model does not read it for.
+
+    The env source merges nested input only into a mapping (``unmerged_fields``: ``DB=null``
+    reaches the model whole). And a field declared later that writes the same input key
+    writes it last: the model reads that field's ``DB={"port": 2}`` at ``db``, not the
+    ``APP_DB__TYPO`` of ``db`` before it. Such encrypted keys neither fail the file nor hide
+    an error in the value the model reads: ``port`` missing from a later ``APP_DB={}``
+    passed.
+    """
+    keys = {**state.field_keys, **{name: key for name, (key, _) in ciphertext_fields.items()}}
+    written_over = {
+        name
+        for index, name in enumerate(declared)
+        if name in keys
+        and _key_written_later(keys[name], declared[index + 1 :], key_owners, ciphertext_fields)
+    }
+    unread = state.unmerged_fields | written_over
+    state.encrypted_locs = {loc for loc in state.encrypted_locs if loc[0] not in unread}
+    state.nested_var_order = [entry for entry in state.nested_var_order if entry[0] not in unread]
+    state.encrypted_nested_fields -= unread
+    state.seeded_dict_fields -= unread
+    for name in unread:
+        state.field_inputs.pop(name, None)
 
 
 def _constraint_error_entry(

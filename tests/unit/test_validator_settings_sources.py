@@ -295,7 +295,7 @@ class _DroppingInitSettings(BaseSettings):
     port: int = Field(default=1, ge=1)
 
     def __init__(self, **kwargs: Any) -> None:
-        super().__init__()  # takes the file's values, then builds from its own sources
+        super().__init__()  # ignores the kwargs, so it builds from the process env and env_file
 
 
 class _RequiredArgInitSettings(BaseSettings):

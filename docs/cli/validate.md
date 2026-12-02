@@ -48,7 +48,12 @@ Type validation mirrors what the real app does at startup:
 - `SettingsConfigDict(env_nested_delimiter="__")` (and `env_nested_max_split`) explodes
   nested variables (`DATABASE__URL`, `DATABASE__POOL_SIZE`) into complex fields, satisfying
   required nested models without flagging the exploded names as extra variables and
-  validating nested field types and constraints.
+  validating nested field types and constraints. An encrypted nested key still counts as a
+  key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
+  declare, and a mapping's `max_length` counts it. A nested input the model never reads is
+  not checked: the field is set directly to a value that is not a mapping
+  (`DATABASE=null`), or a field declared later writes the same input key, and its value is
+  the one the model reads.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.
