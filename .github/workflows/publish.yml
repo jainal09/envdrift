@@ -39,7 +39,7 @@ jobs:
 
       - name: Run tests
         # GH_TOKEN is required: this runs the WHOLE suite, integration tests
-        # included, and test_dev_stack_hygiene's upstream-tag guard shells out
+        # included, and test_renovate_coverage's upstream-tag guard shells out
         # to `gh api`. Without it the guard skips — in the last gate before
         # publishing, which is exactly where a frozen Renovate pin should be
         # caught.
