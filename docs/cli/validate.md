@@ -104,8 +104,8 @@ Type validation mirrors what the real app does at startup:
   `API_KEY`, and on Python 3.12 and later `type(API_KEY)`, `functools.partial(type)(API_KEY)`,
   and `isinstance(API_KEY, typing.Optional[str])` do as well (via `sys.monitoring`; on Python
   3.11, which has no `sys.monitoring`, those `type(...)` and `typing.Optional` checks are
-  undetected, as are calls that reach `type` without passing it the value first, such as
-  `map(type, ...)`, `map(functools.partial(type), ...)` and `type.__call__(type, API_KEY)`,
+  undetected, as are calls that reach `type` indirectly, such as `map(type, ...)`,
+  `map(functools.partial(type), ...)` and `type.__call__(type, API_KEY)`,
   on all Python versions — both tracked in [#1138](https://github.com/jainal09/envdrift/issues/1138); if
   all six `sys.monitoring` tool IDs are already occupied on Python 3.12+, `validate` fails
   closed). Calling `type()` on plaintext fields or unrelated classes continues to work normally.

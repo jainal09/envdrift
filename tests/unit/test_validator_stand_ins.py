@@ -8,6 +8,7 @@ find one, and the ciphertext for the field's own checks (#1032, #1034, #1127).
 from __future__ import annotations
 
 import builtins
+import functools
 import re
 import sys
 import threading
@@ -626,11 +627,22 @@ class TestStandInTypeChecks:
         assert all(obs == (True, True, True, True) for obs in observations)
         assert builtins.type is real_type
 
-    def test_c_dispatched_map_type_probe_fails_closed(self, tmp_path, monkeypatch):
-        """``next(map(type, (self.API_KEY,)))`` invokes ``type`` from C (tracked in #1138).
+    @pytest.mark.parametrize(
+        "probe",
+        [
+            lambda value: next(map(type, (value,))),
+            lambda value: next(map(functools.partial(type), (value,))),
+            lambda value: type.__call__(type, value),
+        ],
+        ids=["map-type", "map-partial-type", "type-dunder-call"],
+    )
+    def test_indirect_type_call_probe_fails_closed(self, tmp_path, monkeypatch, probe):
+        """Calls that reach ``type`` indirectly are not seen by the guard (tracked in #1138).
 
-        Only the known gap, a valid verdict, is an expected failure. Any other verdict must
-        carry the diagnostic the direct ``type()`` probe gets, not just any model error.
+        ``map`` calls ``type`` from C, and ``type.__call__(type, value)`` passes ``type`` as
+        the first argument, so ``sys.monitoring`` never sees the stand-in. Only that known
+        gap, a valid verdict, is an expected failure. Any other verdict must carry the
+        diagnostic the direct ``type()`` probe gets, not just any model error.
         """
 
         class Settings(BaseSettings):
@@ -639,7 +651,7 @@ class TestStandInTypeChecks:
 
             @model_validator(mode="after")
             def check_port(self):
-                if next(map(type, (self.API_KEY,))) is str and self.PORT <= 0:
+                if probe(self.API_KEY) is str and self.PORT <= 0:
                     raise ValueError("PORT must be positive")
                 return self
 
@@ -649,9 +661,7 @@ class TestStandInTypeChecks:
         result = _validate(env_file, Settings)
 
         if result.valid:
-            pytest.xfail(
-                "C-dispatched map(type, ...) does not emit Python CALL with element (#1138)"
-            )
+            pytest.xfail("an indirect call reaches type without a CALL event on the value (#1138)")
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):

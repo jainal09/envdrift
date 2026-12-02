@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Annotated, Literal, TypeVar
 
 import pytest
-from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from typing_extensions import TypeAliasType
 
 from envdrift.core.parser import EnvParser
@@ -22,11 +22,12 @@ from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
 
 def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> bool:
+    """Whether the app starts on ``text``; only its own startup errors count as a refusal."""
     env_file = tmp_path / ".env.app"
     env_file.write_text(text, encoding="utf-8")
     try:
         settings_cls(_env_file=str(env_file))
-    except Exception:
+    except (ValidationError, SettingsError):
         return False
     return True
 
@@ -195,7 +196,7 @@ class _TaggedUnionSettings(BaseSettings):
         (_TaggedUnionSettings, ["DATABASE__KIND=oracle", "DATABASE__PASSWORD={secret}"], False),
     ],
 )
-def test_union_of_models_with_an_encrypted_leaf_passes_when_one_member_does(
+def test_union_of_models_with_an_encrypted_leaf_is_judged_by_its_members(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     settings_cls: type[BaseSettings],
@@ -210,7 +211,9 @@ def test_union_of_models_with_an_encrypted_leaf_passes_when_one_member_does(
     result = _validate(settings_cls, encrypted)
     assert result.valid is expected_valid, result.type_errors
     if expected_valid is False:
-        assert "password" not in result.type_errors.get("database", "")
+        # Both members reject ``kind``; the encrypted password is not the reason.
+        assert "kind" in result.type_errors["database"], result.type_errors
+        assert "password" not in result.type_errors["database"]
 
 
 class _NoPrefixTargetSettings(BaseSettings):

@@ -886,15 +886,7 @@ def _store_nested_field_value(
     Nothing is stored when ``written_later``: a field declared after this one writes the
     same input key, and the model reads that field's value there (``_key_written_later``).
     """
-    had_parent_input = any(
-        field_name in key_owners.get(stale_key, ()) for stale_key in _field_input_keys(field_meta)
-    )
-    for stale_key in _field_input_keys(field_meta):
-        owners = key_owners.get(stale_key)
-        if owners is not None and field_name in owners:
-            owners.discard(field_name)
-            if not owners:
-                values.pop(stale_key, None)
+    had_parent_input = _drop_own_direct_inputs(field_name, field_meta, values, key_owners)
     if written_later:
         return
     if found:
@@ -911,6 +903,27 @@ def _store_nested_field_value(
         )
         state.seeded_dict_fields.add(field_name)
         key_owners.setdefault(field_key, set()).add(field_name)
+
+
+def _drop_own_direct_inputs(
+    field_name: str,
+    field_meta: FieldMetadata,
+    values: dict[str, Any],
+    key_owners: dict[str, set[str]],
+) -> bool:
+    """Drop the direct inputs of ``field_name`` its nested value replaces; whether it had one.
+
+    A key another field also writes keeps that field's value.
+    """
+    had_input = False
+    for stale_key in _field_input_keys(field_meta):
+        owners = key_owners.get(stale_key)
+        if owners is not None and field_name in owners:
+            had_input = True
+            owners.discard(field_name)
+            if not owners:
+                values.pop(stale_key, None)
+    return had_input
 
 
 def _key_written_later(
@@ -1615,14 +1628,28 @@ def _record_constraint_errors(
     passing = _unions_passing_with_encrypted_inputs(errors, alias_to_field, unions, ctx)
     for err in errors:
         entry = _constraint_error_entry(schema, alias_to_field, err)
-        if entry is None or entry[0] in passing:
+        judged = _as_judged(err, entry, unions, passing)
+        if entry is None or judged is None:
             continue
-        if entry[0] in unions:
-            err = _without_union_member(err)
-        message = _constraint_message(err, entry, ctx)
+        message = _constraint_message(judged, entry, ctx)
         if message is not None:
             # Don't override a base-type message the heuristic already set.
             result.type_errors.setdefault(entry[0], message)
+
+
+def _as_judged(
+    err: Mapping[str, Any],
+    entry: tuple[str, str] | None,
+    unions: Collection[str],
+    passing: Collection[str],
+) -> Mapping[str, Any] | None:
+    """``err`` as the constraint pass judges it: None when a passing union field drops it.
+
+    A union field's error is judged without its member's tag (``_without_union_member``).
+    """
+    if entry is None or entry[0] in passing:
+        return None
+    return _without_union_member(err) if entry[0] in unions else err
 
 
 def _is_union_of_several(tp: Any) -> bool:
