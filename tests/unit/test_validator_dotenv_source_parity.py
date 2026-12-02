@@ -13,9 +13,11 @@ from typing import Annotated, Literal, TypeVar
 import pytest
 from pydantic import (
     AliasChoices,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
+    Json,
     ValidationError,
     field_validator,
     model_validator,
@@ -85,7 +87,9 @@ def test_nested_input_of_a_complex_field_feeds_no_fallback(
     text: str,
     expected_valid: bool,
 ) -> None:
-    _without_env(monkeypatch, "APP_DB", "APP_DB__PORT", "DB__PORT", "DB")
+    _without_env(
+        monkeypatch, "APP_DB", "APP_DB__PORT", "DB__PORT", "DB", "APP_DB_X_PORT", "DB_X_PORT"
+    )
 
     assert _app_loads(settings_cls, tmp_path, text) is expected_valid
     result = _validate(settings_cls, text)
@@ -340,6 +344,51 @@ class _LaxNestedSettings(BaseSettings):
     db: _LaxDb
 
 
+class _OptionalStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictDb | None = None
+
+
+class _AliasedStrictDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(alias="p")
+
+
+class _AliasedStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasedStrictDb
+
+
+class _ConnPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasPath("conn", "port"))
+
+
+class _PortListDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasPath("ports", 0))
+
+
+class _ChoiceOrPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _ConnPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDb
+
+
+class _PortListSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _PortListDb
+
+
+class _ChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ChoiceOrPathDb
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "lines", "expected_valid"),
     [
@@ -347,6 +396,11 @@ class _LaxNestedSettings(BaseSettings):
         (_StrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
         (_StrictNestedSettings, ["DB__PORT={secret}"], True),
         (_LaxNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], True),
+        (_OptionalStrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
+        # ``p`` is the field's alias, so the model declares it.
+        (_AliasedStrictNestedSettings, ["DB__P={secret}"], True),
+        # A model that reads ``conn`` by path still forbids a key it does not read.
+        (_ConnPathSettings, ['DB__CONN={{"port": 5432}}', "DB__TYPO={secret}"], False),
     ],
 )
 def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
@@ -356,7 +410,7 @@ def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
     lines: list[str],
     expected_valid: bool,
 ) -> None:
-    _without_env(monkeypatch, "DB", "DB__PORT", "DB__TYPO")
+    _without_env(monkeypatch, "DB", "DB__PORT", "DB__TYPO", "DB__CONN", "DB__P")
     encrypted = "\n".join(lines).format(secret=_dotenvx_ciphertext(8)) + "\n"
     decrypted = "\n".join(lines).format(secret="5433") + "\n"
 
@@ -365,6 +419,43 @@ def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
     assert result.valid is expected_valid, result.type_errors
     if expected_valid is False:
         assert "typo" in result.type_errors["db"]
+
+
+_ALIAS_PATH_GAP = pytest.mark.xfail(
+    strict=False, reason="a missing or extra error the omitted ciphertext causes is kept (#1141)"
+)
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "line", "plain"),
+    [
+        # The model reads into the key's value by path, so it does not forbid the key.
+        (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+        (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
+        (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
+        pytest.param(_ConnPathSettings, "DB__CONN__PORT={secret}", "5433", marks=_ALIAS_PATH_GAP),
+        pytest.param(
+            _ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}', marks=_ALIAS_PATH_GAP
+        ),
+    ],
+)
+def test_encrypted_nested_key_an_alias_path_reads_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    line: str,
+    plain: str,
+) -> None:
+    """An encrypted key that heads a model's ``AliasPath`` is declared, as the app reads it.
+
+    ``DB__CONN=encrypted:...`` failed as ``conn: Extra inputs are not permitted`` under a
+    model that reads ``conn.port``, a file the app loads.
+    """
+    _without_env(monkeypatch, "DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
+
+    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is True
+    result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
+    assert result.valid is True, result.type_errors
 
 
 class _RawFallbackSettings(BaseSettings):
@@ -404,3 +495,37 @@ def test_diff_compares_a_raw_fallback_as_the_text_the_app_gets(
     )
 
     assert result.has_drift is expected_drift
+
+
+class _SharedRawFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="ignore")
+    parsed: Json[list[int]] = Field(default_factory=list, alias="items")
+    text: list[int] | str = Field(default="", alias="items")
+
+
+def test_diff_compares_every_field_a_raw_fallback_sets_as_raw_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Both fields read ``items`` raw: ``text`` holds two strings, so the files drift.
+
+    The second field was compared with JSON decoding, and only ``parsed`` reads the two the
+    same, so ``diff`` reported no drift.
+    """
+    _without_env(monkeypatch, "ITEMS", "APP_ITEMS")
+    app1 = tmp_path / "one.env"
+    app2 = tmp_path / "two.env"
+    app1.write_text("items=[1]\n", encoding="utf-8")
+    app2.write_text("items=[ 1 ]\n", encoding="utf-8")
+    loaded1 = _SharedRawFallbackSettings(_env_file=str(app1))
+    loaded2 = _SharedRawFallbackSettings(_env_file=str(app2))
+    assert loaded1.parsed == loaded2.parsed
+    assert loaded1.text != loaded2.text
+
+    schema = SchemaLoader().extract_metadata(_SharedRawFallbackSettings)
+    result = DiffEngine().diff(
+        EnvParser().parse_string("items=[1]\n"),
+        EnvParser().parse_string("items=[ 1 ]\n"),
+        schema=schema,
+    )
+
+    assert [(d.name, d.diff_type.value) for d in result.differences] == [("items", "changed")]

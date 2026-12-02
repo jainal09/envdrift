@@ -55,6 +55,12 @@ Type validation mirrors what the real app does at startup:
 - Integer parsing is ASCII-only, matching Pydantic (fullwidth digits are rejected).
 - Model-level `SettingsConfigDict(str_min_length=..., str_max_length=...)` limits
   are enforced even when string fields have no individual `Field` constraints.
+- The model's own checks judge the file alone: envdrift builds the model from the file's
+  values as its one settings source, not from the process environment or the model's own
+  `env_file`. A settings class whose own `__init__` cannot take pydantic-settings sources
+  (a fixed signature without `**kwargs`) could get the values only as init kwargs, which
+  read both, so when it has checks to run, validation fails, saying its validators could
+  not judge the file.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
   checked against its field's constraints, since its plaintext is unknown. Nor is the

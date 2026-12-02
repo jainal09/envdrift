@@ -259,30 +259,6 @@ def _effective_field_binding(
     return next(iter(entries.values()))
 
 
-def _bound_env_binding(
-    fm: FieldMetadata,
-    env_by_name: dict[str, EnvVar],
-    case_sensitive: bool = False,
-    ignore_empty: bool = False,
-) -> tuple[str, EnvVar] | None:
-    """Return the declared name and value of the winning candidate."""
-    effective = _effective_field_binding(fm, env_by_name, case_sensitive, ignore_empty)
-    if effective is None:
-        return None
-    return effective.env_name, effective.env_var
-
-
-def _bound_env_var(
-    fm: FieldMetadata,
-    env_by_name: dict[str, EnvVar],
-    case_sensitive: bool = False,
-    ignore_empty: bool = False,
-) -> EnvVar | None:
-    """Return the first candidate value pydantic-settings would bind."""
-    binding = _bound_env_binding(fm, env_by_name, case_sensitive, ignore_empty)
-    return binding[1] if binding is not None else None
-
-
 def _nested_prefixes_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> tuple[str, ...]:
     """``<binding><delimiter>`` prefixes for a complex field, or ``()``."""
     delim = schema.env_nested_delimiter
@@ -548,6 +524,8 @@ def _unconsumed_field_entries(
     schema: SchemaMetadata, env_by_name: Mapping[str, EnvVar]
 ) -> list[_EffectiveFieldBinding]:
     """Input entries written by ``DotEnvSettingsSource`` that no field's winner consumes."""
+    if not any(fm.dotenv_fallback_bindings for fm in schema.fields.values()):
+        return []  # each field writes one entry at most, and it is that field's winner
     entries_per_field = [
         _effective_field_entries(
             fm, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
@@ -723,6 +701,24 @@ def _merge_unconsumed_plaintext_entries(
             values[entry.input_key] = entry.env_var.value
 
 
+def _ciphertext_fields(
+    bound: list[tuple[str, FieldMetadata, str, str, bool]],
+) -> dict[str, tuple[str, str]]:
+    """The bound fields the model would get ciphertext for: name to (input key, ciphertext).
+
+    A field gets ciphertext when its own value is ciphertext, or when a later field that
+    writes the same input key leaves ciphertext there.
+    """
+    read_by_key = {key: value for _, _, key, value, _ in bound}
+    found: dict[str, tuple[str, str]] = {}
+    for field_name, _, key, value, _ in bound:
+        if _is_ciphertext(value):
+            found[field_name] = (key, value)
+        elif _is_ciphertext(read_by_key[key]):
+            found[field_name] = (key, read_by_key[key])
+    return found
+
+
 def _collect_constraint_values(
     schema: SchemaMetadata,
     env_by_name: dict[str, EnvVar],
@@ -739,26 +735,21 @@ def _collect_constraint_values(
     ``env_ignore_empty`` says they're unset).
     """
     bound = _bound_values(schema, env_by_name)
-    read_by_key = {key: value for _, _, key, value, _ in bound}
-    values: dict[str, Any] = {}
-    ciphertext_fields: dict[str, tuple[str, str]] = {}
+    ciphertext_fields = _ciphertext_fields(bound)
+    # Ciphertext is not judged, and a field that already failed its type check is not fed.
     already_failed = result.type_errors if result is not None else {}
-
-    for field_name, field_meta, model_input_key, value, raw_only in bound:
-        read = read_by_key[model_input_key]
-        if _is_ciphertext(value) or _is_ciphertext(read):
-            ciphertext_fields[field_name] = (
-                model_input_key,
-                value if _is_ciphertext(value) else read,
-            )
-            continue
-        if field_name in already_failed:
-            continue
+    to_feed = [
+        entry
+        for entry in bound
+        if entry[0] not in ciphertext_fields and entry[0] not in already_failed
+    ]
+    owners = key_owners if key_owners is not None else {}
+    values: dict[str, Any] = {}
+    for field_name, field_meta, model_input_key, value, raw_only in to_feed:
         fed = _input_value(field_meta, model_input_key, value, schema, raw_only=raw_only)
         if fed is not _NOT_FED:
             values[model_input_key] = fed
-            if key_owners is not None:
-                key_owners.setdefault(model_input_key, set()).add(field_name)
+            owners.setdefault(model_input_key, set()).add(field_name)
 
     if feed_unconsumed:
         # Under ``check_extra=False`` an extra is ignored, so it must not stop the model's
@@ -823,23 +814,42 @@ def _nested_model_class(tp: Any) -> type[pydantic.BaseModel] | None:
     return None
 
 
+# What ``_model_field_for_key`` gives for a key that only heads a longer ``AliasPath``.
+_PATH_HEAD = object()
+
+
+def _model_input_keys(name: str, info: Any) -> list[tuple[str, bool]]:
+    """Each key a model field may be read from, and whether it heads a longer ``AliasPath``."""
+    keys = [(name, False)]
+    if isinstance(info.alias, str):
+        keys.append((info.alias, False))
+    choice = info.validation_alias
+    for alias in choice.choices if isinstance(choice, pydantic.AliasChoices) else [choice]:
+        if isinstance(alias, str):
+            keys.append((alias, False))
+        elif isinstance(alias, pydantic.AliasPath) and isinstance(alias.path[0], str):
+            keys.append((alias.path[0], len(alias.path) > 1))
+    return keys
+
+
 def _model_field_for_key(
     model: type[pydantic.BaseModel], key: str, case_sensitive: bool
 ) -> Any | None:
-    """The field of ``model`` the nested key ``key`` sets, by its name or an alias, or None."""
+    """The field of ``model`` the nested key ``key`` sets, by its name or an alias, or None.
+
+    A key that only heads a longer ``AliasPath`` gives ``_PATH_HEAD``: the model reads into
+    its value as a plain mapping, so no key below it is the model's to forbid.
+    """
     want = key if case_sensitive else key.lower()
+    found: Any | None = None
     for name, info in model.model_fields.items():
-        names = [name]
-        if isinstance(info.alias, str):
-            names.append(info.alias)
-        choice = info.validation_alias
-        if isinstance(choice, str):
-            names.append(choice)
-        elif isinstance(choice, pydantic.AliasChoices):
-            names.extend(alias for alias in choice.choices if isinstance(alias, str))
-        if any((n if case_sensitive else n.lower()) == want for n in names):
-            return info
-    return None
+        for input_key, heads_path in _model_input_keys(name, info):
+            if (input_key if case_sensitive else input_key.lower()) != want:
+                continue
+            if not heads_path:
+                return info
+            found = _PATH_HEAD
+    return found
 
 
 def _undeclared_nested_key(
@@ -848,7 +858,8 @@ def _undeclared_nested_key(
     """The leading part of ``rel_path`` a nested model with ``extra="forbid"`` does not declare.
 
     Empty when the model declares every key, or allows extras, or the path leaves nested
-    models (a ``dict``, a union of models): there the value decides, and it is encrypted.
+    models (a ``dict``, a union of models, the mapping an ``AliasPath`` reads into): there
+    the value decides, and it is encrypted.
     """
     for depth, key in enumerate(rel_path):
         model = _nested_model_class(tp)
@@ -858,6 +869,8 @@ def _undeclared_nested_key(
         if info is None:
             forbids = model.model_config.get("extra") == "forbid"
             return rel_path[: depth + 1] if forbids else ()
+        if info is _PATH_HEAD:
+            return ()
         tp = info.annotation
     return ()
 
@@ -1358,12 +1371,9 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
     picked one with ``next(iter(set))``: when two fields shared an alias, the verdict
     changed with Python's hash seed (#1139). ``__init__`` also read the process environment
     and the model's own ``env_file``, so an exported ``PORT=0`` failed a file without
-    ``PORT``. The default source stays, for ``nested_model_default_partial_update``.
+    ``PORT``. The default source stays, for ``nested_model_default_partial_update``. A model
+    whose own constructor cannot take the sources is not built (``_takes_build_sources``).
     """
-    if not _takes_build_sources(model):
-        # A constructor of the model's own that cannot take the sources still gets the values
-        # as it did before, as keywords: skipping its checks would pass what they reject.
-        return model.model_validate(values)
     sources = (
         _FileValuesSource(model, values),
         _pydantic_settings_sources.DefaultSettingsSource(model),
@@ -1376,7 +1386,9 @@ def _takes_build_sources(model: type[BaseSettings]) -> bool:
 
     ``BaseSettings.__init__`` does, and so does an override that passes ``**kwargs`` on. One
     with a fixed signature (``def __init__(self, port=None, _env_file=None)``) raised
-    ``TypeError`` before any check ran, and validate reported a pass.
+    ``TypeError`` before any check ran, and validate reported a pass. It can take the values
+    only as init kwargs, which also read the process environment and the model's own
+    ``env_file``: an exported ``TOKEN`` passed a file the app rejects without it.
     """
     init = model.__init__
     if init is pydantic_settings.BaseSettings.__init__:
@@ -2029,14 +2041,8 @@ class Validator:
         schema: SchemaMetadata,
     ) -> bool:
         """Whether ``field_meta`` is bound directly or via ``env_nested_delimiter``."""
-        if (
-            _bound_env_var(
-                field_meta,
-                env_by_name,
-                schema.case_sensitive,
-                ignore_empty=schema.env_ignore_empty,
-            )
-            is not None
+        if _effective_field_entries(
+            field_meta, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
         ):
             return True
         if not schema.env_nested_delimiter:
@@ -2213,6 +2219,14 @@ class Validator:
         """
         model_class = schema.model_class
         if model_class is None or not schema.has_constraints:
+            return
+        if not _takes_build_sources(model_class):
+            result.type_errors.setdefault(
+                MODEL_ERROR_KEY,
+                f"{model_class.__name__}.__init__ cannot take pydantic-settings sources, so "
+                "envdrift cannot build the model from this file alone, and the model's own "
+                "validators could not judge this file",
+            )
             return
 
         from pydantic import ValidationError

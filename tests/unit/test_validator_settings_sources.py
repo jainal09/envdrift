@@ -24,7 +24,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
-from envdrift.core.validator import ValidationResult, Validator
+from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
 from tests.validator_helpers import _without_env
 
 _SEEDS = range(12)
@@ -258,22 +258,62 @@ class _KwargsInitSettings(BaseSettings):
         super().__init__(**kwargs)
 
 
-@pytest.mark.parametrize("settings_cls", [_FixedInitSettings, _KwargsInitSettings])
-def test_model_with_its_own_constructor_is_still_checked(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+def test_model_with_its_own_kwargs_constructor_is_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A constructor that cannot take the file's values as a source still gets them checked.
-
-    A fixed signature raised ``TypeError`` on ``_build_sources`` before any check ran, and
-    validate reported a pass for ``PORT=0``, which the app rejects.
-    """
+    """A constructor that passes ``**kwargs`` on is built from the file alone and checked."""
     _without_env(monkeypatch, "PORT")
     env_file = tmp_path / ".env"
     env_file.write_text("PORT=0\n", encoding="utf-8")
     with pytest.raises(ValueError, match="greater than or equal to 1"):
-        settings_cls(_env_file=str(env_file))
+        _KwargsInitSettings(_env_file=str(env_file))
 
-    result = _validate(settings_cls, "PORT=0\n")
+    result = _validate(_KwargsInitSettings, "PORT=0\n")
 
     assert result.valid is False
     assert "port" in result.type_errors
+
+
+class _FixedInitProdSettings(BaseSettings):
+    mode: str = "dev"
+    token: str = ""
+
+    def __init__(self, mode: str = "dev", token: str | None = None) -> None:
+        if token is None:
+            super().__init__(mode=mode)
+        else:
+            super().__init__(mode=mode, token=token)
+
+    @model_validator(mode="after")
+    def _token_in_prod(self) -> _FixedInitProdSettings:
+        if self.mode == "prod" and not self.token:
+            raise ValueError("token is required in prod")
+        return self
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text"),
+    [
+        (_FixedInitSettings, "PORT=0\n"),
+        (_FixedInitSettings, "PORT=5\n"),
+        # Through the init kwargs the exported TOKEN reached the model and passed this file.
+        (_FixedInitProdSettings, "MODE=prod\n"),
+    ],
+)
+def test_constructor_that_cannot_take_the_file_alone_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], text: str
+) -> None:
+    """A fixed ``__init__`` can take the file's values only as init kwargs.
+
+    There pydantic-settings also reads the process environment and the model's own
+    ``env_file``, so the verdict would not be the file's: validate says the model's checks
+    could not judge it. A fixed signature raised ``TypeError`` on ``_build_sources`` before
+    any check ran, and validate once reported a pass for ``PORT=0``.
+    """
+    _without_env(monkeypatch, "PORT", "MODE", "TOKEN")
+    monkeypatch.setenv("TOKEN", "from-the-shell")
+
+    result = _validate(settings_cls, text)
+
+    assert result.valid is False
+    assert "could not judge this file" in result.type_errors[MODEL_ERROR_KEY]

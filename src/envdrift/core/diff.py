@@ -128,6 +128,8 @@ def _normalized_values_equal(
     """Compare two parsed env values under schema coercion and universal rules."""
     if value1 is None or value2 is None:
         return value1 == value2
+    if field_meta is None:  # no type to coerce through: only the universal rules apply
+        return _universal_strings_equal(value1, value2, allow_bool=True, allow_json=True)
     verdict, typed_coercion_failed = _compare_with_schema(value1, value2, field_meta, options)
     if verdict is not None:
         return verdict
@@ -143,9 +145,14 @@ def _entries_equal(
     field_meta: FieldMetadata | None,
     options: EnvDecodeOptions | None,
 ) -> bool:
-    """Compare two values strictly when ``options`` is ``None``, else normalized."""
+    """Compare two values strictly when ``options`` is ``None``, else normalized.
+
+    The same text is equal either way: it coerces to the same value, or fails the same way.
+    """
+    if value1 == value2:
+        return True
     if options is None:
-        return value1 == value2
+        return False
     return _normalized_values_equal(value1, value2, field_meta, options)
 
 
@@ -187,7 +194,8 @@ class _SchemaFields:
         """``options`` for ``var_name``, or the raw-text options when a fallback binds it.
 
         The fallback hands the model the text as written: ``items=[1]`` and ``items=[ 1 ]``
-        are two strings to a ``list[int] | str`` field, which JSON decoding made equal.
+        are two strings to a ``list[int] | str`` field, which JSON decoding made equal. A
+        fallback name is no field's primary name, so every field it sets reads it this way.
         """
         if options is None:
             return None
@@ -390,9 +398,10 @@ class DiffEngine:
             elif not _entries_equal(value1, value2, field_meta, var_options):
                 diff_type = DiffType.CHANGED
             elif other_fields and not all(
-                _entries_equal(value1, value2, f, decode_options) for f in other_fields
+                _entries_equal(value1, value2, f, var_options) for f in other_fields
             ):
                 # A name several fields share differs if any one of them reads it differently.
+                # They all read it the same way: no field's fallback is another's primary name.
                 diff_type = DiffType.CHANGED
             else:
                 diff_type = DiffType.UNCHANGED
