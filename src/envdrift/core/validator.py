@@ -1322,16 +1322,23 @@ def _applied_constraints(markers: Iterable[Any]) -> Iterator[tuple[str, Any]]:
     """The constraints pydantic reads from ``Annotated`` markers, in order: ``(name, value)``.
 
     It reads ``MinLen``, ``MaxLen`` and its own metadata (``Field(union_mode=...)``), with a
-    ``Field`` or a ``Len`` opened into the ones they hold (``_opened_markers``). An app's
-    own marker that has a ``min_length`` attribute sets nothing.
+    ``Field`` or a ``Len`` opened into the ones they hold (``_opened_markers``). Its own
+    metadata class may be the marker itself, unmade (``Annotated[int, Strict]``): then its
+    public class attributes are what it sets. An app's own marker that has a
+    ``min_length`` attribute sets nothing.
     """
     for marker in _opened_markers(markers):
         name = _LENGTH_MARKERS.get(type(marker))
+        unmade = isinstance(marker, type) and issubclass(marker, PydanticMetadata)
         if name is not None:
             yield name, getattr(marker, name)
-        elif isinstance(marker, PydanticMetadata):
-            given = getattr(marker, "__dict__", {})
-            yield from ((key, value) for key, value in given.items() if value is not None)
+        elif unmade or isinstance(marker, PydanticMetadata):
+            given = vars(marker) if unmade else getattr(marker, "__dict__", {})
+            yield from (
+                (key, value)
+                for key, value in given.items()
+                if value is not None and not key.startswith("_")
+            )
 
 
 def _has_length_limit(markers: Iterable[Any]) -> bool:

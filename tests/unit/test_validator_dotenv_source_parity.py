@@ -28,6 +28,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic._internal._fields import PydanticMetadata
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from typing_extensions import TypeAliasType
 
@@ -973,6 +974,31 @@ class _HintedMemberMinSettings(BaseSettings):
     ] = Field(default_factory=dict)
 
 
+# pydantic's own metadata class, used as the marker unmade, sets its class attributes.
+class _MinTwoMarker(PydanticMetadata):
+    min_length = 2
+
+
+class _LeftToRightMarker(PydanticMetadata):
+    union_mode = "left_to_right"
+
+
+class _UnmadeMinMemberSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[dict[int, str], _MinTwoMarker] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+class _UnmadeModeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], _LeftToRightMarker, Field(max_length=1)] = Field(
+        default_factory=dict
+    )
+
+
 # An explicit ``Tag`` labels a member's errors in place of ``dict[int,str]``.
 class _TaggedSharedMinSettings(BaseSettings):
     model_config = SettingsConfigDict(env_nested_delimiter="__")
@@ -1232,6 +1258,8 @@ class _AppCase(NamedTuple):
         _AppCase(_RealMinSettings, ["DB__A={secret}"], "y", False),
         _AppCase(_HintedModeSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
         _AppCase(_HintedMemberMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_UnmadeMinMemberSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnmadeModeSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
         # A member's own error comes under its ``Tag``, which matches it.
         _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
         _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}"], "y", False),
@@ -1348,6 +1376,8 @@ class _AppCase(NamedTuple):
         "real-min-still-holds",
         "app-marker-sets-no-union-mode",
         "member-app-marker-sets-no-min",
+        "member-unmade-pydantic-marker-min",
+        "union-unmade-pydantic-marker-mode",
         "tagged-shared-min-str-member-takes",
         "tagged-shared-min-one-key-short",
     ],
