@@ -10,13 +10,16 @@ import json
 import re
 import sys
 import threading
-from collections.abc import Collection, Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, is_dataclass
+from decimal import Decimal
+from enum import Enum
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    Literal,
     NamedTuple,
     NoReturn,
     Union,
@@ -39,6 +42,7 @@ from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_v
 from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
+    _peel_annotation_step,
     _unwrap_annotation,
     coerce_env_value,
     decoding_disabled,
@@ -1158,7 +1162,7 @@ def _count_verdict(info: Any, counts: set[int] | None, keys: set[str]) -> str | 
 
 def _length_problem(info: Any, count: int) -> str | None:
     """How a mapping of ``count`` keys breaks its ``max_length`` or ``min_length``, if it does."""
-    max_len, min_len = _max_length_of(info), _min_length_of(info)
+    max_len, min_len = _field_limit(info, "max_length"), _field_limit(info, "min_length")
     if max_len is not None and count > max_len:
         limit, bound = max_len, "most"
     elif min_len is not None and count < min_len:
@@ -1224,42 +1228,87 @@ def _mapping_field(
     return info, owner
 
 
-def _mapping_field_info(
-    schema: SchemaMetadata, field_name: str, parent: tuple[str, ...]
-) -> Any | None:
-    """The field info of the mapping at ``parent`` under a field, through nested models."""
-    return _mapping_field(schema, field_name, parent)[0]
+def _field_limit(info: Any, limit: str) -> int | None:
+    """The ``limit`` (``max_length`` or ``min_length``) a field holds its mapping to.
 
-
-def _mapping_max_length(
-    schema: SchemaMetadata, field_name: str, parent: tuple[str, ...]
-) -> int | None:
-    """The ``max_length`` of the mapping at ``parent`` under a field, through nested models."""
-    return _max_length_of(_mapping_field_info(schema, field_name, parent))
-
-
-def _max_length_of(info: Any | None) -> int | None:
-    """The ``max_length`` a field declares: ``Field(max_length=...)`` and ``Len`` both carry it."""
-    return _limit_of(info.metadata, "max_length") if info else None
-
-
-def _min_length_of(info: Any | None) -> int | None:
-    """The ``min_length`` a field declares: ``Field(min_length=...)`` and ``Len`` both carry it."""
-    return _limit_of(info.metadata, "min_length") if info else None
-
-
-def _limit_of(markers: Iterable[Any], limit: str) -> int | None:
-    """The ``limit`` (``max_length`` or ``min_length``) among ``Annotated`` markers.
-
-    A member's own ``Field(min_length=2)`` is a marker that holds the limit in its metadata.
+    pydantic applies the field's markers in order (``_field_markers``). On a lone mapping a
+    later limit replaces an earlier one; on a union each one checks the member it picks,
+    and the strictest holds.
     """
-    opened = (
-        inner
-        for marker in markers
-        for inner in (marker.metadata if isinstance(marker, FieldInfo) else (marker,))
-    )
-    limits = (getattr(marker, limit, None) for marker in opened)
-    return next((value for value in limits if isinstance(value, int)), None)
+    return _limit_of(_field_markers(info), limit, each=_on_union(info))
+
+
+def _field_markers(info: Any) -> tuple[Any, ...]:
+    """The markers a field sets on its mapping, in the order pydantic applies them.
+
+    Its type's own come first (an alias of ``Annotated[dict[str, str], MaxLen(1)]``), then
+    the field's. A lone mapping's own markers (``Optional[Annotated[dict[str, str],
+    MinLen(2)]]``) limit the same mapping, and come before both.
+    """
+    tp, layers = _applied_markers(info.annotation)
+    members = _non_none_members(tp)
+    own = _applied_markers(members[0])[1] if len(members) == 1 else ()
+    return (*own, *layers, *info.metadata)
+
+
+def _on_union(info: Any) -> bool:
+    """Whether a field's type is a union of two or more types, ``None`` aside."""
+    return len(_non_none_members(_unwrap_annotation(info.annotation)[0])) > 1
+
+
+def _non_none_members(tp: Any) -> tuple[Any, ...]:
+    """The members of a union type but ``None``; a type that is not a union is its own."""
+    members = get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,)
+    return tuple(member for member in members if member is not type(None))
+
+
+def _applied_markers(tp: Any) -> tuple[Any, tuple[Any, ...]]:
+    """An annotation's type and its ``Annotated`` markers, in the order pydantic applies them.
+
+    pydantic builds an alias's own markers into it before the ones around it:
+    ``Annotated[Alias, MinLen(1)]`` over an alias of ``Annotated[dict[int, str], MinLen(2)]``
+    takes one key.
+    """
+    layers: list[tuple[Any, ...]] = []
+    seen: set[int] = set()
+    while id(tp) not in seen and (step := _peel_annotation_step(tp)) is not None:
+        seen.add(id(tp))
+        tp, meta = step
+        layers.append(meta)
+    return tp, tuple(marker for layer in reversed(layers) for marker in layer)
+
+
+def _limit_of(markers: Iterable[Any], limit: str, *, each: bool = False) -> int | None:
+    """The ``limit`` (``max_length`` or ``min_length``) ``Annotated`` markers set, in order.
+
+    The last one holds, as pydantic sets each on the mapping in turn; with ``each`` (a
+    union's limits) every one holds, so the strictest does. pydantic opens a ``Field`` and
+    a ``Len`` into the limits they hold (``_opened_markers``).
+    """
+    limits = [
+        value
+        for marker in _opened_markers(markers)
+        if isinstance(value := getattr(marker, limit, None), int)
+    ]
+    if not limits:
+        return None
+    if not each:
+        return limits[-1]
+    return max(limits) if limit == "min_length" else min(limits)
+
+
+def _opened_markers(markers: Iterable[Any]) -> Iterator[Any]:
+    """``Annotated`` markers as pydantic reads them: a ``Len`` or a ``Field`` as the ones it holds.
+
+    ``Len(0, 5)`` holds only ``MaxLen(5)``: it sets no ``min_length`` over an earlier one.
+    """
+    for marker in markers:
+        if isinstance(marker, annotated_types.GroupedMetadata):
+            yield from marker
+        elif isinstance(marker, FieldInfo):
+            yield from marker.metadata
+        else:
+            yield marker
 
 
 def _has_length_limit(markers: Iterable[Any]) -> bool:
@@ -1271,7 +1320,8 @@ def _has_length_limit(markers: Iterable[Any]) -> bool:
 def _counts_matter(info: Any) -> bool:
     """Whether a mapping's key count meets a limit: its own, or one of its union's members'."""
     members = _mapping_members(info.annotation)
-    return _has_length_limit(info.metadata) or any(_has_length_limit(m.metadata) for m in members)
+    own = _has_length_limit(_field_markers(info))
+    return own or any(_has_length_limit(m.metadata) for m in members)
 
 
 class _UnionReading(NamedTuple):
@@ -1431,6 +1481,8 @@ def _possible_key_counts(
     """
     if not members:
         return set()
+    if not _on_union(info):  # a lone mapping's own limits are the field's (``_field_markers``)
+        members = [member._replace(metadata=()) for member in members]
     left_to_right = _reads_left_to_right(info)
     try:
         counts = [
@@ -1448,9 +1500,10 @@ def _union_picks(members: list[_MappingMember], left_to_right: bool) -> list[lis
     The encrypted values stay unknown. When the members take different value types, any of
     them may be the one picked. Else ``union_mode="left_to_right"`` picks the first. Smart
     mode picks by how exactly each member reads the mapping: when the encrypted values read
-    exactly (``str`` values), pydantic weighs the members on their keys and plain values
-    (``"1"`` is an exact ``str`` key, a coerced ``int``); when they are coerced (``int``
-    values), every member reads them alike, and the first wins.
+    exactly (``str`` or ``Literal`` values, ``_value_reads``), pydantic weighs the members
+    on their keys and plain values (``"1"`` is an exact ``str`` key, a coerced ``int``);
+    when they are coerced (numbers, enums), every member reads them alike, and the first
+    wins.
     """
     if any(member.value_type != members[0].value_type for member in members):
         return [[member] for member in members]
@@ -1469,11 +1522,14 @@ class _MappingMember(NamedTuple):
 
 
 def _mapping_members(annotation: Any) -> list[_MappingMember]:
-    """Each mapping an annotation's union holds, in its order, with its own markers."""
+    """Each mapping an annotation's union holds, in its order, with its own markers.
+
+    The markers are in the order pydantic applies them (``_applied_markers``).
+    """
     tp, _ = _unwrap_annotation(annotation)
     members = []
     for member in get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,):
-        inner, metadata = _unwrap_annotation(member)
+        inner, metadata = _applied_markers(member)
         if get_origin(inner) in (dict, Mapping) or inner in (dict, Mapping):
             key_type, value_type = (*get_args(inner), Any, Any)[:2]
             members.append(_MappingMember(key_type, value_type, metadata))
@@ -1481,11 +1537,15 @@ def _mapping_members(annotation: Any) -> list[_MappingMember]:
 
 
 def _value_reads(value_type: Any) -> tuple[bool, bool]:
-    """Whether a variable's string may read as ``value_type`` exactly, and whether coerced."""
+    """Whether a variable's string may read as ``value_type`` exactly, and whether coerced.
+
+    A ``Literal`` reads it exactly when it is one of its values, else not at all; a number
+    or an enum coerces it. Another type may do either.
+    """
     tp, _ = _unwrap_annotation(value_type)
-    if tp in (str, Any, object):
+    if tp in (str, Any, object) or get_origin(tp) is Literal:
         return True, False
-    if isinstance(tp, type) and issubclass(tp, (int, float)):
+    if isinstance(tp, type) and issubclass(tp, (int, float, Decimal, Enum)):
         return False, True
     return True, True
 
@@ -1514,10 +1574,11 @@ def _stand_in_count(
 def _stand_in_member(member: _MappingMember) -> Any:
     """``member`` as validate reads it: its key type, its values or a stand-in, its own limits.
 
-    Of its own markers only its length limits are kept, rebuilt as ``MinLen``/``MaxLen``:
-    its own validators would read the stand-in values (a model with one fails closed on an
-    encrypted input anyway, ``_record_nested_own_checks_errors``), and a dict member's
-    other markers do not change how it reads its keys.
+    Of its own markers only its length limits are kept, the ones that hold (``_limit_of``),
+    rebuilt as ``MinLen``/``MaxLen``: its own validators would read the stand-in values (a
+    model with one fails closed on an encrypted input anyway,
+    ``_record_nested_own_checks_errors``), and a dict member's other markers do not change
+    how it reads its keys.
     """
     mapping = dict[member.key_type, Annotated[member.value_type, _OrEncrypted()]]
     limits = _length_markers(member.metadata)
@@ -1525,7 +1586,7 @@ def _stand_in_member(member: _MappingMember) -> Any:
 
 
 def _length_markers(metadata: tuple[Any, ...]) -> list[Any]:
-    """A member's own ``min_length`` and ``max_length``, as ``annotated_types`` markers."""
+    """The ``min_length`` and ``max_length`` that hold among a member's own markers."""
     min_len, max_len = _limit_of(metadata, "min_length"), _limit_of(metadata, "max_length")
     markers: list[Any] = []
     if min_len is not None:
@@ -1536,8 +1597,12 @@ def _length_markers(metadata: tuple[Any, ...]) -> list[Any]:
 
 
 def _reads_left_to_right(info: Any) -> bool:
-    """Whether a field's union takes its first member that validates, not the best one."""
-    return any(getattr(m, "union_mode", None) == "left_to_right" for m in info.metadata)
+    """Whether a field's union takes its first member that validates, not the best one.
+
+    ``Field(union_mode=...)`` may be on the field or in its type, as an alias's marker.
+    """
+    markers = _opened_markers(_field_markers(info))
+    return any(getattr(m, "union_mode", None) == "left_to_right" for m in markers)
 
 
 def _keys_read_as(adapter: pydantic.TypeAdapter[Any], keys: set[str]) -> set[Any] | None:
@@ -2803,11 +2868,18 @@ def _member_key_counts(
 
 
 def _member_label(member: _MappingMember, owner: Any) -> str | None:
-    """The label pydantic tags a union member's errors with: ``dict[int,str]``."""
+    """The label pydantic tags a union member's errors with: ``dict[int,str]``.
+
+    The model's config shapes it (``str_max_length`` reads ``dict[int,constrained-str]``),
+    but its ``title`` names only the model, not a member.
+    """
+    config = {k: v for k, v in _key_config(owner).items() if k != "title"}
+    mapping = dict[member.key_type, member.value_type]
     try:
-        return str(_key_adapter(dict[member.key_type, member.value_type], owner).validator.title)
+        adapter = pydantic.TypeAdapter(mapping, config=cast(pydantic.ConfigDict, config))
     except Exception:  # a member pydantic cannot build alone has no label to match
         return None
+    return str(adapter.validator.title)
 
 
 def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:

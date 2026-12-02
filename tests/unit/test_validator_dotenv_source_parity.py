@@ -8,10 +8,13 @@ write one input key were written in the wrong order.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, TypeVar, Union
 
 import pytest
+from annotated_types import Len, MaxLen, MinLen
 from pydantic import (
     AliasChoices,
     AliasPath,
@@ -756,6 +759,164 @@ class _KeysOrLooseModelSettings(BaseSettings):
     db: dict[int, str] | _LooseDb = Field(default_factory=dict)
 
 
+# pydantic applies a mapping's markers in order: on the mapping the last limit holds, an
+# alias's own before the ones around it, and ``Len(0, 5)`` sets no minimum.
+_RepeatedMinIntKeys = Annotated[dict[int, str], MinLen(1), MinLen(2)]
+_LoweredMinIntKeys = Annotated[dict[int, str], MinLen(2), MinLen(1)]
+_MinOneIntKeys = Annotated[dict[int, str], MinLen(1)]
+_AliasMinTwoIntKeys = TypeAliasType("_AliasMinTwoIntKeys", Annotated[dict[int, str], MinLen(2)])
+_MinTwoUpToFiveIntKeys = Annotated[dict[int, str], MinLen(2), Len(0, 5)]
+
+
+class _RepeatedMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _RepeatedMinIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _MinOneFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinOneIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _LoweredMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _LoweredMinIntKeys | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _AliasMinLoweredFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[_AliasMinTwoIntKeys, MinLen(1)] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+class _LenKeepsMinFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        _MinTwoUpToFiveIntKeys | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# On a union each of the field's limits checks the member it picks.
+class _UnionRepeatedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], MinLen(1), MinLen(2)]
+
+
+class _UnionRepeatedMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str] | dict[str, str], MaxLen(2), MaxLen(1)] = Field(
+        default_factory=dict
+    )
+
+
+_AliasUnionMaxOne = TypeAliasType(
+    "_AliasUnionMaxOne", Annotated[dict[int, str] | dict[str, str], MaxLen(1)]
+)
+_AliasUnionMaxThree = TypeAliasType(
+    "_AliasUnionMaxThree", Annotated[dict[int, str] | dict[str, str], MaxLen(3)]
+)
+
+
+_AliasLeftToRightUnion = TypeAliasType(
+    "_AliasLeftToRightUnion",
+    Annotated[dict[int, str] | dict[str, str], Field(union_mode="left_to_right")],
+)
+
+
+class _AliasLeftToRightMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasLeftToRightUnion = Field(default_factory=dict, max_length=1)
+
+
+class _AliasUnionMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasUnionMaxOne = Field(default_factory=dict)
+
+
+class _AliasUnionMaxThreeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasUnionMaxThree = Field(default_factory=dict)
+
+
+# A lone mapping's limits, its type's own and the field's, are set on it in turn.
+class _RepeatedMinMappingSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str], MinLen(2), MinLen(1)]
+
+
+class _RepeatedMaxMappingSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[int, str], MaxLen(2), MaxLen(1)] = Field(default_factory=dict)
+
+
+class _OptionalMemberMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | None = Field(min_length=1)
+
+
+_AliasMaxOneIntKeys = TypeAliasType("_AliasMaxOneIntKeys", Annotated[dict[int, str], MaxLen(1)])
+
+
+class _AliasMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasMaxOneIntKeys = Field(default_factory=dict)
+
+
+class _AliasMaxRaisedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _AliasMaxOneIntKeys = Field(default_factory=dict, max_length=2)
+
+
+class _Color(Enum):
+    RED = "red"
+
+
+class _LiteralValuesMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Literal["a"]] | dict[str, Literal["a"]] = Field(min_length=2)
+
+
+class _EnumValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _Color] | dict[str, _Color] = Field(default_factory=dict, max_length=1)
+
+
+class _DecimalValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, Decimal] | dict[str, Decimal] = Field(default_factory=dict, max_length=1)
+
+
+_NumberOrX = int | Literal["x"]
+
+
+class _MixedValuesMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _NumberOrX] | dict[str, _NumberOrX] = Field(default_factory=dict, max_length=2)
+
+
+class _TitledSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", title="Application settings")
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
+class _TitledShortTextSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", title="Application settings", str_max_length=10
+    )
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -942,7 +1103,7 @@ class _AppCase(NamedTuple):
             False,
         ),
         _AppCase(_MemberOwnMinSettings, ["DB__3=notint", "DB__X={secret}"], "7", False),
-        # Values that may read exactly or coerced leave both picks: one key or two, both fit.
+        # A ``Literal`` reads its value exactly: the ``str`` member keeps two keys, within two.
         _AppCase(_LiteralValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "a", True),
         # One member must take the plain values and the encrypted key names together.
         _AppCase(_KeysOrNumbersSettings, ["DB__1=notint", "DB__ABC={secret}"], "7", False),
@@ -961,6 +1122,39 @@ class _AppCase(NamedTuple):
         # A member's unhashable marker once raised ``TypeError`` out of validate on 3.11.6.
         _AppCase(_NotedKeysMaxTwoSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
         _AppCase(_NotedKeysMaxOneSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        # A member's last limit holds: the ``int`` member's one key is short of
+        # ``MinLen(2)``, and the ``str`` member's two keys break the field's ``max_length``.
+        _AppCase(_RepeatedMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_MinOneFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_LoweredMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_AliasMinLoweredFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_LenKeepsMinFirstSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnionRepeatedMinSettings, ["DB__1={secret}"], "y", False),
+        _AppCase(_UnionRepeatedMaxSettings, ["DB__A={secret}", "DB__B={secret}"], "y", False),
+        _AppCase(_AliasUnionMaxOneSettings, ["DB__A={secret}", "DB__B={secret}"], "y", False),
+        _AppCase(_AliasUnionMaxThreeSettings, ["DB__A={secret}", "DB__B={secret}"], "y", True),
+        # An alias's ``union_mode`` picks the first member, which reads one ``int`` key.
+        _AppCase(_AliasLeftToRightMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_RepeatedMinMappingSettings, ["DB__1={secret}"], "y", True),
+        _AppCase(_RepeatedMaxMappingSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
+        _AppCase(_OptionalMemberMinSettings, ["DB__1={secret}"], "y", True),
+        _AppCase(_AliasMaxOneSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
+        _AppCase(_AliasMaxRaisedSettings, ["DB__1={secret}", "DB__2={secret}"], "y", True),
+        # A ``Literal`` reads its value exactly, so the ``str`` member keeps two keys; an
+        # enum or a ``Decimal`` coerces it, so the members tie and the ``int`` one, first,
+        # reads one key.
+        _AppCase(_LiteralValuesMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "a", True),
+        _AppCase(_EnumValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "red", True),
+        _AppCase(_DecimalValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "1", True),
+        # Values that may read exactly (``x``) or coerced (``5``) leave both picks, which fit.
+        _AppCase(_MixedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "x", True),
+        _AppCase(_MixedValuesMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "5", True),
+        # The model's title names no member; its other config shapes their labels.
+        _AppCase(_TitledSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_TitledSharedMinSettings, ["DB__1={secret}"], "y", False),
+        _AppCase(
+            _TitledShortTextSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True
+        ),
     ],
     ids=[
         "legacy",
@@ -1034,7 +1228,7 @@ class _AppCase(NamedTuple):
         "pick-switch-min-short",
         "member-own-min-own-count",
         "member-own-min-rejects-a-key",
-        "literal-values-both-picks-fit",
+        "literal-values-max-str-member-fits",
         "plain-value-and-key-name-apart",
         "plain-value-and-key-name-together",
         "model-member-misses-a-field",
@@ -1045,6 +1239,29 @@ class _AppCase(NamedTuple):
         "text-number-keeps-two-keys",
         "unhashable-marker-max-two",
         "unhashable-marker-max-one",
+        "member-repeated-min-last-holds",
+        "member-single-min-takes-one-key",
+        "member-lowered-min-takes-one-key",
+        "member-alias-min-lowered-around-it",
+        "member-len-sets-no-min",
+        "union-repeated-min-each-holds",
+        "union-repeated-max-each-holds",
+        "union-alias-max-one",
+        "union-alias-max-three",
+        "union-alias-left-to-right-max-one",
+        "mapping-repeated-min-last-holds",
+        "mapping-repeated-max-last-holds",
+        "optional-member-min-lowered-by-field",
+        "alias-mapping-max-one",
+        "alias-mapping-max-raised-by-field",
+        "literal-values-min-str-member",
+        "enum-values-tie-first-member",
+        "decimal-values-tie-first-member",
+        "mixed-values-text-both-picks-fit",
+        "mixed-values-number-both-picks-fit",
+        "titled-shared-min-str-member-takes",
+        "titled-shared-min-one-key-short",
+        "titled-short-text-shared-min",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -1355,17 +1572,13 @@ def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
 
 def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
     """The helpers find nothing where a path leaves mappings, or names no field."""
-    from envdrift.core.validator import _mapping_at, _mapping_max_length, _model_input_keys
+    from envdrift.core.validator import _mapping_at, _model_input_keys
 
     # A path's first key heads it; a key that names the whole field does not.
     path_field = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
     assert _model_input_keys("port", path_field, {}) == [("p", False), ("conn", True)]
     assert _mapping_at({"db": "x"}, ("db", "inner"), case_sensitive=False) is None
     assert _mapping_at({}, ("missing",), case_sensitive=False) == {}
-    schema = SchemaLoader().extract_metadata(_MaxOneKeySettings)
-    assert _mapping_max_length(schema, "missing", ()) is None
-    assert _mapping_max_length(schema, "db", ("host",)) is None
-    assert _mapping_max_length(schema, "db", ()) == 1
 
 
 # Each line with its decrypted value; the app loads every one of them. The model reads into

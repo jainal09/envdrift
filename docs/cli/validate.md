@@ -58,11 +58,13 @@ Type validation mirrors what the real app does at startup:
   the whole mapping at once: every key name, plain or encrypted, the plain values beside
   them, and the member's own length limits (a model takes a key it declares, or any key
   unless it forbids extras). The union's own limits count the keys by the member it picks:
-  with `union_mode="left_to_right"` its first that takes them; otherwise, for `str` values,
-  the member that reads the keys and plain values most exactly (`dict[str, str]` in
-  `dict[int, str] | dict[str, str]`, which keeps `"1"` and `"+1"` apart, unless a plain
-  value is coerced), and for coerced values (`int`) its first. A member's own `too_short`
-  error is judged by that member's keys. When the
+  with `union_mode="left_to_right"` its first that takes them; otherwise, for values read
+  exactly (`str`, a `Literal`), the member that reads the keys and plain values most exactly
+  (`dict[str, str]` in `dict[int, str] | dict[str, str]`, which keeps `"1"` and `"+1"`
+  apart, unless a plain value is coerced), and for coerced values (a number, an enum) its
+  first. Limits hold as pydantic sets them: on a mapping the last one does (an alias's own
+  come before the ones around it), and on a union each of the field's limits does. A
+  member's own `too_short` error is judged by that member's keys. When the
   encrypted values decide the pick, the file passes if every count the union may read
   passes and fails if every one fails; when some pass and some do not, or a member
   validate does not read (`Any`, a model) may take the keys, validation fails because it
