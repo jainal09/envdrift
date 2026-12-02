@@ -308,21 +308,31 @@ _SECRET_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.DOTALL)
 _REQUIRED_INTERPOLATION = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?\?")
 
 
-def _secret_references(node: object, path: str = "") -> list[str]:
-    """Every place in a parsed workflow node that reads a repository secret."""
-    found: list[str] = []
+def _leaves(node: object, path: str) -> Iterator[tuple[str, object]]:
+    """Every ``(path, scalar)`` leaf of a parsed YAML node, depth first."""
     if isinstance(node, dict):
-        for key, value in node.items():
-            where = f"{path}.{key}" if path else str(key)
-            if key == "secrets":  # `secrets: inherit` on a reusable-workflow call
-                found.append(f"{where}: {value!r}")
-            found.extend(_secret_references(value, where))
+        children = [(f"{path}.{key}", value) for key, value in node.items()]
     elif isinstance(node, list):
-        for index, value in enumerate(node):
-            found.extend(_secret_references(value, f"{path}[{index}]"))
-    elif isinstance(node, str) and _SECRET_EXPRESSION.search(node):
-        found.append(f"{path}: {node.strip()[:80]}")
-    return found
+        children = [(f"{path}[{index}]", value) for index, value in enumerate(node)]
+    else:
+        yield path, node
+        return
+    for child_path, child in children:
+        yield from _leaves(child, child_path)
+
+
+def _secret_references(node: object, path: str) -> list[str]:
+    """Every leaf of a parsed workflow node that reads a repository secret.
+
+    A ``secrets:`` key counts too: ``secrets: inherit`` on a reusable-workflow
+    call hands the callee every secret.
+    """
+    return [
+        f"{where}: {str(value).strip()[:80]}"
+        for where, value in _leaves(node, path)
+        if where.endswith(".secrets")
+        or (isinstance(value, str) and _SECRET_EXPRESSION.search(value))
+    ]
 
 
 def test_integration_job_reads_no_repository_secret() -> None:
@@ -338,11 +348,9 @@ def test_integration_job_reads_no_repository_secret() -> None:
     credentials; this keeps every later change from reintroducing a secret.
     """
     workflow = yaml.safe_load(_INTEGRATION_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    scope = {
-        "env": workflow.get("env", {}),
-        "jobs.integration-tests": workflow["jobs"]["integration-tests"],
-    }
-    found = _secret_references(scope)
+    found = _secret_references(workflow.get("env", {}), "env") + _secret_references(
+        workflow["jobs"]["integration-tests"], "jobs.integration-tests"
+    )
     assert not found, (
         "integration-tests.yml: the required integration-tests job reads repository "
         f"secrets, which fork PRs never get, so their required checks cannot pass "
@@ -357,9 +365,12 @@ def test_secret_reference_matcher_actually_matches() -> None:
         "${{secrets['TOKEN']}}",
         "${{ format('Bearer {0}', secrets.TOKEN) }}",
     ):
-        assert _secret_references({"env": {"X": value}}), value
-    assert _secret_references({"uses": "./.github/workflows/x.yml", "secrets": "inherit"})
-    assert not _secret_references({"env": {"X": "${{ github.sha }}", "Y": "secretsmanager"}})
+        assert _secret_references({"env": {"X": value}}, "job"), value
+    assert _secret_references({"uses": "./.github/workflows/x.yml", "secrets": "inherit"}, "job")
+    assert not _secret_references(
+        {"env": {"X": "${{ github.sha }}", "Y": "secretsmanager"}, "steps": [{"run": "true"}]},
+        "job",
+    )
 
 
 def test_compose_stack_needs_no_credentials() -> None:
@@ -371,19 +382,12 @@ def test_compose_stack_needs_no_credentials() -> None:
     among them, need to run the same stack as CI without signing up anywhere.
     """
     compose = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
-    required: list[str] = []
-
-    def walk(node: object, path: str) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                walk(value, f"{path}.{key}")
-        elif isinstance(node, list):
-            for index, value in enumerate(node):
-                walk(value, f"{path}[{index}]")
-        elif isinstance(node, str):
-            required.extend(f"{path}: {name}" for name in _REQUIRED_INTERPOLATION.findall(node))
-
-    walk(compose, "compose")
+    required = [
+        f"{where}: {name}"
+        for where, value in _leaves(compose, "compose")
+        if isinstance(value, str)
+        for name in _REQUIRED_INTERPOLATION.findall(value)
+    ]
     assert not required, (
         "tests/docker-compose.test.yml requires variables to be set before the "
         f"stack can start or stop: {required}"
