@@ -41,11 +41,15 @@ This is useful for:
 ### `--schema`, `-s`
 
 Schema for sensitive field detection. When provided, sensitive fields are masked in output.
-A variable is matched to its field as pydantic-settings matches it: by the field's alias,
-or by its name after the `env_prefix`, in the schema's case policy. So `X-API-KEY` is
-masked when it is the alias of a sensitive field, and compared through that field's type.
-A name that several fields share is masked when any one of them is sensitive, and its
-values differ when any one of those fields reads them differently.
+A variable is matched to its field as pydantic-settings matches it: by the field's alias
+(when `validate_by_alias` is enabled) or by its field name (when the field has no alias,
+`validate_by_name`/`populate_by_name` is enabled, or `validate_by_alias=False`), with
+`env_prefix` applied according to `env_prefix_target` (`"variable"`, `"alias"`, or
+`"all"`), in the schema's case policy. So `X-API-KEY` (or `MYAPP_X-API-KEY` under
+`env_prefix_target="all"`) is masked when it is the alias of a sensitive field, and
+compared through that field's type. A name that several fields share is masked when any
+one of them is sensitive, and its values differ when any one of those fields reads them
+differently.
 
 A schema that cannot be imported fails the command with exit code 1 and
 `Could not load schema: …`, and no value is printed: without the schema, diff cannot
@@ -143,18 +147,25 @@ When `--schema` is also passed, each value is coerced through the matching
 Pydantic field type (`bool`, `int`, `list[str]`, `Literal[...]`, etc.) using the
 same pydantic-settings semantics `validate` uses, so the two commands always
 agree. Complex types (`list`/`dict`/nested models) are JSON-decoded first, like
-the real env source. Schema coercion is definitive in exactly two cases:
+the real env source. A name that reaches its fields only through a dotenv
+fallback (an unprefixed `items` for a field the `APP_` prefix binds as
+`APP_items`) gets to them as raw text, so it is compared without JSON decoding
+or `env_parse_none_str`. Schema coercion is definitive in exactly three cases:
 
 - Both sides coerce to the **same** value: equal (`PORT=1` vs `PORT=01`).
+- Both sides coerce to values of **different types** (e.g. `None` via
+  `env_parse_none_str` vs `False`): that is **drift**.
 - One side coerces and the other fails (it would crash the real app): that is
   **drift** — e.g. `PORT=1` vs `PORT=true` under `PORT: int` is CHANGED; the
   bool-truthiness rule above never overrules a non-bool schema type.
 
-Everything else — variables not in the schema, values that coerce on both sides
-but to *different* values, or values failing coercion on both sides — falls
-back to the universal rules above (minus the bool rule when a typed field
-failed coercion on both sides). Note the wider bool spellings Pydantic accepts
-(`t`/`f`/`y`/`n`, ...) only compare equal through this schema path; the
+Everything else — variables not in the schema, same-type values that coerce on
+both sides to *different* values (such as `str`), or values failing coercion on
+both sides — falls back to the universal rules above (minus the bool rule when a
+typed field failed coercion on both sides, and minus the JSON rule when JSON
+decoding is disabled for the field via `NoDecode`, or via `enable_decoding=False`
+unless the field is marked `ForceDecode`). Note the wider bool spellings Pydantic
+accepts (`t`/`f`/`y`/`n`, ...) only compare equal through this schema path; the
 universal bool rule recognizes just `true|false|yes|no|on|off|1|0`.
 
 ```bash

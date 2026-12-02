@@ -46,7 +46,10 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.0",
-    "pydantic-settings>=2.0",
+    # validate and diff mirror pydantic-settings 2.16's env source (PEP 695 type
+    # aliases, env_prefix_target, ForceDecode/NoDecode, AliasChoices fallbacks);
+    # older releases diverge and can produce false passes (see #1132).
+    "pydantic-settings>=2.16",
     "rich>=13.0",
     # typer < 0.13 cannot handle the PEP 604 unions (str | None) in the command
     # signatures and crashes every invocation; typer 0.13-0.15.3 allow click >= 8.2,

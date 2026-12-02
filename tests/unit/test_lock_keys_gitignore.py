@@ -237,15 +237,17 @@ class TestTheKeysFilesSyncKeysWrites:
         assert "Added svc/.env.keys to .gitignore" in out
         assert _git(repo, "check-ignore", "-q", "svc/.env.keys").returncode == 0
 
-    def test_check_gitignores_the_keys_file_sync_wrote(self, sync_repo) -> None:
-        """``--check`` encrypts nothing, but ``--sync-keys`` still writes the vault key."""
+    def test_check_sync_keys_writes_neither_keys_file_nor_gitignore(self, sync_repo) -> None:
+        """``--check`` is a dry run even with ``--sync-keys`` (#1119): no keys file is written."""
         vault_key = _new_key()
         repo = sync_repo({"svc-key": f"{KEY_NAME}={vault_key}"}, ["svc"])
+        gitignore = repo / ".gitignore"
+        before = gitignore.read_bytes() if gitignore.exists() else None
 
         result = runner.invoke(app, ["lock", "--sync-keys", "--check"])
 
         out = _flat(result.output)
-        assert result.exit_code == 1, result.output  # the file still needs encryption
-        assert vault_key in (repo / "svc" / ".env.keys").read_text(encoding="utf-8")
-        assert "Added svc/.env.keys to .gitignore" in out
-        assert _git(repo, "check-ignore", "-q", "svc/.env.keys").returncode == 0
+        assert result.exit_code == 1, result.output
+        assert "Key file does not exist" in out
+        assert not (repo / "svc" / ".env.keys").exists()
+        assert (gitignore.read_bytes() if gitignore.exists() else None) == before

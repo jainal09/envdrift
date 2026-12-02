@@ -75,6 +75,8 @@ _LINE_RE = re.compile(
 _SURROUNDING_QUOTES_RE = re.compile(_BOL + r"(['\"`])([\s\S]*)\1" + _EOL)
 # A line end in text with "\n" line ends, as ``_BOL`` and ``_EOL`` read one.
 _LINE_END_RE = re.compile(r"[\n\u2028\u2029]")
+_MULTILINE_BREAK_RE = re.compile(r"[\n\r\u2028\u2029]")
+_LINE_SPLIT_RE = re.compile(r"(\r\n|[\n\r\u2028\u2029])")
 # A value that is one token in a single pair of the quotes dotenvx reads.
 _QUOTED_TOKEN_RE = re.compile(r"(['\"`])[\s\S]*\1")
 
@@ -160,22 +162,39 @@ def parse_assignments(text: str) -> dict[str, list[str]]:
     return parsed
 
 
-def value_continuation_lines(text: str, name: str | None = None) -> set[int]:
-    """Return the indices of the ``text.split("\\n")`` lines that continue a quoted value.
+def _line_breaks(flat: str) -> list[int]:
+    """Return the index of every ``\\n`` in ``flat``."""
+    return [index for index, char in enumerate(flat) if char == "\n"]
 
-    dotenvx reads a quoted value across lines. Those lines are the value's text,
-    not comments or assignments of their own, so a writer that edits lines must
-    leave them alone, or drop them with the value it replaces. With ``name``,
-    only the lines of the values assigned to ``name`` are returned.
+
+def _value_bounds(flat: str, match: re.Match[str]) -> tuple[int, int]:
+    """Return ``(start, end)`` of ``match``'s value token, or its delimiter end when empty."""
+    raw = match.group(2) or ""
+    if raw.strip(_JS_SPACE_CHARS):
+        start = match.start(2) + len(raw) - len(raw.lstrip(_JS_SPACE_CHARS))
+        return start, match.start(2) + len(raw.rstrip(_JS_SPACE_CHARS))
+    end = match.end(1) + 1 if flat[match.end(1)] == ":" else flat.find("=", match.end(1)) + 1
+    return end, end
+
+
+def value_continuation_lines(text: str, name: str | None = None) -> set[int]:
+    """Return the indices of the ``text.split("\\n")`` lines that continue a value.
+
+    dotenvx reads a value across lines when it is quoted or starts on a line
+    after its name (#1104). Those lines are the value's text, not comments or
+    assignments of their own, so a writer that edits lines must leave them
+    alone, or drop them with the value it replaces. With ``name``, only the
+    lines of the values assigned to ``name`` are returned.
     """
     flat = text.replace("\r\n", "\n")
-    breaks = [index for index, char in enumerate(flat) if char == "\n"]
+    breaks = _line_breaks(flat)
     inside: set[int] = set()
     for match in _LINE_RE.finditer(flat):
-        if match.group(2) is None or name not in (None, match.group(1)):
+        if name not in (None, match.group(1)):
             continue
-        first = bisect_left(breaks, match.start(2))
-        inside.update(range(first + 1, bisect_left(breaks, match.end(2)) + 1))
+        first = bisect_left(breaks, match.end(1))
+        _, end = _value_bounds(flat, match)
+        inside.update(range(first + 1, bisect_left(breaks, end) + 1))
     return inside
 
 
@@ -388,10 +407,54 @@ def multiline_value_spans(text: str) -> list[tuple[int, int]]:
     joined = [match.start() - index for index, match in enumerate(re.finditer("\r\n", text))]
     spans: list[tuple[int, int]] = []
     for match in _LINE_RE.finditer(flat):
-        start, end = match.end(1), match.end(2)
-        if match.group(2) is not None and any(eol in flat[start:end] for eol in "\n\r\u2028\u2029"):
+        start = match.end(1)
+        _, end = _value_bounds(flat, match)
+        if _MULTILINE_BREAK_RE.search(flat, start, end):
             spans.append((start + bisect_left(joined, start), end + bisect_left(joined, end)))
     return spans
+
+
+@dataclass(frozen=True)
+class MultilineAssignment:
+    """One non-colon dotenvx assignment whose ``=`` or backtick value spans lines."""
+
+    name: str
+    start: int
+    value: str
+    cut: bool
+
+
+def _needs_multiline_repair(flat: str, match: re.Match[str]) -> bool:
+    """Whether ``EnvParser`` misses or truncates ``match``'s non-colon dotenvx value."""
+    if flat[match.end(1)] == ":":
+        return False
+    val_start, val_end = _value_bounds(flat, match)
+    if _MULTILINE_BREAK_RE.search(flat, match.end(1), val_start):
+        return True
+    return flat[val_start : val_start + 1] == "`" and bool(
+        _MULTILINE_BREAK_RE.search(flat, val_start, val_end)
+    )
+
+
+def multiline_assignments(text: str) -> list[MultilineAssignment]:
+    """Return non-colon dotenvx assignments in ``text`` whose ``=`` or backticks span lines."""
+    flat = text.replace("\r\n", "\n")
+    joined = [match.start() - index for index, match in enumerate(re.finditer("\r\n", text))]
+    repaired: list[MultilineAssignment] = []
+    for match in _LINE_RE.finditer(flat):
+        if not _needs_multiline_repair(flat, match):
+            continue
+        pos = match.start(1)
+        raw = (match.group(2) or "").replace("\r", "\n")
+        repaired.append(
+            MultilineAssignment(
+                match.group(1),
+                pos + bisect_left(joined, pos),
+                _clean_value(raw),
+                _cut_at_a_hash(flat, match),
+            )
+        )
+    return repaired
 
 
 def unverifiable_ciphertext(text: str) -> bool:
@@ -580,37 +643,77 @@ def seed_public_key(text: str, env_file: Path, keys_file: Path, public_key: str)
     return f"{header}\n{text}"
 
 
-_PUBLIC_KEY_LINE_RE = re.compile(
-    r"^(?P<head>[ \t\ufeff]*(?:export[ \t]+)?DOTENV_PUBLIC_KEY[A-Za-z0-9_.-]*"
-    r"[ \t]*(?:=|:[ \t])[ \t]*)"
-    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^#\s]*)"
-    r"(?P<tail>[^\n]*)$"
-)
+_PUBLIC_KEY_LEAD_RE = re.compile(r"^[ \t\ufeff]*(?:export[ \t]+)?$")
+
+
+def _public_key_separator(on_line: str) -> str:
+    """Return the ``=`` or ``: `` delimiter to keep on a rewritten public-key line."""
+    if "=" in on_line:
+        return on_line
+    if on_line.startswith(":"):
+        return ": " if on_line == ":" else on_line
+    return "="
+
+
+def _line_bounds(flat: str, breaks: list[int], line_index: int) -> tuple[int, int]:
+    """Return ``(start, end)`` character offsets of ``line_index`` in ``flat``."""
+    start = 0 if line_index == 0 else breaks[line_index - 1] + 1
+    end = breaks[line_index] if line_index < len(breaks) else len(flat)
+    return start, end
+
+
+def _all_line_breaks(flat: str) -> list[int]:
+    """Return the index of every ``_LINE_RE`` line terminator in ``flat``."""
+    return [index for index, char in enumerate(flat) if char in "\n\r\u2028\u2029"]
+
+
+def _rewrite_public_key_match(
+    flat: str, breaks: list[int], match: re.Match[str], public_key: str
+) -> tuple[int, int, str] | None:
+    """Return ``(start_line, end_line, replacement)`` for a ``DOTENV_PUBLIC_KEY*`` match."""
+    name = match.group(1)
+    if not name.startswith(PUBLIC_KEY_PREFIX):
+        return None
+    start_line = bisect_left(breaks, match.start(1))
+    line_start, first_end = _line_bounds(flat, breaks, start_line)
+    lead = flat[line_start : match.start(1)]
+    val_start, val_end = _value_bounds(flat, match)
+    end_line = bisect_left(breaks, val_end)
+    _, end_limit = _line_bounds(flat, breaks, end_line)
+    if not _PUBLIC_KEY_LEAD_RE.match(lead):
+        return None
+    sep = _public_key_separator(flat[match.end(1) : min(val_start, first_end)])
+    tail = flat[val_end:end_limit]
+    return start_line, end_line, f'{lead}{name}{sep}"{public_key}"{tail}'
 
 
 def rewrite_public_keys(text: str, public_key: str) -> str:
-    """Set every single-line ``DOTENV_PUBLIC_KEY*`` value in ``text`` to ``public_key``.
+    """Set every ``DOTENV_PUBLIC_KEY*`` value in ``text`` to ``public_key``.
 
     A line inside a quoted value that spans lines is that value's text, not a
-    public key, so it stays as it is. A public key whose own quoted value spans
-    lines is replaced whole: its other lines go with it.
+    public key, so it stays as it is. A public key whose assignment or quoted
+    value spans lines is replaced whole on its starting line: its continuation
+    lines go with it.
     """
-    in_values = value_continuation_lines(text)
-    own = set().union(
-        *(
-            value_continuation_lines(text, name)
-            for name in parse_assignments(text)
-            if name.startswith(PUBLIC_KEY_PREFIX)
-        )
+    flat = text.replace("\r\n", "\n")
+    breaks = _all_line_breaks(flat)
+    parts = _LINE_SPLIT_RE.split(text)
+    lines = parts[0::2]
+    endings = [*parts[1::2], ""]
+    replacements: dict[int, str] = {}
+    dropped: set[int] = set()
+    for match in _LINE_RE.finditer(flat):
+        plan = _rewrite_public_key_match(flat, breaks, match, public_key)
+        if plan is None:
+            continue
+        start_line, end_line, line_text = plan
+        replacements[start_line] = line_text + endings[end_line]
+        dropped.update(range(start_line + 1, end_line + 1))
+    return "".join(
+        replacements[index] if index in replacements else line + endings[index]
+        for index, line in enumerate(lines)
+        if index not in dropped
     )
-    rewritten: list[str] = []
-    for index, line in enumerate(text.split("\n")):
-        match = None if index in in_values else _PUBLIC_KEY_LINE_RE.match(line)
-        if match:
-            rewritten.append(f'{match.group("head")}"{public_key}"{match.group("tail")}')
-        elif index not in own:
-            rewritten.append(line)
-    return "\n".join(rewritten)
 
 
 @dataclass(frozen=True)

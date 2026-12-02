@@ -91,6 +91,14 @@ class EnvFile:
     # every accepted assignment too: safety checks must see a plaintext secret
     # that a later encrypted duplicate would otherwise hide (#583).
     assignments: list[EnvVar] = field(default_factory=list)
+    # Bindings python-dotenv parsed that sit inside a dotenvx multiline span:
+    # excluded from dotenvx variable counts, but still checked for plaintext
+    # secrets because python-dotenv loads them (#1104).
+    continuation_vars: list[EnvVar] = field(default_factory=list)
+    # The line each key first appeared on, bare or assigned. python-dotenv keeps a
+    # repeated key in that place, with its last value, and a nested input is applied
+    # over its parent in that order.
+    first_lines: dict[str, int] = field(default_factory=dict)
     comments: list[str] = field(default_factory=list)
     # Starting line numbers for non-comment content the selected parser mode
     # could not turn into a dotenv binding. Keep diagnostics as data: callers
@@ -475,6 +483,7 @@ class EnvParser:
 
             env_file.assignments.append(env_var)
             env_file.variables[key] = env_var
+            env_file.first_lines.setdefault(key, line_num)
 
         return env_file
 
@@ -544,6 +553,7 @@ class EnvParser:
             # and pydantic-settings then filters that None out.
             context.bare_keys.add(binding.key)
             context.env_file.variables.pop(binding.key, None)
+            context.env_file.first_lines.setdefault(binding.key, source_line.number)
             return None, index
         return (binding.key, binding.raw_value, raw_lines), index
 
@@ -940,7 +950,11 @@ class EnvParser:
         # base64, which never holds a "#": one in the value is plaintext that
         # dotenvx read as a comment and left unencrypted (#947).
         inner = strip_backtick_quotes(value) if value.startswith("`") else value
-        if self.DOTENVX_ENCRYPTED_PATTERN.match(inner) and "#" not in inner:
+        if (
+            self.DOTENVX_ENCRYPTED_PATTERN.match(inner)
+            and "#" not in inner
+            and not any(ch in value for ch in ("\n", "\r", "\u2028", "\u2029"))
+        ):
             return EncryptionStatus.ENCRYPTED, "dotenvx"
 
         # Check for SOPS encrypted format

@@ -10,13 +10,150 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from envdrift.core.env_semantics import coerce_env_value
+from envdrift.core.env_semantics import (
+    DEFAULT_DECODE_OPTIONS,
+    EnvDecodeOptions,
+    coerce_env_value,
+    decoding_disabled,
+)
 from envdrift.core.parser import EnvFile
 from envdrift.core.schema import FieldMetadata, SchemaMetadata
-from envdrift.core.validator import _field_lookup_keys, _normalize_env_name
+from envdrift.core.validator import (
+    _field_binding_names,
+    _field_lookup_keys,
+    _normalize_env_name,
+    _sensitive_nested_prefixes,
+)
+
+# A dotenv fallback hands the model the raw text: no JSON decoding, no env_parse_none_str.
+_RAW_FALLBACK_OPTIONS = EnvDecodeOptions(enable_decoding=False, parse_none_str=None)
 
 _BOOL_RE = re.compile(r"^(true|false|yes|no|on|off|1|0)$", re.IGNORECASE)
 _BOOL_TRUTHY = {"true", "yes", "on", "1"}
+
+
+def _decode_options_for(schema: SchemaMetadata | None, normalize: bool) -> EnvDecodeOptions | None:
+    """Return ``EnvDecodeOptions`` when ``normalize`` is True, else ``None``."""
+    if not normalize:
+        return None
+    if schema is None:
+        return DEFAULT_DECODE_OPTIONS
+    return EnvDecodeOptions(
+        enable_decoding=schema.enable_decoding,
+        parse_none_str=schema.env_parse_none_str,
+    )
+
+
+def _compare_with_schema(
+    value1: str,
+    value2: str,
+    field_meta: FieldMetadata | None,
+    options: EnvDecodeOptions,
+) -> tuple[bool | None, bool]:
+    """Compare ``value1`` and ``value2`` through ``field_meta``'s Pydantic type.
+
+    Returns ``(verdict, typed_coercion_failed)`` where ``verdict`` is ``True``
+    when both coerce to equal values of one type, ``False`` when both coerce but
+    to values of different types (``1`` and ``true`` on ``int | bool``, which
+    Python calls equal) or when only one side fails coercion, and ``None`` when
+    comparison should fall back to universal rules.
+    """
+    if field_meta is None:
+        return None, False
+    coerced1 = coerce_env_value(field_meta.field_type, value1, field_meta.type_metadata, options)
+    coerced2 = coerce_env_value(field_meta.field_type, value2, field_meta.type_metadata, options)
+    statuses = (coerced1.status, coerced2.status)
+    if statuses == ("ok", "ok"):
+        if type(coerced1.value) is not type(coerced2.value):
+            return False, False
+        if coerced1.value == coerced2.value:
+            return True, False
+    if statuses == ("fail", "fail"):
+        return None, True
+    if "fail" in statuses:
+        return False, False
+    return None, False
+
+
+def _bool_aliases_equal(stripped1: str, stripped2: str) -> bool:
+    """True when both strings are boolean spellings with the same truthiness."""
+    if not (_BOOL_RE.match(stripped1) and _BOOL_RE.match(stripped2)):
+        return False
+    return (stripped1.lower() in _BOOL_TRUTHY) == (stripped2.lower() in _BOOL_TRUTHY)
+
+
+def _json_collections_equal(stripped1: str, stripped2: str) -> bool:
+    """Compare two JSON-or-Python-literal list/object strings structurally."""
+    if not (
+        DiffEngine._looks_like_json_collection(stripped1)
+        and DiffEngine._looks_like_json_collection(stripped2)
+    ):
+        return False
+    parsed1 = DiffEngine._loose_parse(stripped1)
+    parsed2 = DiffEngine._loose_parse(stripped2)
+    if parsed1 is None or parsed2 is None:
+        return False
+    return bool(parsed1 == parsed2)
+
+
+def _field_disables_decoding(field_meta: FieldMetadata | None, enable_decoding: bool) -> bool:
+    """Whether schema metadata disables JSON decoding for ``field_meta``."""
+    if field_meta is None:
+        return False
+    return decoding_disabled(field_meta.type_metadata, enable_decoding, field_meta.field_type)
+
+
+def _universal_strings_equal(
+    value1: str,
+    value2: str,
+    *,
+    allow_bool: bool,
+    allow_json: bool,
+) -> bool:
+    """Compare ``value1`` and ``value2`` under whitespace, bool, and JSON rules."""
+    stripped1, stripped2 = value1.strip(), value2.strip()
+    if stripped1 == stripped2:
+        return True
+    if allow_bool and _bool_aliases_equal(stripped1, stripped2):
+        return True
+    return allow_json and _json_collections_equal(stripped1, stripped2)
+
+
+def _normalized_values_equal(
+    value1: str | None,
+    value2: str | None,
+    field_meta: FieldMetadata | None = None,
+    options: EnvDecodeOptions = DEFAULT_DECODE_OPTIONS,
+) -> bool:
+    """Compare two parsed env values under schema coercion and universal rules."""
+    if value1 is None or value2 is None:
+        return value1 == value2
+    if field_meta is None:  # no type to coerce through: only the universal rules apply
+        return _universal_strings_equal(value1, value2, allow_bool=True, allow_json=True)
+    verdict, typed_coercion_failed = _compare_with_schema(value1, value2, field_meta, options)
+    if verdict is not None:
+        return verdict
+    allow_json = not _field_disables_decoding(field_meta, options.enable_decoding)
+    return _universal_strings_equal(
+        value1, value2, allow_bool=not typed_coercion_failed, allow_json=allow_json
+    )
+
+
+def _entries_equal(
+    value1: str | None,
+    value2: str | None,
+    field_meta: FieldMetadata | None,
+    options: EnvDecodeOptions | None,
+) -> bool:
+    """Compare two values strictly when ``options`` is ``None``, else normalized.
+
+    The same text is equal either way: it coerces to the same value, or fails the same way.
+    """
+    if value1 == value2:
+        return True
+    if options is None:
+        return False
+    return _normalized_values_equal(value1, value2, field_meta, options)
 
 
 class _SchemaFields:
@@ -35,12 +172,35 @@ class _SchemaFields:
         # its values differ if any one of them reads them differently.
         self._other_fields: dict[str, tuple[FieldMetadata, ...]] = {}
         self._sensitive_env_names: set[str] = set()
+        # Names whose field reads them only through a dotenv fallback, as raw text.
+        self._raw_env_names: set[str] = set()
+        self._sensitive_nested_prefixes = _sensitive_nested_prefixes(schema)
         for field_meta in schema.fields.values():
+            primary = {
+                _normalize_env_name(name, schema.case_sensitive)
+                for name in _field_binding_names(field_meta)
+            }
             for key in _field_lookup_keys(field_meta, schema.case_sensitive):
                 if self._by_env_name.setdefault(key, field_meta) is not field_meta:
                     self._other_fields[key] = (*self._other_fields.get(key, ()), field_meta)
+                elif key not in primary:
+                    self._raw_env_names.add(key)
                 if field_meta.sensitive:
                     self._sensitive_env_names.add(key)
+
+    def options_for(
+        self, var_name: str, options: EnvDecodeOptions | None
+    ) -> EnvDecodeOptions | None:
+        """``options`` for ``var_name``, or the raw-text options when a fallback binds it.
+
+        The fallback hands the model the text as written: ``items=[1]`` and ``items=[ 1 ]``
+        are two strings to a ``list[int] | str`` field, which JSON decoding made equal. A
+        fallback name is no field's primary name, so every field it sets reads it this way.
+        """
+        if options is None:
+            return None
+        key = _normalize_env_name(var_name, self._schema.case_sensitive)
+        return _RAW_FALLBACK_OPTIONS if key in self._raw_env_names else options
 
     def lookup(self, var_name: str) -> tuple[FieldMetadata | None, tuple[FieldMetadata, ...], bool]:
         """The field ``var_name`` sets or None, the other fields it sets, and if it is sensitive.
@@ -51,7 +211,14 @@ class _SchemaFields:
         bound = self._by_env_name.get(key)
         field_meta = bound if bound is not None else self._schema.fields.get(var_name)
         others = self._other_fields.get(key, ()) if self._other_fields else ()
-        sensitive = var_name in self._sensitive_names or key in self._sensitive_env_names
+        sensitive = (
+            var_name in self._sensitive_names
+            or key in self._sensitive_env_names
+            or (
+                bool(self._sensitive_nested_prefixes)
+                and key.startswith(self._sensitive_nested_prefixes)
+            )
+        )
         return field_meta, others, sensitive
 
 
@@ -199,6 +366,7 @@ class DiffEngine:
         all_vars = env1_vars | env2_vars
         # Through each field's environment names, so an alias is masked and typed too.
         fields = _SchemaFields(schema) if schema else None
+        decode_options = _decode_options_for(schema, normalize)
 
         for var_name in sorted(all_vars):
             in_env1 = var_name in env1_vars
@@ -206,6 +374,7 @@ class DiffEngine:
             field_meta, other_fields, is_sensitive = (
                 fields.lookup(var_name) if fields else (None, (), False)
             )
+            var_options = fields.options_for(var_name, decode_options) if fields else decode_options
 
             var1 = env1.variables.get(var_name)
             var2 = env2.variables.get(var_name)
@@ -226,12 +395,13 @@ class DiffEngine:
                 diff_type = DiffType.ADDED
             elif in_env1 and not in_env2:
                 diff_type = DiffType.REMOVED
-            elif not self._values_equal(value1, value2, field_meta, normalize):
+            elif not _entries_equal(value1, value2, field_meta, var_options):
                 diff_type = DiffType.CHANGED
             elif other_fields and not all(
-                self._values_equal(value1, value2, f, normalize) for f in other_fields
+                _entries_equal(value1, value2, f, var_options) for f in other_fields
             ):
                 # A name several fields share differs if any one of them reads it differently.
+                # They all read it the same way: no field's fallback is another's primary name.
                 diff_type = DiffType.CHANGED
             else:
                 diff_type = DiffType.UNCHANGED
@@ -260,58 +430,8 @@ class DiffEngine:
         normalize: bool,
     ) -> bool:
         """Compare two parsed env values, optionally with schema/universal normalization."""
-        if not normalize:
-            return value1 == value2
-
-        if value1 is None or value2 is None:
-            return value1 == value2
-
-        # Schema-aware coercion through the shared pydantic-settings semantics
-        # (the same module validate uses, so the two commands agree — #472).
-        # Equal coerced values are equal; a value that coerces on one side but
-        # crashes the real app on the other is drift, full stop — the universal
-        # bool-alias fallback below must not overrule the schema (it used to
-        # call `1` == `true` for an int field). When both sides fail coercion,
-        # or both coerce but compare unequal (str round-trips), fall through so
-        # whitespace/JSON normalization still applies — but a typed double
-        # failure skips the bool-alias step: under a non-bool schema those
-        # aliases are just two invalid strings.
-        typed_coercion_failed = False
-        if (
-            field_meta is not None
-            and field_meta.field_type is not None
-            and field_meta.field_type is not Any
-        ):
-            coerced1 = coerce_env_value(field_meta.field_type, value1, field_meta.type_metadata)
-            coerced2 = coerce_env_value(field_meta.field_type, value2, field_meta.type_metadata)
-            if coerced1.status == "ok" and coerced2.status == "ok":
-                if coerced1.value == coerced2.value:
-                    return True
-            elif coerced1.status == "fail" and coerced2.status == "fail":
-                typed_coercion_failed = True
-            elif "fail" in (coerced1.status, coerced2.status):
-                return False  # one side loads, the other crashes at startup
-
-        # Universal normalization fallback (also runs for `str` / `Any` /
-        # unknown-field cases): strip, then bool-alias truthiness, then
-        # JSON-or-Python-literal structural equality for list/dict values.
-        stripped1 = value1.strip()
-        stripped2 = value2.strip()
-        if stripped1 == stripped2:
-            return True
-
-        if not typed_coercion_failed and _BOOL_RE.match(stripped1) and _BOOL_RE.match(stripped2):
-            return (stripped1.lower() in _BOOL_TRUTHY) == (stripped2.lower() in _BOOL_TRUTHY)
-
-        if self._looks_like_json_collection(stripped1) and self._looks_like_json_collection(
-            stripped2
-        ):
-            parsed1 = self._loose_parse(stripped1)
-            parsed2 = self._loose_parse(stripped2)
-            if parsed1 is not None and parsed2 is not None:
-                return parsed1 == parsed2
-
-        return False
+        options = DEFAULT_DECODE_OPTIONS if normalize else None
+        return _entries_equal(value1, value2, field_meta, options)
 
     @staticmethod
     def _looks_like_json_collection(value: str) -> bool:

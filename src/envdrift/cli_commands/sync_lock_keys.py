@@ -56,6 +56,7 @@ def _sync_lock_keys(
     engine = _new_sync_engine(
         context,
         request.force,
+        verify_only=request.check_only,
         verify_skipped_secrets=True,
     )
     before = _keys_file_contents(context)
@@ -71,11 +72,17 @@ def _sync_lock_keys(
         print_service_sync_status(service_result)
     print_sync_result(sync_result)
     if sync_result.has_errors:
-        print_error(
-            "Cannot proceed with encryption due to key sync errors. "
-            "Nothing was encrypted. Fix the vault secrets (or publish "
-            "local keys with 'envdrift vault-push') and rerun."
-        )
+        if request.check_only:
+            print_error(
+                "Key verification failed. Run 'envdrift lock --sync-keys' to sync keys "
+                "from vault, or publish local keys with 'envdrift vault-push'."
+            )
+        else:
+            print_error(
+                "Cannot proceed with encryption due to key sync errors. "
+                "Nothing was encrypted. Fix the vault secrets (or publish "
+                "local keys with 'envdrift vault-push') and rerun."
+            )
         raise typer.Exit(code=1)
     _stop_on_declined_update(sync_result)
     return _ephemeral_vault_keys(sync_result)

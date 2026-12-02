@@ -164,6 +164,11 @@ that is supposed to be fully encrypted.
 Exits 1 when any file still needs encryption (including, with `--all`,
 partial-encryption `.secret` files); exits 0 only when everything is encrypted.
 
+With `--sync-keys`, `--check` verifies local keys against the vault in read-only mode
+(like `sync --verify`): missing or differing local keys are reported as errors without
+prompting, creating backups, or writing any keys file, while ephemeral mappings still
+fetch their vault key in memory to check the encrypted files.
+
 It sets up no git hooks either. With `[git_hook_check]` configured, a hook that is
 missing (from `.git/hooks`, or `.pre-commit-config.yaml`), or that envdrift's checks do
 not run in (a Python hook, say), is reported as a warning, and the exit code stays the
@@ -248,14 +253,15 @@ replaced key is kept in `<env_keys_filename>.backup.<timestamp>` next to the key
 For an ephemeral mapping, the held key is the vault key `--sync-keys` fetched:
 a file whose public key is not the vault key's, or that holds encrypted values but no
 public key, is an error, and no local keys file is consulted or re-labeled.
-A public key that is the vault key's is not enough, since each value keeps the key it was
-encrypted with (one copied in from another environment's file, say). So dotenvx decrypts
-every encrypted value with the vault key, and discards it: the key is passed in its
-environment and never written to disk, and the file is checked as a copy in a temporary
-directory, so no keys file beside it is read. A value it cannot decrypt makes the file an
-error naming the vault key and the value, also with `--check`, and a partially encrypted
+A public key that matches the held key is not enough, since each value keeps the key it was
+encrypted with (one copied in from another environment's file, say). Whether the key lives
+in the keys file or was fetched for an ephemeral mapping, dotenvx decrypts every encrypted
+value with that held key alone, and discards it: the key is passed in its environment and
+never written to disk, and the file is checked as a copy in a temporary directory, so no
+other key in a keys file beside it is read. A value it cannot decrypt makes the file an
+error naming the held key and the value, also with `--check`, and a partially encrypted
 file is checked before `lock` re-encrypts it. When dotenvx cannot run that check, the file
-is an error too: `lock` never reports a file it could not check as encrypted with the vault
+is an error too: `lock` never reports a file it could not check as encrypted with the held
 key.
 
 When a file was encrypted under another name (for example `.env.local` renamed to
@@ -282,8 +288,8 @@ committed keys file it says to run `git -C <folder> rm --cached -- <name>`, comm
 rotate the keys its history holds: git runs in the keys file's folder, where it finds the
 repository that tracks the file (a submodule's, say). For a `!` rule, it says to remove or
 narrow it. A `.gitignore` that cannot be read or written is an error too. `--check` changes
-nothing, so it adds no entry, except for a keys file `--sync-keys` wrote: the sync still
-writes the vault key with `--check`. A keys file that is a symlink is two paths to git, the
+nothing — even with `--sync-keys` — so it writes no keys file and adds no `.gitignore`
+entry. A keys file that is a symlink is two paths to git, the
 link and the file it points to, and each is gitignored and checked where git would stage
 it, as `encrypt` does: a committed link is an error as well.
 

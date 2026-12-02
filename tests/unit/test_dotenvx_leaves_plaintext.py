@@ -522,10 +522,7 @@ class TestEncryptCheckSeesAColonAssignment:
     def test_a_value_on_the_line_after_its_colon_is_no_variable_of_its_own(
         self, tmp_path: Path
     ) -> None:
-        """#1104: dotenvx loads API_KEY and DB_PASSWORD; the check counted a third variable.
-
-        The test xfails on that count alone, so any other failure still fails it.
-        """
+        """#1104: dotenvx loads API_KEY and DB_PASSWORD; the check must not count a third."""
         env_file = tmp_path / ".env"
         env_file.write_text(f"API_KEY={_CIPHERTEXT}\nDB_PASSWORD:\n{_CIPHERTEXT}#x\n", "utf-8")
 
@@ -533,6 +530,44 @@ class TestEncryptCheckSeesAColonAssignment:
 
         output = " ".join(result.output.split())
         assert result.exit_code == 1, output
-        if "Encrypted: 1 Plaintext: 2" in output:
-            pytest.xfail("the parser reads a value on the line after its colon as one (#1104)")
         assert "Encrypted: 1 Plaintext: 1" in output
+
+    def test_a_continuation_line_does_not_override_an_earlier_variable(
+        self, tmp_path: Path
+    ) -> None:
+        """#1104: a KEY=encrypted:... line inside a colon value must not hide an earlier KEY."""
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"API_KEY=plain_secret\nREGION: {_CIPHERTEXT}\nNOTE:\nAPI_KEY={_CIPHERTEXT}\n",
+            "utf-8",
+        )
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", str(env_file)])
+
+        output = " ".join(result.output.split())
+        assert result.exit_code == 1, output
+        assert "Encrypted: 1 Plaintext: 2" in output
+        assert "'API_KEY' has a name suggesting sensitive data" in output
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["OTHER=x\nKEY=encrypted:\n", "OTHER=x\nKEY: encrypted:\n", 'OTHER=x\nKEY=\n"encrypted:"\n'],
+    ids=["assignment", "colon", "value-on-next-line"],
+)
+def test_bare_encrypted_prefix_is_classified_alike_in_every_layout(content: str) -> None:
+    """A bare ``encrypted:`` counts the same however its line is laid out (#1129 review).
+
+    The value dotenvx rebuilds from a value on the next line was special-cased as
+    plaintext, while ``KEY=encrypted:`` and ``KEY: encrypted:`` counted as encrypted.
+    """
+    from envdrift.core.encryption import without_continuation_lines
+    from envdrift.core.parser import EnvParser
+
+    env = without_continuation_lines(EnvParser().parse_string(content, lenient=True), content)
+    detector = EncryptionDetector()
+    report = detector.analyze(env)
+    detector.add_colon_assignments(report, content)
+
+    assert "KEY" in report.encrypted_vars
+    assert "KEY" not in report.plaintext_vars

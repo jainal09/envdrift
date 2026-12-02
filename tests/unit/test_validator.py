@@ -1,6 +1,8 @@
 """Tests for Validator."""
 
+import os
 import re
+import sys
 
 import pytest
 from pydantic import AliasChoices, AliasPath, Field, ValidationError, model_validator
@@ -1127,12 +1129,14 @@ NEW_FEATURE_FLAG=enabled
             assert "PORT must be positive" in result.type_errors[MODEL_ERROR_KEY]
 
     @pytest.mark.xfail(
-        strict=False, reason="type() asks the stand-in nothing, so it can't raise (see #1126)"
+        sys.version_info < (3, 12),
+        strict=False,
+        reason="Python 3.11 lacks sys.monitoring for exact type() checks (see #1138)",
     )
     def test_a_check_of_the_exact_type_of_an_encrypted_value_does_not_pass(
         self, tmp_path, monkeypatch
     ):
-        """``type(API_KEY) is str`` is false of the stand-in, and asks it nothing to raise on."""
+        """``type(API_KEY) is str`` fails validation instead of skipping the check (#1126)."""
 
         class Settings(BaseSettings):
             API_KEY: str | None = ""
@@ -1157,6 +1161,7 @@ NEW_FEATURE_FLAG=enabled
         result = Validator().validate(env, schema, check_encryption=False)
 
         assert result.valid is False
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_a_field_check_that_reads_another_encrypted_value_does_not_pass(
         self, tmp_path, monkeypatch
@@ -1438,6 +1443,24 @@ NEW_FEATURE_FLAG=enabled
         with pytest.raises(ValidationError, match="PORT must be positive"):
             Settings(_env_file=decrypted)
 
+    @pytest.mark.parametrize("name", ["DB__OPTIONS__DEBUG", "db__options__debug", "Db__Port"])
+    def test_a_control_is_kept_from_an_exported_nested_variable(self, monkeypatch, name):
+        """An exported variable nested under a listed name goes with it, by any case.
+
+        pydantic-settings merges ``DB__OPTIONS__DEBUG`` into the file's ``DB`` mapping, and
+        a strict nested model then rejected the key in the app control (#1129 review).
+        Variables that only share the name's text, or nest it lower, stay.
+        """
+        unrelated = {"DBX__PORT": "1", "OTHER__DB": "1", "DB_PORT": "1", "XDB__PORT": "1"}
+        monkeypatch.setenv(name, "1")
+        for key, value in unrelated.items():
+            monkeypatch.setenv(key, value)
+
+        _without_env(monkeypatch, "DB")
+
+        assert name not in os.environ
+        assert {key: os.environ.get(key) for key in unrelated} == unrelated
+
     def test_a_before_validator_that_reads_an_encrypted_value_does_not_pass(self, tmp_path):
         """It dropped ``API_KEY`` for want of an ``sk_`` prefix, which no ciphertext has.
 
@@ -1474,12 +1497,13 @@ NEW_FEATURE_FLAG=enabled
     def test_a_validator_that_drops_a_stand_in_for_a_default_does_not_pass(
         self, tmp_path, monkeypatch
     ):
-        """A before-validator dropped what is not text, the stand-in among it, without reading it.
+        """A before-validator dropped what lacks a dunder probe, the stand-in among it.
 
         ``API_KEY`` then took its default, ``""``, no error said it was missing, and the
         check of ``PORT``, which runs once a key is set, was skipped: validate passed a file
-        the app, given the decrypted key, rejects. ``type(value) is str`` asks the value
-        nothing (#1126), so only the stand-in's absence from the model shows the drop.
+        the app, given the decrypted key, rejects. A dunder probe raises ``AttributeError`` on
+        ``_StandIn`` without triggering a read error, so only the stand-in's absence from the
+        model shows the drop.
         """
 
         class Settings(BaseSettings):
@@ -1488,8 +1512,10 @@ NEW_FEATURE_FLAG=enabled
 
             @model_validator(mode="before")
             @classmethod
-            def text_only(cls, data):
-                return {key: value for key, value in data.items() if type(value) is str}
+            def builtin_primitives_only(cls, data):
+                return {
+                    key: value for key, value in data.items() if hasattr(value, "__getnewargs__")
+                }
 
             @model_validator(mode="after")
             def port_with_a_key(self):
