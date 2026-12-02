@@ -1329,16 +1329,28 @@ def _applied_constraints(markers: Iterable[Any]) -> Iterator[tuple[str, Any]]:
     """
     for marker in _opened_markers(markers):
         name = _LENGTH_MARKERS.get(type(marker))
-        unmade = isinstance(marker, type) and issubclass(marker, PydanticMetadata)
         if name is not None:
             yield name, getattr(marker, name)
-        elif unmade or isinstance(marker, PydanticMetadata):
-            given = vars(marker) if unmade else getattr(marker, "__dict__", {})
-            yield from (
-                (key, value)
-                for key, value in given.items()
-                if value is not None and not key.startswith("_")
-            )
+        else:
+            yield from _metadata_constraints(marker)
+
+
+def _metadata_constraints(marker: Any) -> Iterator[tuple[str, Any]]:
+    """The constraints a marker sets if it is pydantic's own metadata, else none.
+
+    An instance sets its fields; the class itself, unmade, its public class attributes.
+    """
+    if isinstance(marker, type) and issubclass(marker, PydanticMetadata):
+        given = vars(marker)
+    elif isinstance(marker, PydanticMetadata):
+        given = getattr(marker, "__dict__", {})
+    else:
+        return
+    yield from (
+        (key, value)
+        for key, value in given.items()
+        if value is not None and not key.startswith("_")
+    )
 
 
 def _has_length_limit(markers: Iterable[Any]) -> bool:
