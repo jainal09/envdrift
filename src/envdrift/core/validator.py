@@ -1587,15 +1587,27 @@ class _FileValuesSource(_pydantic_settings_sources.PydanticBaseSettingsSource):
 
     def __init__(self, settings_cls: type[BaseSettings], values: dict[str, Any]) -> None:
         super().__init__(settings_cls)
-        self._values = values
-        self.read = False
+        self.gave = values
+        self.found: dict[str, Any] | None = None  # the build's record of sources, when it ran
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         return None, field_name, False  # pragma: no cover - never asked: __call__ is overridden
 
     def __call__(self) -> dict[str, Any]:
-        self.read = True
-        return self._values
+        self.found = dict(self.settings_sources_data)
+        return self.gave
+
+
+class _ModelDefaultsSource(_pydantic_settings_sources.DefaultSettingsSource):
+    """The model's defaults, the last source, as in the app, noting the record it found."""
+
+    found: dict[str, Any] | None = None
+    gave: dict[str, Any] | None = None
+
+    def __call__(self) -> dict[str, Any]:
+        self.found = dict(self.settings_sources_data)
+        self.gave = super().__call__()
+        return self.gave
 
 
 class _ModelNotBuiltFromFileError(Exception):
@@ -1614,37 +1626,53 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
 
     Raises ``_ModelNotBuiltFromFileError`` when the model's own constructor cannot take the
     sources (``_takes_build_sources``), or takes them and does not build from them alone:
-    one that accepts ``**kwargs`` but calls ``super().__init__()``, or appends an
+    one that accepts ``**kwargs`` but calls ``super().__init__()``, or adds an
     ``EnvSettingsSource`` to them, read the process environment.
     """
     if not _takes_build_sources(model):
         raise _ModelNotBuiltFromFileError
     file_source = _FileValuesSource(model, values)
-    sources = (file_source, _pydantic_settings_sources.DefaultSettingsSource(model))
-    for source in sources:  # a name no source the app adds has (_built_from_these_alone)
-        vars(source)["__name__"] = f"envdrift {type(source).__name__} {id(source):#x}"
+    defaults = _ModelDefaultsSource(model)
     try:
-        built = model(_build_sources=(sources, {}))
+        built = model(_build_sources=((file_source, defaults), {}))
     finally:
-        if not _built_from_these_alone(file_source, sources):
+        if not _built_from_these_alone(file_source, defaults):
             raise _ModelNotBuiltFromFileError from None
     return built
 
 
-def _built_from_these_alone(file_source: _FileValuesSource, sources: tuple[Any, ...]) -> bool:
-    """Whether the build read the file's values and ran no source but ``sources``.
+def _built_from_these_alone(file_source: _FileValuesSource, defaults: _ModelDefaultsSource) -> bool:
+    """Whether the build ran the file's values, then the model's defaults, and no other source.
 
-    pydantic-settings records each source it runs in a dict all of a build's sources share
-    (``settings_sources_data``), under its ``__name__``, else its class name, so a source the
-    model's own constructor added shows up there. Unless it has the name of one of
-    ``sources``: an ``EnvSettingsSource`` subclass named ``DefaultSettingsSource`` took the
-    default source's place there, and an exported ``TOKEN`` passed the file. So
-    ``_build_model`` names each of ``sources`` for itself.
+    pydantic-settings records each source it runs, and what it gave, in a dict all of a
+    build's sources share (``settings_sources_data``). A source the model's own constructor
+    added shows up there. Unless it has the name of one of ours, which it can copy: its entry
+    and ours then take each other's place, and an exported ``TOKEN`` passed the file. So each
+    of ours notes the record as it found it, and the record must end with what each gave.
     """
-    if not file_source.read:
-        return False
-    ours = {getattr(src, "__name__", type(src).__name__) for src in sources}  # as it names them
-    return set(file_source.settings_sources_data) <= ours
+    file_entry = {_recorded_name(file_source): file_source.gave}
+    return (
+        file_source.found == {}
+        and _holds_just(defaults.found, file_entry)
+        and _holds_just(
+            file_source.settings_sources_data,
+            {**file_entry, _recorded_name(defaults): defaults.gave},
+        )
+    )
+
+
+def _recorded_name(source: Any) -> str:
+    """The name pydantic-settings records a source under: its ``__name__``, else its class's."""
+    return getattr(source, "__name__", type(source).__name__)
+
+
+def _holds_just(record: Mapping[str, Any] | None, entries: Mapping[str, Any]) -> bool:
+    """Whether ``record`` holds each of ``entries``, the very value, and nothing else."""
+    return (
+        record is not None
+        and record.keys() == entries.keys()
+        and all(record[name] is value for name, value in entries.items())
+    )
 
 
 def _takes_build_sources(model: type[BaseSettings]) -> bool:

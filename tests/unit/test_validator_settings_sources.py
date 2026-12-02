@@ -305,6 +305,11 @@ class _RequiredArgInitSettings(BaseSettings):
         super().__init__(port=port, **kwargs)
 
 
+def _recorded_name(source: Any) -> str:
+    """The name pydantic-settings records a source under: its ``__name__``, else its class's."""
+    return getattr(source, "__name__", type(source).__name__)
+
+
 class _AddedSourceSettings(_FixedInitProdSettings):
     """Reads the file's source, and the process environment it appends to the sources."""
 
@@ -314,8 +319,40 @@ class _AddedSourceSettings(_FixedInitProdSettings):
         build = kwargs.get("_build_sources")
         if build is not None:
             sources, init_kwargs = build
-            kwargs["_build_sources"] = ((*sources, self.added_source(type(self))), init_kwargs)
+            added = self.added_source(type(self))
+            kwargs["_build_sources"] = (self._arrange(tuple(sources), added), init_kwargs)
         BaseSettings.__init__(self, **kwargs)
+
+    @staticmethod
+    def _arrange(sources: tuple[Any, ...], added: Any) -> tuple[Any, ...]:
+        return (*sources, added)
+
+
+class _NamedAsTheLastSettings(_AddedSourceSettings):
+    """Appends the process environment under the name the last source is recorded by."""
+
+    @staticmethod
+    def _arrange(sources: tuple[Any, ...], added: Any) -> tuple[Any, ...]:
+        vars(added)["__name__"] = _recorded_name(sources[-1])
+        return (*sources, added)
+
+
+class _NamedAsTheFirstBeforeItSettings(_AddedSourceSettings):
+    """Puts the process environment first, under the name the first source is recorded by."""
+
+    @staticmethod
+    def _arrange(sources: tuple[Any, ...], added: Any) -> tuple[Any, ...]:
+        vars(added)["__name__"] = _recorded_name(sources[0])
+        return (added, *sources)
+
+
+class _NamedAsTheLastBeforeItSettings(_AddedSourceSettings):
+    """Puts the process environment before the last source, under that source's name."""
+
+    @staticmethod
+    def _arrange(sources: tuple[Any, ...], added: Any) -> tuple[Any, ...]:
+        vars(added)["__name__"] = _recorded_name(sources[-1])
+        return (*sources[:-1], added, sources[-1])
 
 
 class _EnvAsDefaultSource(EnvSettingsSource):
@@ -357,6 +394,11 @@ class _AddedAsFileSourceSettings(_AddedSourceSettings):
         # the record of the sources a build ran: the exported TOKEN passed the file.
         (_AddedAsDefaultSourceSettings, "MODE=prod\n"),
         (_AddedAsFileSourceSettings, "MODE=prod\n"),
+        # So it did under a name copied from one of the sources it is given: after the last,
+        # before the first, or between them.
+        (_NamedAsTheLastSettings, "MODE=prod\n"),
+        (_NamedAsTheFirstBeforeItSettings, "MODE=prod\n"),
+        (_NamedAsTheLastBeforeItSettings, "MODE=prod\n"),
     ],
 )
 def test_constructor_that_cannot_take_the_file_alone_fails_closed(
