@@ -7,7 +7,6 @@ import copy
 import functools
 import inspect
 import json
-import operator
 import re
 import sys
 import threading
@@ -27,6 +26,7 @@ from typing import (
     is_typeddict,
 )
 
+import annotated_types
 import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
@@ -1125,9 +1125,8 @@ def _reading_message(
             return None
     elif not _plain_entries_read(info, plain, keys, owner, schema.case_sensitive):
         return None  # no member takes even the plain entries: the model's build says why
-    every_key = set(plain) | keys
-    counts = _reading_counts(info, reading, every_key, owner)
-    message = _count_verdict(info, counts, every_key)
+    entries = _file_entries(plain, keys)
+    message = _count_verdict(info, _reading_counts(info, reading, entries, owner), set(entries))
     where = f"{'.'.join(parent)}: " if parent else ""
     return None if message is None else f"{where}{message}"
 
@@ -1297,7 +1296,7 @@ def _union_reading(
     members = _mapping_members(info.annotation)
     if len(members) + len(readers.models) + int(readers.unknown) < 2:
         return _UnionReading(members, readers.unknown or bool(readers.models))
-    entries = {**plain, **dict.fromkeys(keys, _ENCRYPTED_VALUE)}
+    entries = _file_entries(plain, keys)
     mappings = [member for member in members if _member_reads(member, entries, owner)]
     models = [m for m in readers.models if _model_reads(m, plain, keys, case_sensitive)]
     return _UnionReading(mappings, readers.unknown or bool(models))
@@ -1306,7 +1305,8 @@ def _union_reading(
 class _EncryptedValue:
     """A stand-in for an encrypted value in a union member's mapping: any member reads it.
 
-    Validate cannot decrypt it, so it judges the member on its keys and plain values.
+    Validate cannot decrypt it, so it judges the member on its keys and plain values. An
+    instance validates as itself, which pydantic counts as an exact read.
     """
 
     @classmethod
@@ -1317,11 +1317,45 @@ class _EncryptedValue:
 _ENCRYPTED_VALUE = _EncryptedValue()
 
 
+def _file_entries(plain: Mapping[str, Any], keys: set[str]) -> dict[str, Any]:
+    """The mapping as the app gets it: its plain values, and a stand-in for each encrypted one."""
+    return {**plain, **dict.fromkeys(keys, _ENCRYPTED_VALUE)}
+
+
+class _OrEncrypted:
+    """An ``Annotated`` marker: the value may also be an encrypted stand-in (``_EncryptedValue``).
+
+    It is built into the value's schema, not as ``Union[_EncryptedValue, V]``: ``typing.Union``
+    hashes its members, and on CPython 3.11 before gh-112281 one with an unhashable marker
+    (``Annotated[dict[int, str], {"note": "x"}]``) raised ``TypeError`` out of validate.
+    """
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> core_schema.CoreSchema:
+        return core_schema.union_schema(
+            [core_schema.is_instance_schema(_EncryptedValue), handler(source)]
+        )
+
+
+class _StandInUnion:
+    """An ``Annotated`` marker: a union of stand-in members, in the field's union mode.
+
+    Built as a schema rather than with ``typing.Union``, which hashes its members
+    (``_OrEncrypted``).
+    """
+
+    def __init__(self, members: tuple[Any, ...], left_to_right: bool) -> None:
+        self.members = members
+        self.mode: Any = "left_to_right" if left_to_right else "smart"
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> core_schema.CoreSchema:
+        choices = [handler.generate_schema(member) for member in self.members]
+        return core_schema.union_schema(choices, mode=self.mode)
+
+
 def _member_reads(member: _MappingMember, entries: Mapping[str, Any], owner: Any) -> bool:
     """Whether a union's mapping member takes ``entries``: keys, values and its own limits."""
-    member_type = _stand_in_member(member, Union[_EncryptedValue, member.value_type])  # noqa: UP007
     try:
-        _key_adapter(member_type, owner).validate_python(dict(entries))
+        _key_adapter(_stand_in_member(member), owner).validate_python(dict(entries))
     except Exception:  # a key or value validator is user code: any exception rejects
         return False
     return True
@@ -1372,47 +1406,58 @@ def _at_encrypted_key(err: Mapping[str, Any], keys: set[str], case_sensitive: bo
 
 
 def _reading_counts(
-    info: Any, reading: _UnionReading, keys: set[str], owner: Any
+    info: Any, reading: _UnionReading, entries: Mapping[str, Any], owner: Any
 ) -> set[int] | None:
-    """The key counts ``keys`` may make by the members that may read them; None if unjudged."""
+    """The key counts ``entries`` may make by the members that may read them; None if unjudged."""
     if reading.unjudged:
         return None
-    return _possible_key_counts(info, reading.mappings, keys, owner)
+    return _possible_key_counts(info, reading.mappings, entries, owner)
+
+
+class _ProbeFailedError(Exception):
+    """A stand-in count could not run: a key validator raised, or a member did not build."""
 
 
 def _possible_key_counts(
-    info: Any, members: list[_MappingMember], keys: set[str], owner: Any
-) -> set[int]:
-    """The key counts ``keys`` may make in the mapping: one for each member its union may pick.
+    info: Any, members: list[_MappingMember], entries: Mapping[str, Any], owner: Any
+) -> set[int] | None:
+    """The key counts ``entries`` may make in the mapping: one for each member its union may pick.
 
     ``members`` are those that may read the mapping (``_union_reading``). pydantic picks
     among them by validating it, so validate has it pick among stand-ins that keep each
     member's key type and own limits, as the app's union does: ``"1"`` and ``"+1"`` are one
-    ``int`` key (``_union_picks``). Empty when no member reads the keys.
+    ``int`` key (``_union_picks``). Empty when no member reads the keys; None when a pick
+    could not be checked, which fails the file as unchecked.
     """
     if not members:
         return set()
     left_to_right = _reads_left_to_right(info)
-    picks = _union_picks(members, left_to_right)
-    counts = (_stand_in_count(group, left_to_right, values, keys, owner) for group, values in picks)
+    try:
+        counts = [
+            _stand_in_count(group, left_to_right, entries, owner)
+            for group in _union_picks(members, left_to_right)
+        ]
+    except _ProbeFailedError:
+        return None
     return {count for count in counts if count is not None}
 
 
-def _union_picks(
-    members: list[_MappingMember], left_to_right: bool
-) -> list[tuple[list[_MappingMember], _ValueRead]]:
-    """The members a union may pick from, each group with how its values may read.
+def _union_picks(members: list[_MappingMember], left_to_right: bool) -> list[list[_MappingMember]]:
+    """The groups of members a union may pick from, each picked the way pydantic picks.
 
-    The values stay encrypted. When the members take different value types, any of them may
-    be the one picked. Else ``union_mode="left_to_right"`` picks the first, and smart mode
-    the first that reads the keys exactly (``str`` keys) when the values read exactly
-    (``str`` values), or the first when they are coerced (``int`` values).
+    The encrypted values stay unknown. When the members take different value types, any of
+    them may be the one picked. Else ``union_mode="left_to_right"`` picks the first. Smart
+    mode picks by how exactly each member reads the mapping: when the encrypted values read
+    exactly (``str`` values), pydantic weighs the members on their keys and plain values
+    (``"1"`` is an exact ``str`` key, a coerced ``int``); when they are coerced (``int``
+    values), every member reads them alike, and the first wins.
     """
     if any(member.value_type != members[0].value_type for member in members):
-        return [([member], _EXACT_VALUES) for member in members]
+        return [[member] for member in members]
     if left_to_right:
-        return [(members, _EXACT_VALUES)]
-    return [(members, values) for values in _value_reads(members[0].value_type)]
+        return [members[:1]]
+    exactly, coerced = _value_reads(members[0].value_type)
+    return [group for group, may in ((members, exactly), (members[:1], coerced)) if may]
 
 
 class _MappingMember(NamedTuple):
@@ -1435,58 +1480,59 @@ def _mapping_members(annotation: Any) -> list[_MappingMember]:
     return members
 
 
-class _ValueRead(NamedTuple):
-    """A stand-in for how a mapping's values read a variable's string, which smart mode weighs."""
-
-    value_type: Any
-    sample: str
-
-
-_EXACT_VALUES = _ValueRead(str, "x")  # read exactly, as a ``str`` value reads it
-_COERCED_VALUES = _ValueRead(int, "0")  # coerced, as an ``int`` value reads it
-
-
-def _value_reads(value_type: Any) -> list[_ValueRead]:
-    """How the values of a mapping with ``value_type`` may read a variable's string."""
+def _value_reads(value_type: Any) -> tuple[bool, bool]:
+    """Whether a variable's string may read as ``value_type`` exactly, and whether coerced."""
     tp, _ = _unwrap_annotation(value_type)
     if tp in (str, Any, object):
-        return [_EXACT_VALUES]
+        return True, False
     if isinstance(tp, type) and issubclass(tp, (int, float)):
-        return [_COERCED_VALUES]
-    return [_EXACT_VALUES, _COERCED_VALUES]
+        return False, True
+    return True, True
 
 
 def _stand_in_count(
-    members: list[_MappingMember],
-    left_to_right: bool,
-    values: _ValueRead,
-    keys: set[str],
-    owner: Any,
+    members: list[_MappingMember], left_to_right: bool, entries: Mapping[str, Any], owner: Any
 ) -> int | None:
-    """How many keys a union of ``members`` makes of ``keys``, its values read as ``values``.
+    """How many keys a union of ``members`` makes of ``entries``, as pydantic picks among them.
 
-    pydantic picks the member, as it does for the app; None when no member takes the keys.
+    None when no member takes them. A probe that cannot run raises ``_ProbeFailedError``.
     """
-    stand_ins = tuple(_stand_in_member(member, values.value_type) for member in members)
-    union: Any = functools.reduce(operator.or_, stand_ins)  # one member, or a union of several
-    if left_to_right and get_origin(union) in (Union, UnionType):
-        union = Annotated[union, pydantic.Field(union_mode="left_to_right")]
+    stand_ins = tuple(_stand_in_member(member) for member in members)
+    if len(stand_ins) == 1:
+        union: Any = stand_ins[0]
+    else:
+        union = Annotated[Any, _StandInUnion(stand_ins, left_to_right)]
     try:
-        read = _key_adapter(union, owner).validate_python(dict.fromkeys(keys, values.sample))
-    except Exception:  # a key validator is user code: any exception rejects the keys
+        read = _key_adapter(union, owner).validate_python(dict(entries))
+    except pydantic.ValidationError:
         return None
+    except Exception as exc:  # a key validator is user code, or a member did not build
+        raise _ProbeFailedError from exc
     return len(read)
 
 
-def _stand_in_member(member: _MappingMember, value_type: Any) -> Any:
-    """``member`` with its values read as ``value_type``: its key type and own limits kept.
+def _stand_in_member(member: _MappingMember) -> Any:
+    """``member`` as validate reads it: its key type, its values or a stand-in, its own limits.
 
-    Its own validators are left out, as they would read the stand-in values; a model with
-    one fails closed on an encrypted input anyway (``_record_nested_own_checks_errors``).
+    Of its own markers only its length limits are kept, rebuilt as ``MinLen``/``MaxLen``:
+    its own validators would read the stand-in values (a model with one fails closed on an
+    encrypted input anyway, ``_record_nested_own_checks_errors``), and a dict member's
+    other markers do not change how it reads its keys.
     """
-    mapping = dict[member.key_type, value_type]
-    kept = tuple(marker for marker in member.metadata if not isinstance(marker, _ALL_VALIDATORS))
-    return Annotated[(mapping, *kept)] if kept else mapping
+    mapping = dict[member.key_type, Annotated[member.value_type, _OrEncrypted()]]
+    limits = _length_markers(member.metadata)
+    return Annotated[(mapping, *limits)] if limits else mapping
+
+
+def _length_markers(metadata: tuple[Any, ...]) -> list[Any]:
+    """A member's own ``min_length`` and ``max_length``, as ``annotated_types`` markers."""
+    min_len, max_len = _limit_of(metadata, "min_length"), _limit_of(metadata, "max_length")
+    markers: list[Any] = []
+    if min_len is not None:
+        markers.append(annotated_types.MinLen(min_len))
+    if max_len is not None:
+        markers.append(annotated_types.MaxLen(max_len))
+    return markers
 
 
 def _reads_left_to_right(info: Any) -> bool:
@@ -1555,8 +1601,6 @@ def _key_readers(annotation: Any) -> _KeyReaders:
 
 # The validators a union member may carry, which may turn a mapping into its type.
 _MEMBER_VALIDATORS = (pydantic.BeforeValidator, pydantic.PlainValidator, pydantic.WrapValidator)
-# Those and the validators that run once a member has read its value.
-_ALL_VALIDATORS = (*_MEMBER_VALIDATORS, pydantic.AfterValidator)
 
 
 def _takes_mapping_unjudged(tp: Any, metadata: tuple[Any, ...]) -> bool:
@@ -2701,8 +2745,9 @@ def _encrypted_children_cover_too_short(
     info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
     if info is None:  # a mapping the schema does not reach (in a list): its keys as written
         return actual_len + len(encrypted - existing) >= min_len
-    if err.get(_UNION_MEMBER) is not None:
-        counts = _member_key_counts(info, existing | encrypted, owner, min_len)
+    tag = err.get(_UNION_MEMBER)
+    if tag is not None:
+        counts = _member_key_counts(info, existing | encrypted, owner, (str(tag), min_len))
     else:
         counts = _union_key_counts(schema, ns, (field_name, norm_tail), encrypted)
     if not counts:
@@ -2728,19 +2773,26 @@ def _union_key_counts(
     if info is None or plain is None:
         return None
     reading = _union_reading(info, plain, keys, owner, schema.case_sensitive)
-    return _reading_counts(info, reading, set(plain) | keys, owner)
+    return _reading_counts(info, reading, _file_entries(plain, keys), owner)
 
 
-def _member_key_counts(info: Any, keys: set[str], owner: Any, min_len: int) -> list[int] | None:
-    """The key counts of the union members whose own ``min_length`` is ``min_len``.
+def _member_key_counts(
+    info: Any, keys: set[str], owner: Any, error: tuple[str, int]
+) -> list[int] | None:
+    """The key counts of the union member a ``too_short`` error came from: ``(tag, min)``.
 
-    A member's ``too_short`` error comes from its own limit, which only its own keys meet:
-    another member's count once covered it. pydantic tags the error with the member, which
-    validate drops, so each member with that limit must reach it (each member when none
+    A member's error comes from its own limit, which only its own keys meet: another
+    member's count once covered it, and with two members of one ``min_length`` the
+    ``int`` member's one key once failed the ``str`` member's two. pydantic tags the
+    error with the member's label (``dict[str,str]``). Members that share a label all
+    count; with no label matched, each member with that limit does (each member when none
     declares it). None when one of them rejects a key, and so fails anyway.
     """
+    tag, min_len = error
     members = _mapping_members(info.annotation)
-    own = [m for m in members if _limit_of(m.metadata, "min_length") == min_len] or members
+    own = [m for m in members if _member_label(m, owner) == tag]
+    own = own or [m for m in members if _limit_of(m.metadata, "min_length") == min_len]
+    own = own or members
     counts = []
     for member in own:
         read = _keys_read_as(_key_adapter(member.key_type, owner), keys)
@@ -2748,6 +2800,14 @@ def _member_key_counts(info: Any, keys: set[str], owner: Any, min_len: int) -> l
             return None
         counts.append(len(read))
     return counts
+
+
+def _member_label(member: _MappingMember, owner: Any) -> str | None:
+    """The label pydantic tags a union member's errors with: ``dict[int,str]``."""
+    try:
+        return str(_key_adapter(dict[member.key_type, member.value_type], owner).validator.title)
+    except Exception:  # a member pydantic cannot build alone has no label to match
+        return None
 
 
 def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:

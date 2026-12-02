@@ -59,13 +59,16 @@ Type validation mirrors what the real app does at startup:
   them, and the member's own length limits (a model takes a key it declares, or any key
   unless it forbids extras). The union's own limits count the keys by the member it picks:
   with `union_mode="left_to_right"` its first that takes them; otherwise, for `str` values,
-  its first with `str` keys (`dict[str, str]` in `dict[int, str] | dict[str, str]`, which
-  keeps `"1"` and `"+1"` apart), and for coerced values (`int`) its first. When the
+  the member that reads the keys and plain values most exactly (`dict[str, str]` in
+  `dict[int, str] | dict[str, str]`, which keeps `"1"` and `"+1"` apart, unless a plain
+  value is coerced), and for coerced values (`int`) its first. A member's own `too_short`
+  error is judged by that member's keys. When the
   encrypted values decide the pick, the file passes if every count the union may read
   passes and fails if every one fails; when some pass and some do not, or a member
   validate does not read (`Any`, a model) may take the keys, validation fails because it
-  cannot check the length. A key validator that raises fails the file, and is asked about
-  each key once. A nested input the model never reads is not checked. The field, or a
+  cannot check the length. A key validator that raises fails the file. Validate asks it
+  about a rejected key once; it can ask again about the keys of a member's mapping that it
+  checks as a whole. A nested input the model never reads is not checked. The field, or a
   parent within it, may
   be set directly to a value that is not a mapping (`DATABASE=null`,
   `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it

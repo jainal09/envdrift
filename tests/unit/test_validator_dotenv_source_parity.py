@@ -712,6 +712,33 @@ class _KeysOrNumbersSettings(BaseSettings):
     db: dict[int, str] | dict[str, int] = Field(default_factory=dict)
 
 
+_MinTwoStrKeys = Annotated[dict[str, str], Field(min_length=2)]
+
+
+class _SharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
+
+
+class _CoercedNumbersMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", coerce_numbers_to_str=True)
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+# A member's unhashable marker: CPython 3.11 before gh-112281 cannot hash it in a Union.
+_NotedIntKeys = TypeAliasType("_NotedIntKeys", Annotated[dict[int, str], {"note": "x"}])
+
+
+class _NotedKeysMaxTwoSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NotedIntKeys | dict[str, str] = Field(default_factory=dict, max_length=2)
+
+
+class _NotedKeysMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NotedIntKeys | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
 class _LiteralValuesMaxSettings(BaseSettings):
     model_config = SettingsConfigDict(env_nested_delimiter="__")
     db: dict[int, Literal["a"]] | dict[str, Literal["a"]] = Field(
@@ -922,6 +949,18 @@ class _AppCase(NamedTuple):
         _AppCase(_KeysOrNumbersSettings, ["DB__1=5", "DB__ABC={secret}"], "7", True),
         _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__Y={secret}"], "7", False),
         _AppCase(_KeysOrLooseModelSettings, ["DB__1=v", "DB__PORT={secret}"], "7", True),
+        # Both members' own ``min_length=2``: the ``str`` member takes ``"1"`` and ``"+1"``,
+        # which the ``int`` member reads as one key; one key alone fits neither.
+        _AppCase(_SharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_SharedMinSettings, ["DB__1={secret}"], "y", False),
+        # A plain number reads coerced as a ``str`` value, so both members tie and the
+        # ``int`` member, first, reads ``"1"`` and ``"+1"`` as one key; the text ``"7"``
+        # reads exactly, and the ``str`` member keeps two keys.
+        _AppCase(_CoercedNumbersMaxSettings, ['DB={{"1":7}}', "DB__+1={secret}"], "y", True),
+        _AppCase(_CoercedNumbersMaxSettings, ['DB={{"1":"7"}}', "DB__+1={secret}"], "y", False),
+        # A member's unhashable marker once raised ``TypeError`` out of validate on 3.11.6.
+        _AppCase(_NotedKeysMaxTwoSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_NotedKeysMaxOneSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
     ],
     ids=[
         "legacy",
@@ -1000,6 +1039,12 @@ class _AppCase(NamedTuple):
         "plain-value-and-key-name-together",
         "model-member-misses-a-field",
         "model-member-takes-the-field",
+        "shared-min-str-member-takes",
+        "shared-min-one-key-short",
+        "coerced-number-ties-first-member",
+        "text-number-keeps-two-keys",
+        "unhashable-marker-max-two",
+        "unhashable-marker-max-one",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -1135,6 +1180,28 @@ class _CheckRaisesModel(BaseModel):
     @model_validator(mode="after")
     def _check(self) -> _CheckRaisesModel:
         raise TypeError("the check itself fails")
+
+
+def test_a_count_probe_that_cannot_run_leaves_the_count_unjudged() -> None:
+    """A key validator that raises while validate counts the keys leaves the count unjudged.
+
+    An unjudged count fails the file (``_count_verdict``) rather than dropping out of the
+    possible counts, where it could leave a file reported valid. pydantic tags a union
+    member's errors with its label, which ``_member_label`` gives.
+    """
+    from envdrift.core.validator import (
+        _mapping_members,
+        _MappingMember,
+        _member_label,
+        _possible_key_counts,
+    )
+
+    info = _RaisingKeySettings.model_fields["db"]
+    members = _mapping_members(info.annotation)
+
+    assert _possible_key_counts(info, members, {"x": "v"}, None) == {1}
+    assert _possible_key_counts(info, members, {"boom": "v"}, None) is None
+    assert _member_label(_MappingMember(int, str, ()), None) == "dict[int,str]"
 
 
 def test_model_member_takes_plain_values_but_where_encrypted() -> None:
