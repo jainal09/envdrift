@@ -32,6 +32,9 @@ _MAKEFILE_PATH = _REPO_ROOT / "Makefile"
 # ``secrets['NAME']``, ``toJSON(secrets)``. Case is ignored, which can only fail
 # closed: ``SECRETS.NAME`` either reads a secret or is an expression GitHub rejects.
 _SECRETS_CONTEXT = re.compile(r"\bsecrets\b", re.IGNORECASE)
+# A single-quoted string literal, which never reads a context. An escaped quote
+# ('') just closes one literal and opens the next, so pairing quotes is exact.
+_STRING_LITERAL = re.compile(r"'[^']*'")
 
 # A compose interpolation of the caller's environment: ``$VAR`` or ``${VAR...}``.
 # ``$$`` is compose's escaped, literal dollar sign, matched as a pair from left to
@@ -82,7 +85,7 @@ def _reads_secret(value: str) -> bool:
     start = value.find("${{")
     while start != -1:
         end = _expression_end(value, start)
-        if _SECRETS_CONTEXT.search(value[start + 3 : end]):
+        if _SECRETS_CONTEXT.search(_STRING_LITERAL.sub("''", value[start + 3 : end])):
             return True
         start = value.find("${{", end)
     return False
@@ -178,6 +181,8 @@ def test_secret_reference_matcher_actually_matches() -> None:
                 "Y": "secretsmanager",
                 # The expression closes at the last ``}}``; the word after it is plain text.
                 "Z": "${{ format('}}{0}', github.sha) }} secrets",
+                # A string literal never reads a context, whatever it spells.
+                "Q": "${{ format('}}{0}', 'secrets') }}",
             },
             "steps": [{"run": "true"}],
         },
