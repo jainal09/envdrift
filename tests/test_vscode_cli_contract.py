@@ -152,8 +152,9 @@ class TestEnvdriftCliContract:
         )
         assert result.returncode == 0, result.stderr
         usage = _plain(result.stdout)
-        # click renders the program name as `envdrift.EXE` on Windows. The
-        # positional may be a single `[ENV_FILE]` or a variadic `[ENV_FILES]...`
+        # click renders the program name as `envdrift.EXE` on Windows, or
+        # `<python> -m envdrift` when `_envdrift_cmd()` falls back to `python -m envdrift`.
+        # The positional may be a single `[ENV_FILE]` or a variadic `[ENV_FILES]...`
         # (encrypt accepts multiple files as a pre-commit hook entry, #493); the
         # extension spawns exactly one file, which is valid for either shape.
         # Case-insensitive on the metavar: typer >= 0.21 renders optional
@@ -162,7 +163,7 @@ class TestEnvdriftCliContract:
         # restyle — what this contract actually pins is that the positional
         # still EXISTS and is still optional/variadic.
         pattern = (
-            rf"Usage: envdrift(?:\.[Ee][Xx][Ee])? {re.escape(sub)} "
+            rf"Usage: (?:envdrift(?:\.[Ee][Xx][Ee])?|[^\n]* -m envdrift) {re.escape(sub)} "
             r"\[OPTIONS\] \[(?i:ENV_FILES?)\](?:\.\.\.)?"
         )
         assert re.search(pattern, usage), (
