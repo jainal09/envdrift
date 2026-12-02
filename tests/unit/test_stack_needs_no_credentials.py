@@ -28,17 +28,18 @@ _INTEGRATION_WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "integration
 _MAKEFILE_PATH = _REPO_ROOT / "Makefile"
 
 
-# A GitHub Actions expression that reads a repository secret, in any form:
-# ``${{ secrets.NAME }}``, ``${{ secrets['NAME'] }}`` or inside a function call,
-# scanning to the expression's closing ``}}`` (a format string holds single braces).
-_SECRET_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.DOTALL)
+# The secrets context named inside an expression, in any form: ``secrets.NAME``,
+# ``secrets['NAME']``, ``toJSON(secrets)``. Case is ignored, which can only fail
+# closed: ``SECRETS.NAME`` either reads a secret or is an expression GitHub rejects.
+_SECRETS_CONTEXT = re.compile(r"\bsecrets\b", re.IGNORECASE)
 
 # A compose interpolation of the caller's environment: ``$VAR`` or ``${VAR...}``.
-# ``$$`` is compose's escaped, literal dollar sign. The operator text stops at a
-# nested ``$``, so every interpolation is matched on its own, nested ones
-# included: ``${A:-${B:?...}}`` yields A and B.
+# ``$$`` is compose's escaped, literal dollar sign, matched as a pair from left to
+# right as compose reads it, so ``$$$VAR`` is a literal ``$`` followed by a read of
+# VAR. The operator text stops at a nested ``$``, so every interpolation is
+# matched on its own, nested ones included: ``${A:-${B:?...}}`` yields A and B.
 _INTERPOLATION = re.compile(
-    r"(?<!\$)\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>[^}$]*)|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
+    r"\$\$|\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>[^}$]*)|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
 )
 # The only interpolation the stack may use: a non-empty default, ``${VAR:-value}``
 # or ``${VAR-value}``, which starts the stack identically when VAR is unset.
@@ -60,6 +61,33 @@ def _leaves(node: object, path: str) -> Iterator[tuple[str, object]]:
         yield from _leaves(child, child_path)
 
 
+def _expression_end(value: str, start: int) -> int:
+    """Where the ``${{`` expression opened at ``start`` ends, as GitHub reads it.
+
+    Only a ``}}`` outside a single-quoted string literal closes it, so a format
+    string may hold an escaped brace: ``format('}}{0}', secrets.NAME)``. An
+    unclosed expression runs to the end of the value.
+    """
+    in_string = False
+    for index in range(start + 3, len(value)):
+        if value[index] == "'":
+            in_string = not in_string  # an escaped quote, '', toggles twice
+        elif not in_string and value[index - 1 : index + 1] == "}}":
+            return index + 1
+    return len(value)
+
+
+def _reads_secret(value: str) -> bool:
+    """Whether any ``${{ ... }}`` expression in a workflow string names the secrets context."""
+    start = value.find("${{")
+    while start != -1:
+        end = _expression_end(value, start)
+        if _SECRETS_CONTEXT.search(value[start + 3 : end]):
+            return True
+        start = value.find("${{", end)
+    return False
+
+
 def _secret_references(node: object, path: str) -> list[str]:
     """Every leaf of a parsed workflow node that reads a repository secret.
 
@@ -69,8 +97,7 @@ def _secret_references(node: object, path: str) -> list[str]:
     return [
         f"{where}: {str(value).strip()[:80]}"
         for where, value in _leaves(node, path)
-        if where.endswith(".secrets")
-        or (isinstance(value, str) and _SECRET_EXPRESSION.search(value))
+        if where.endswith(".secrets") or (isinstance(value, str) and _reads_secret(value))
     ]
 
 
@@ -88,9 +115,11 @@ def _has_safe_default(value: str, match: re.Match[str]) -> bool:
 def _interpolated_names(value: str) -> list[str]:
     """Variables a compose string reads from the caller's environment with no default."""
     return [
-        match.group("braced") or match.group("bare")
+        name
         for match in _INTERPOLATION.finditer(value)
-        if not _has_safe_default(value, match)
+        # an escaped ``$$`` names no variable
+        if (name := match.group("braced") or match.group("bare"))
+        and not _has_safe_default(value, match)
     ]
 
 
@@ -135,11 +164,23 @@ def test_secret_reference_matcher_actually_matches() -> None:
         "${{ secrets.LOCALSTACK_AUTH_TOKEN }}",
         "${{secrets['TOKEN']}}",
         "${{ format('Bearer {0}', secrets.TOKEN) }}",
+        # A ``}}`` inside a string literal (an escaped brace) does not close the expression.
+        "${{ format('}}{0}', secrets.TOKEN) }}",
+        # Any case: ``SECRETS`` either reads a secret or is an expression GitHub rejects.
+        "${{ SECRETS.TOKEN }}",
     ):
         assert _secret_references({"env": {"X": value}}, "job"), value
     assert _secret_references({"uses": "./.github/workflows/x.yml", "secrets": "inherit"}, "job")
     assert not _secret_references(
-        {"env": {"X": "${{ github.sha }}", "Y": "secretsmanager"}, "steps": [{"run": "true"}]},
+        {
+            "env": {
+                "X": "${{ github.sha }}",
+                "Y": "secretsmanager",
+                # The expression closes at the last ``}}``; the word after it is plain text.
+                "Z": "${{ format('}}{0}', github.sha) }} secrets",
+            },
+            "steps": [{"run": "true"}],
+        },
         "job",
     )
 
@@ -184,6 +225,9 @@ def test_caller_environment_matcher_actually_matches() -> None:
                     "CHAINED=${FIRST:-${SECOND:-${TOKEN_H}}}",
                     "DEFAULTED=${PORT:-4566}",
                     "ESCAPED=$$NOT_A_VARIABLE",
+                    "ESCAPED_BRACES=$${NOT_BRACED}",
+                    # ``$$`` is one escaped dollar; the ``$`` after the pair starts a read.
+                    "ESCAPED_THEN_READ=$$${TOKEN_I:?set TOKEN_I}",
                     "PLAIN=value",
                 ],
                 "env_file": "tests/.env",
@@ -204,11 +248,12 @@ def test_caller_environment_matcher_actually_matches() -> None:
         "TOKEN_E",
         "TOKEN_G",
         "TOKEN_H",
+        "TOKEN_I",
         "env_file",
         "passed through",
     ):
         assert name in reads, f"{name} not caught: {reads!r}"
-    for name in ("PORT", "FIRST", "SECOND", "NOT_A_VARIABLE", "value", "SET"):
+    for name in ("PORT", "FIRST", "SECOND", "NOT_A_VARIABLE", "NOT_BRACED", "value", "SET"):
         assert name not in reads, f"{name} wrongly flagged: {reads!r}"
 
 
