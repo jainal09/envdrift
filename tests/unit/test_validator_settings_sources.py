@@ -291,6 +291,20 @@ class _FixedInitProdSettings(BaseSettings):
         return self
 
 
+class _DroppingInitSettings(BaseSettings):
+    port: int = Field(default=1, ge=1)
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__()  # takes the file's values, then builds from its own sources
+
+
+class _RequiredArgInitSettings(BaseSettings):
+    port: int = Field(ge=1)
+
+    def __init__(self, port: int, **kwargs: Any) -> None:
+        super().__init__(port=port, **kwargs)
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "text"),
     [
@@ -298,6 +312,11 @@ class _FixedInitProdSettings(BaseSettings):
         (_FixedInitSettings, "PORT=5\n"),
         # Through the init kwargs the exported TOKEN reached the model and passed this file.
         (_FixedInitProdSettings, "MODE=prod\n"),
+        # It drops the sources it is given: the model never saw PORT=0, and validate passed.
+        (_DroppingInitSettings, "PORT=0\n"),
+        # It takes **kwargs but needs port as an argument, so it raised TypeError before any
+        # check ran: validate passed PORT=0 with only a warning.
+        (_RequiredArgInitSettings, "PORT=0\n"),
     ],
 )
 def test_constructor_that_cannot_take_the_file_alone_fails_closed(
@@ -307,8 +326,9 @@ def test_constructor_that_cannot_take_the_file_alone_fails_closed(
 
     There pydantic-settings also reads the process environment and the model's own
     ``env_file``, so the verdict would not be the file's: validate says the model's checks
-    could not judge it. A fixed signature raised ``TypeError`` on ``_build_sources`` before
-    any check ran, and validate once reported a pass for ``PORT=0``.
+    could not judge it, as it does for an ``__init__`` that drops the sources it is given.
+    A fixed signature raised ``TypeError`` on ``_build_sources`` before any check ran, and
+    validate once reported a pass for ``PORT=0``.
     """
     _without_env(monkeypatch, "PORT", "MODE", "TOKEN")
     monkeypatch.setenv("TOKEN", "from-the-shell")

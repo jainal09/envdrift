@@ -57,10 +57,11 @@ Type validation mirrors what the real app does at startup:
   are enforced even when string fields have no individual `Field` constraints.
 - The model's own checks judge the file alone: envdrift builds the model from the file's
   values as its one settings source, not from the process environment or the model's own
-  `env_file`. A settings class whose own `__init__` cannot take pydantic-settings sources
-  (a fixed signature without `**kwargs`) could get the values only as init kwargs, which
-  read both, so when it has checks to run, validation fails, saying its validators could
-  not judge the file.
+  `env_file`. A settings class whose own `__init__` has a fixed signature (no `**kwargs`) can
+  take the values only as init kwargs, which also read the process environment and the
+  model's own `env_file`, and one that takes `**kwargs` without passing them on to
+  `BaseSettings.__init__` reads those instead of the file. When such a class has checks to
+  run, validation fails and says its validators could not judge the file.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
   checked against its field's constraints, since its plaintext is unknown. Nor is the

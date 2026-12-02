@@ -656,6 +656,12 @@ class TestStandInTypeChecks:
                 return self
 
         _without_env(monkeypatch, "API_KEY", "PORT")
+        # The decrypted file: the probe sees a str, so the check runs and rejects PORT=0.
+        control = tmp_path / ".env.decrypted"
+        control.write_text("API_KEY=decrypted-key\nPORT=0\n")
+        control_result = _validate(control, Settings)
+        assert "PORT must be positive" in control_result.type_errors[MODEL_ERROR_KEY]
+
         env_file = tmp_path / ".env"
         env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
         result = _validate(env_file, Settings)

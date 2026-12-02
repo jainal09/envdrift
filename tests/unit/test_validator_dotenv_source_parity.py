@@ -8,7 +8,7 @@ write one input key were written in the wrong order.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal, NamedTuple, TypeVar
 
 import pytest
 from pydantic import (
@@ -359,6 +359,11 @@ class _AliasedStrictNestedSettings(BaseSettings):
     db: _AliasedStrictDb
 
 
+class _NilStrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _StrictDb | None = None
+
+
 class _ConnPathDb(BaseModel):
     model_config = ConfigDict(extra="forbid")
     port: int = Field(validation_alias=AliasPath("conn", "port"))
@@ -399,6 +404,10 @@ class _ChoiceOrPathSettings(BaseSettings):
         (_OptionalStrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
         # ``p`` is the field's alias, so the model declares it.
         (_AliasedStrictNestedSettings, ["DB__P={secret}"], True),
+        # ``DB=NIL`` reaches the model as None, whole: no nested input is merged into it.
+        (_NilStrictNestedSettings, ["DB=NIL", "DB__TYPO={secret}"], True),
+        (_NilStrictNestedSettings, ['DB={{"port": 1}}', "DB__TYPO={secret}"], False),
+        (_NilStrictNestedSettings, ["DB__PORT=1", "DB__TYPO={secret}"], False),
         # A model that reads ``conn`` by path still forbids a key it does not read.
         (_ConnPathSettings, ['DB__CONN={{"port": 5432}}', "DB__TYPO={secret}"], False),
     ],
@@ -421,40 +430,163 @@ def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
         assert "typo" in result.type_errors["db"]
 
 
-_ALIAS_PATH_GAP = pytest.mark.xfail(
-    strict=False, reason="a missing or extra error the omitted ciphertext causes is kept (#1141)"
-)
+class _ValidationAliasDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(alias="legacy", validation_alias="p")
+
+
+class _ValidationAliasSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", case_sensitive=True)
+    db: _ValidationAliasDb
+
+
+class _CipherParentSharedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int] = Field(min_length=1)
+    other: dict[str, int] = Field(default_factory=dict, alias="db")
+
+
+class _MinTwoKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(min_length=2)
+
+
+class _MaxOneKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(max_length=1)
+
+
+class _AppCase(NamedTuple):
+    settings_cls: type[BaseSettings]
+    lines: list[str]
+    plain: str  # what ``{secret}`` decrypts to
+    app_loads: bool
 
 
 @pytest.mark.parametrize(
-    ("settings_cls", "line", "plain"),
+    "case",
     [
-        # The model reads into the key's value by path, so it does not forbid the key.
-        (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
-        (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
-        (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
-        pytest.param(_ConnPathSettings, "DB__CONN__PORT={secret}", "5433", marks=_ALIAS_PATH_GAP),
-        pytest.param(
-            _ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}', marks=_ALIAS_PATH_GAP
+        # ``legacy`` is only the field's alias: pydantic reads ``p``, its validation alias.
+        _AppCase(_ValidationAliasSettings, ["db__p=5432", "db__legacy={secret}"], "1", False),
+        _AppCase(_ValidationAliasSettings, ["db__p={secret}"], "5432", True),
+        # ``DB`` (``other``) is written after ``db``'s nested override, and wins.
+        _AppCase(
+            _CipherParentSharedSettings,
+            ["APP_DB={secret}", "APP_DB__PORT=bad", 'DB={{"port":2}}'],
+            "{{}}",
+            True,
         ),
+        _AppCase(
+            _CipherParentSharedSettings, ["APP_DB={secret}", "APP_DB__PORT=bad"], "{{}}", False
+        ),
+        # The child read from ``DB__HOST`` is ``host``, beside the JSON key ``HOST``.
+        _AppCase(_MinTwoKeysSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", True),
+        _AppCase(_MinTwoKeysSettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", False),
+        # The encrypted key counts toward the limit, whatever it holds.
+        _AppCase(_MaxOneKeySettings, ["DB__HOST=x", "DB__PASSWORD={secret}"], "pw", False),
+        _AppCase(_MaxOneKeySettings, ['DB={{"host":"x"}}', "DB__HOST={secret}"], "y", True),
+        # A ciphertext parent with encrypted children only: nothing plaintext to judge.
+        _AppCase(_MinTwoKeysSettings, ["DB={secret}", "DB__C={secret}"], '{{"a":"b"}}', True),
+    ],
+    ids=[
+        "legacy",
+        "p",
+        "later-db",
+        "override",
+        "HOST",
+        "host",
+        "max-over",
+        "max-same",
+        "cipher-parent",
     ],
 )
-def test_encrypted_nested_key_an_alias_path_reads_passes(
+def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """Each verdict on an encrypted nested key matches the app's on the decrypted file."""
+    _without_env(
+        monkeypatch,
+        "DB",
+        "DB__P",
+        "DB__LEGACY",
+        "DB__HOST",
+        "DB__PASSWORD",
+        "DB__C",
+        "APP_DB",
+        "APP_DB__PORT",
+    )
+    lines = "\n".join(case.lines) + "\n"
+    plain = case.plain.replace("{{", "{").replace("}}", "}")
+
+    assert _app_loads(case.settings_cls, tmp_path, lines.format(secret=plain)) is case.app_loads
+    result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+    assert result.valid is case.app_loads, result.type_errors
+
+
+def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
+    """The helpers find nothing where a path leaves mappings, or names no field."""
+    from envdrift.core.validator import _mapping_at, _mapping_max_length, _model_input_keys
+
+    # A path's first key heads it; a key that names the whole field does not.
+    path_field = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    assert _model_input_keys("port", path_field, {}) == [("p", False), ("conn", True)]
+    assert _mapping_at({"db": "x"}, ("db", "inner"), case_sensitive=False) is None
+    assert _mapping_at({}, ("missing",), case_sensitive=False) == {}
+    schema = SchemaLoader().extract_metadata(_MaxOneKeySettings)
+    assert _mapping_max_length(schema, "missing", ()) is None
+    assert _mapping_max_length(schema, "db", ("host",)) is None
+    assert _mapping_max_length(schema, "db", ()) == 1
+
+
+# Each line with its decrypted value; the app loads every one of them. The model reads into
+# the key's value by path, so it does not forbid the key.
+_ALIAS_PATH_CASES: list[tuple[type[BaseSettings], str, str]] = [
+    (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+    (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
+    (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
+    (_ConnPathSettings, "DB__CONN__PORT={secret}", "5433"),
+    (_ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+]
+# Lines validate still fails (#1141), each with the error the omitted ciphertext causes.
+_ALIAS_PATH_GAPS: dict[tuple[type[BaseSettings], str], str] = {
+    (_ConnPathSettings, "DB__CONN__PORT={secret}"): "conn: Extra inputs are not permitted",
+    (_ChoiceOrPathSettings, "DB__CONN={secret}"): "p: Field required",
+}
+_ALIAS_PATH_ENV = ("DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
+
+
+@pytest.mark.parametrize(("settings_cls", "line", "plain"), _ALIAS_PATH_CASES)
+def test_the_app_loads_each_alias_path_case(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     settings_cls: type[BaseSettings],
     line: str,
     plain: str,
 ) -> None:
+    """The verdict the next test expects is the app's, for the known gaps too."""
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
+
+    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is True
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "line"), [(cls, line) for cls, line, _ in _ALIAS_PATH_CASES]
+)
+def test_encrypted_nested_key_an_alias_path_reads_passes(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], line: str
+) -> None:
     """An encrypted key that heads a model's ``AliasPath`` is declared, as the app reads it.
 
     ``DB__CONN=encrypted:...`` failed as ``conn: Extra inputs are not permitted`` under a
-    model that reads ``conn.port``, a file the app loads.
+    model that reads ``conn.port``, a file the app loads. A known gap xfails only on its own
+    error, so any other verdict or exception still fails the test.
     """
-    _without_env(monkeypatch, "DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
 
-    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is True
     result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
+    known_gap = _ALIAS_PATH_GAPS.get((settings_cls, line))
+    if known_gap is not None and result.type_errors == {"db": known_gap}:
+        pytest.xfail(f"{known_gap}: the omitted ciphertext causes it (#1141)")
     assert result.valid is True, result.type_errors
 
 

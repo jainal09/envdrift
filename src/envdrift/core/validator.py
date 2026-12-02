@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from types import UnionType
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, get_args, get_origin
 
+import annotated_types
 import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
@@ -251,12 +252,17 @@ def _effective_field_binding(
 ) -> _EffectiveFieldBinding | None:
     """Winning ``_EffectiveFieldBinding`` Pydantic selects for ``fm``, or ``None``."""
     entries = _effective_field_entries(fm, env_by_name, case_sensitive, ignore_empty)
-    if not entries:
-        return None
+    return _winning_entry(fm, entries)
+
+
+def _winning_entry(
+    fm: FieldMetadata, entries: Mapping[str, _EffectiveFieldBinding]
+) -> _EffectiveFieldBinding | None:
+    """The entry the model reads ``fm`` from: its first input key's, else the first written."""
     for input_key in dict.fromkeys(_field_input_keys(fm)):
         if input_key in entries:
             return entries[input_key]
-    return next(iter(entries.values()))
+    return next(iter(entries.values()), None)
 
 
 def _nested_prefixes_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> tuple[str, ...]:
@@ -532,15 +538,8 @@ def _unconsumed_field_entries(
         )
         for fm in schema.fields.values()
     ]
-    winning_keys: set[str] = set()
-    for fm, entries in zip(schema.fields.values(), entries_per_field, strict=False):
-        if not entries:
-            continue
-        winner = next(
-            (entries[k] for k in dict.fromkeys(_field_input_keys(fm)) if k in entries),
-            next(iter(entries.values())),
-        )
-        winning_keys.add(winner.input_key)
+    winners = map(_winning_entry, schema.fields.values(), entries_per_field)
+    winning_keys = {winner.input_key for winner in winners if winner is not None}
     return [
         entry
         for entries in entries_per_field
@@ -768,6 +767,11 @@ class _NestedConstraintState:
     nested_var_order: list[tuple[str, tuple[str, ...], bool]] = field(default_factory=list)
     encrypted_nested_fields: set[str] = field(default_factory=set)
     seeded_dict_fields: set[str] = field(default_factory=set)
+    # Fields whose direct value reaches the model whole (``DB=null``, ``env_parse_none_str``),
+    # with no nested input merged into it, as the env source merges only into a mapping.
+    unmerged_fields: set[str] = field(default_factory=set)
+    # The mapping each field's nested pass feeds the model, ancestors of encrypted leaves seeded.
+    field_inputs: dict[str, Any] = field(default_factory=dict)
 
 
 def _partition_nested_vars(
@@ -818,18 +822,31 @@ def _nested_model_class(tp: Any) -> type[pydantic.BaseModel] | None:
 _PATH_HEAD = object()
 
 
-def _model_input_keys(name: str, info: Any) -> list[tuple[str, bool]]:
-    """Each key a model field may be read from, and whether it heads a longer ``AliasPath``."""
-    keys = [(name, False)]
-    if isinstance(info.alias, str):
-        keys.append((info.alias, False))
-    choice = info.validation_alias
-    for alias in choice.choices if isinstance(choice, pydantic.AliasChoices) else [choice]:
-        if isinstance(alias, str):
-            keys.append((alias, False))
-        elif isinstance(alias, pydantic.AliasPath) and isinstance(alias.path[0], str):
-            keys.append((alias.path[0], len(alias.path) > 1))
+def _model_input_keys(name: str, info: Any, config: Mapping[str, Any]) -> list[tuple[str, bool]]:
+    """Each key a model field is read from, and whether it heads a longer ``AliasPath``.
+
+    pydantic reads a field by its ``validation_alias``, else its ``alias``, and by its name
+    only when it has neither or the model validates by name: with ``alias="legacy"`` and
+    ``validation_alias="p"``, ``legacy`` is an extra input.
+    """
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    by_alias = config.get("validate_by_alias") is not False
+    keys: list[tuple[str, bool]] = []
+    if alias is None or not by_alias or _validates_by_name(config):
+        keys.append((name, False))
+    if alias is None or not by_alias:
+        return keys
+    for choice in alias.choices if isinstance(alias, pydantic.AliasChoices) else [alias]:
+        if isinstance(choice, str):
+            keys.append((choice, False))
+        else:  # an AliasPath, whose first key heads it
+            keys.append((str(choice.path[0]), len(choice.path) > 1))
     return keys
+
+
+def _validates_by_name(config: Mapping[str, Any]) -> bool:
+    """Whether a model accepts a field's name beside its alias (``populate_by_name`` too)."""
+    return bool(config.get("validate_by_name") or config.get("populate_by_name"))
 
 
 def _model_field_for_key(
@@ -843,7 +860,7 @@ def _model_field_for_key(
     want = key if case_sensitive else key.lower()
     found: Any | None = None
     for name, info in model.model_fields.items():
-        for input_key, heads_path in _model_input_keys(name, info):
+        for input_key, heads_path in _model_input_keys(name, info, model.model_config):
             if (input_key if case_sensitive else input_key.lower()) != want:
                 continue
             if not heads_path:
@@ -885,6 +902,8 @@ def _record_undeclared_encrypted_keys(
     extras passed a file the app rejects.
     """
     for field_name, rel_path in sorted(state.encrypted_locs):
+        if field_name in state.unmerged_fields:
+            continue
         field_meta = schema.fields.get(field_name)
         if field_meta is None:  # pragma: no cover - locations come from the schema's fields
             continue
@@ -893,6 +912,69 @@ def _record_undeclared_encrypted_keys(
             result.type_errors.setdefault(
                 field_name, f"{'.'.join(undeclared)}: Extra inputs are not permitted"
             )
+
+
+def _record_encrypted_keys_over_max_length(
+    schema: SchemaMetadata, state: _NestedConstraintState, result: ValidationResult
+) -> None:
+    """Fail a mapping that its encrypted keys take past its ``max_length``, whatever they hold.
+
+    The keys are left out of the model's input because their values are encrypted, but the
+    app counts them: ``DB__HOST=x`` and an encrypted ``DB__PASSWORD`` give a
+    ``dict[str, str]`` with ``max_length=1`` two keys, and validate passed a file the app
+    rejects. A key the mapping already holds as written counts once.
+    """
+    children: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    for field_name, rel_path, is_enc in state.nested_var_order:
+        if is_enc and field_name in state.field_inputs:
+            children.setdefault((field_name, rel_path[:-1]), set()).add(rel_path[-1])
+    for (field_name, parent), keys in sorted(children.items()):
+        max_len = _mapping_max_length(schema, field_name, parent)
+        mapping = _mapping_at(state.field_inputs[field_name], parent, schema.case_sensitive)
+        if max_len is None or mapping is None:
+            continue
+        count = len(set(mapping) | keys)
+        if count > max_len:
+            where = f"{'.'.join(parent)}: " if parent else ""
+            result.type_errors.setdefault(
+                field_name,
+                f"{where}Dictionary should have at most {max_len} "
+                f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
+                "counting its encrypted keys",
+            )
+
+
+def _mapping_max_length(
+    schema: SchemaMetadata, field_name: str, parent: tuple[str, ...]
+) -> int | None:
+    """The ``max_length`` of the mapping at ``parent`` under a field, through nested models."""
+    info: Any = schema.model_class.model_fields.get(field_name) if schema.model_class else None
+    for key in parent:
+        model = _nested_model_class(info.annotation) if info is not None else None
+        info = _model_field_for_key(model, key, schema.case_sensitive) if model else None
+        if info is None or info is _PATH_HEAD:
+            return None
+    if info is None:
+        return None
+    limits = (
+        m for m in info.metadata if isinstance(m, (annotated_types.MaxLen, annotated_types.Len))
+    )
+    return next((m.max_length for m in limits if m.max_length is not None), None)
+
+
+def _mapping_at(
+    value: Any, parent: tuple[str, ...], case_sensitive: bool
+) -> Mapping[str, Any] | None:
+    """The mapping at ``parent`` in a nested input, matching keys in the schema's case policy."""
+    cursor = value
+    for part in parent:
+        if not isinstance(cursor, Mapping):
+            return None
+        match = next(
+            (k for k in cursor if _normalize_env_name(str(k), case_sensitive) == part), None
+        )
+        cursor = cursor[match] if match is not None else {}
+    return cursor if isinstance(cursor, Mapping) else None
 
 
 def _record_nested_own_checks_error(
@@ -1003,11 +1085,13 @@ def _store_nested_field_value(
                 dotenv_source, field_name, prepared, state.encrypted_locs, case_sensitive
             )
             state.seeded_dict_fields.add(field_name)
-        values[write.field_key] = prepared
+        values[write.field_key] = state.field_inputs[field_name] = prepared
         key_owners.setdefault(write.field_key, set()).add(field_name)
     elif write.has_enc_vars and not write.has_direct_input:
-        values[write.field_key] = _seed_encrypted_nested_containers(
-            dotenv_source, field_name, {}, state.encrypted_locs, case_sensitive
+        values[write.field_key] = state.field_inputs[field_name] = (
+            _seed_encrypted_nested_containers(
+                dotenv_source, field_name, {}, state.encrypted_locs, case_sensitive
+            )
         )
         state.seeded_dict_fields.add(field_name)
         key_owners.setdefault(write.field_key, set()).add(field_name)
@@ -1051,25 +1135,25 @@ def _key_written_later(
     )
 
 
-def _apply_ciphertext_parent_overrides(
+def _ciphertext_parent_overrides(
     field_name: str,
     nested_vars: list[EnvVar],
     plain_vars: list[EnvVar],
     dotenv_source: _ParsedDotEnvSource,
     schema: SchemaMetadata,
-    values: dict[str, Any],
     state: _NestedConstraintState,
     result: ValidationResult,
-) -> None:
-    """Validate plaintext nested overrides even when the parent variable is ciphertext."""
+) -> tuple[str, Any] | None:
+    """The plaintext nested overrides of a ciphertext parent, to validate: key and value."""
     state.no_stand_in.add(field_name)
     if schema.has_own_checks:
         _record_nested_own_checks_error(field_name, nested_vars, result)
     if not plain_vars:
-        return
+        return None
     resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
-    if resolved is not None and resolved[0]:
-        values[resolved[1]] = resolved[2]
+    if resolved is None or not resolved[0]:
+        return None
+    return resolved[1], resolved[2]
 
 
 def _collect_nested_constraint_values(
@@ -1105,10 +1189,14 @@ def _collect_nested_constraint_values(
                 ev.name: ev.value for ev in env_by_name.values() if not _is_ciphertext(ev.value)
             }
             dotenv_source = _ParsedDotEnvSource(schema.model_class, plaintext_raw)
+        later = declared[index + 1 :]
         if field_name in ciphertext_fields:
-            _apply_ciphertext_parent_overrides(
-                field_name, nested_vars, plain_vars, dotenv_source, schema, values, state, result
+            overrides = _ciphertext_parent_overrides(
+                field_name, nested_vars, plain_vars, dotenv_source, schema, state, result
             )
+            # A field declared later that writes the same key writes it last, as the app does.
+            if overrides and not _key_written_later(overrides[0], later, owners, ciphertext_fields):
+                values[overrides[0]] = overrides[1]
             continue
         if enc_vars and schema.has_own_checks:
             _record_nested_own_checks_error(field_name, enc_vars, result)
@@ -1127,8 +1215,10 @@ def _collect_nested_constraint_values(
                     ignore_empty=schema.env_ignore_empty,
                 )
                 is not None,
-                _key_written_later(field_key, declared[index + 1 :], owners, ciphertext_fields),
+                _key_written_later(field_key, later, owners, ciphertext_fields),
             )
+            if write.has_direct_input and not isinstance(prepared, dict):
+                state.unmerged_fields.add(field_name)
             _store_nested_field_value(
                 dotenv_source,
                 field_name,
@@ -1355,12 +1445,18 @@ class _FileValuesSource(_pydantic_settings_sources.PydanticBaseSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings], values: dict[str, Any]) -> None:
         super().__init__(settings_cls)
         self._values = values
+        self.read = False
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         return None, field_name, False  # pragma: no cover - never asked: __call__ is overridden
 
     def __call__(self) -> dict[str, Any]:
+        self.read = True
         return self._values
+
+
+class _ModelNotBuiltFromFileError(Exception):
+    """The model's own constructor did not build it from the file's values alone."""
 
 
 def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
@@ -1371,14 +1467,22 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
     picked one with ``next(iter(set))``: when two fields shared an alias, the verdict
     changed with Python's hash seed (#1139). ``__init__`` also read the process environment
     and the model's own ``env_file``, so an exported ``PORT=0`` failed a file without
-    ``PORT``. The default source stays, for ``nested_model_default_partial_update``. A model
-    whose own constructor cannot take the sources is not built (``_takes_build_sources``).
+    ``PORT``. The default source stays, for ``nested_model_default_partial_update``.
+
+    Raises ``_ModelNotBuiltFromFileError`` when the model's own constructor cannot take the
+    sources (``_takes_build_sources``), or takes them and never reads the file's: one that
+    accepts ``**kwargs`` but calls ``super().__init__()`` read the process environment.
     """
-    sources = (
-        _FileValuesSource(model, values),
-        _pydantic_settings_sources.DefaultSettingsSource(model),
-    )
-    return model(_build_sources=(sources, {}))
+    if not _takes_build_sources(model):
+        raise _ModelNotBuiltFromFileError
+    file_source = _FileValuesSource(model, values)
+    sources = (file_source, _pydantic_settings_sources.DefaultSettingsSource(model))
+    try:
+        built = model(_build_sources=(sources, {}))
+    finally:
+        if not file_source.read:
+            raise _ModelNotBuiltFromFileError from None
+    return built
 
 
 def _takes_build_sources(model: type[BaseSettings]) -> bool:
@@ -1838,9 +1942,12 @@ def _encrypted_children_cover_too_short(
     field_name: str,
     norm_tail: tuple[str, ...],
     ns: _NestedConstraintState,
-    case_sensitive: bool,
 ) -> bool:
-    """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check."""
+    """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check.
+
+    The mapping's keys count as written: the source merges a child read from a variable
+    (``host`` under the case-insensitive default) beside a JSON key ``HOST``, as two keys.
+    """
     if err.get("type") != "too_short":
         return False
     err_input = err.get("input")
@@ -1851,7 +1958,7 @@ def _encrypted_children_cover_too_short(
     actual_len = err_ctx.get("actual_length", len(err_input))
     if not isinstance(min_len, int) or not isinstance(actual_len, int):
         return False
-    existing = {_normalize_env_name(str(k), case_sensitive) for k in err_input}
+    existing = {str(k) for k in err_input}
     depth = len(norm_tail)
     extra_encrypted_keys = {
         rel_path[depth]
@@ -1884,7 +1991,7 @@ def _is_suppressed_nested_loc(
         return covering[-1]
     if field_name in ctx.left_out:
         return True
-    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.case_sensitive)
+    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns)
 
 
 def _suppress_for_encryption(
@@ -1902,7 +2009,7 @@ def _suppress_for_encryption(
             len(loc) == 1
             and field_name in ns.encrypted_nested_fields
             and field_name in ns.seeded_dict_fields
-            and _encrypted_children_cover_too_short(err, field_name, (), ns, ctx.case_sensitive)
+            and _encrypted_children_cover_too_short(err, field_name, (), ns)
         ):
             return True
     return field_name in ctx.left_out
@@ -2220,14 +2327,6 @@ class Validator:
         model_class = schema.model_class
         if model_class is None or not schema.has_constraints:
             return
-        if not _takes_build_sources(model_class):
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"{model_class.__name__}.__init__ cannot take pydantic-settings sources, so "
-                "envdrift cannot build the model from this file alone, and the model's own "
-                "validators could not judge this file",
-            )
-            return
 
         from pydantic import ValidationError
 
@@ -2239,6 +2338,7 @@ class Validator:
             schema, env_by_name, values, ciphertext_fields, result, key_owners
         )
         _record_undeclared_encrypted_keys(schema, nested_state, result)
+        _record_encrypted_keys_over_max_length(schema, nested_state, result)
         model, stand_ins = _model_with_stand_ins(
             schema, model_class, ciphertext_fields, result, nested_state.no_stand_in
         )
@@ -2252,6 +2352,13 @@ class Validator:
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
             _record_constraint_errors(schema, exc, result, left_out, stand_ins, nested_state)
+        except _ModelNotBuiltFromFileError:
+            result.type_errors.setdefault(
+                MODEL_ERROR_KEY,
+                f"{model_class.__name__}.__init__ does not build the model from "
+                "pydantic-settings sources, so envdrift cannot build it from this file alone, "
+                "and the model's own validators could not judge this file",
+            )
         except _EncryptedValueReadError as exc:
             result.type_errors.setdefault(
                 MODEL_ERROR_KEY,
