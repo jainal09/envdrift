@@ -465,6 +465,39 @@ def test_caller_environment_matcher_actually_matches() -> None:
         assert name not in reads, f"{name} wrongly flagged: {reads!r}"
 
 
+def _make_rule(target: str) -> tuple[list[str], str]:
+    """The prerequisites and joined recipe of one Makefile target."""
+    lines = (_REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
+    header = next(index for index, line in enumerate(lines) if line.startswith(f"{target}:"))
+    recipe = []
+    for line in lines[header + 1 :]:
+        if not line.startswith("\t"):
+            break
+        recipe.append(line.strip())
+    return lines[header].partition(":")[2].split(), "\n".join(recipe)
+
+
+def test_make_targets_clear_services_the_compose_file_no_longer_defines() -> None:
+    """Starting, stopping and using the stack must cope with orphaned services (#1149).
+
+    The AWS emulator service is ``moto`` now, so a stack started before the rename
+    keeps an orphaned ``localstack`` container on port 4566. ``up`` without
+    ``--remove-orphans`` cannot bind moto there, ``down`` without it leaves the
+    orphan running, and ``docker compose ps`` counts orphans by default, so a
+    running-service count would take the orphan for part of the stack.
+    """
+    _, up = _make_rule("test-integration-up")
+    _, down = _make_rule("test-integration-down")
+    prerequisites, run = _make_rule("test-integration")
+    assert "--remove-orphans" in up, f"test-integration-up keeps orphaned services: {up!r}"
+    assert "--remove-orphans" in down, f"test-integration-down keeps orphans: {down!r}"
+    assert "test-integration-up" in prerequisites, (
+        "make test-integration must bring the stack up through test-integration-up "
+        f"(idempotent), not decide from a count of running services: {run!r}"
+    )
+    assert " ps " not in run, f"make test-integration counts running services again: {run!r}"
+
+
 # The endpoint both stacks' moto health checks must probe: moto's own API page
 # on MOTO_PORT, as seen from inside the container.
 _MOTO_HEALTH_URL = "http://localhost:4566/moto-api/"

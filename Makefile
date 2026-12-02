@@ -59,30 +59,24 @@ test:
 # an auth token since 2026.03.0 (#1149).
 COMPOSE_TEST = docker compose -f tests/docker-compose.test.yml
 
-# Start integration test containers
+# Start integration test containers. --remove-orphans clears containers of
+# services the compose file no longer defines: a stack started before moto
+# replaced LocalStack keeps an orphaned `localstack` container on port 4566,
+# where moto could not start.
 test-integration-up:
-	$(COMPOSE_TEST) up -d --wait
+	$(COMPOSE_TEST) up -d --wait --remove-orphans
 	@echo "Services started. Run 'make test-integration' to run tests."
 
 # Stop integration test containers
 test-integration-down:
-	@$(COMPOSE_TEST) down -v
+	@$(COMPOSE_TEST) down -v --remove-orphans
 
-# Run integration tests (starts containers if needed)
-test-integration:
-	@# `grep -c` prints 0 AND exits 1 when nothing matches, so `|| echo 0`
-	@# appended a SECOND line: running became "0\n0", the -lt test errored with
-	@# "integer expression expected" and took the false branch. The cold-start
-	@# case — the only one this guard exists for — therefore never started the
-	@# stack, pytest ran against a dead stack, every container test auto-skipped,
-	@# and `make test-integration` exited 0 with zero integration tests run.
-	@running=$$($(COMPOSE_TEST) ps --status running --format json 2>/dev/null \
-		| grep -c '"Service"' || true); \
-	running=$${running:-0}; \
-	if [ "$$running" -lt 3 ]; then \
-		echo "Starting containers ($$running/3 running)..."; \
-		$(MAKE) test-integration-up; \
-	fi
+# Run integration tests (starts containers if needed). `up -d --wait` is
+# idempotent: it starts what is not running and leaves healthy containers
+# alone. It replaced a count of running services, which `docker compose ps`
+# inflates with orphaned containers by default, so an orphaned `localstack`
+# passed for part of the stack and the suite ran against it.
+test-integration: test-integration-up
 	uv run --extra test-integration pytest -m "integration" -v
 
 # Run all checks
