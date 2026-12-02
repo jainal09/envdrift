@@ -1176,6 +1176,40 @@ def _fresh_input(values: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+class _FileValuesSource(_pydantic_settings_sources.PydanticBaseSettingsSource):
+    """The values collected from the file, as the one source the model is built from.
+
+    They are what the app's dotenv source hands over: each under the key the field reads.
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings], values: dict[str, Any]) -> None:
+        super().__init__(settings_cls)
+        self._values = values
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False  # pragma: no cover - never asked: __call__ is overridden
+
+    def __call__(self) -> dict[str, Any]:
+        return self._values
+
+
+def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
+    """Build ``model`` from ``values`` alone, as the app builds it from its dotenv source.
+
+    ``model.model_validate(values)`` ran ``BaseSettings.__init__`` with them as init kwargs.
+    There ``InitSettingsSource`` remapped the keys and ``_settings_restore_init_kwarg_names``
+    picked one with ``next(iter(set))``: when two fields shared an alias, the verdict
+    changed with Python's hash seed (#1139). ``__init__`` also read the process environment
+    and the model's own ``env_file``, so an exported ``PORT=0`` failed a file without
+    ``PORT``. The default source stays, for ``nested_model_default_partial_update``.
+    """
+    sources = (
+        _FileValuesSource(model, values),
+        _pydantic_settings_sources.DefaultSettingsSource(model),
+    )
+    return model(_build_sources=(sources, {}))
+
+
 def _add_stand_ins(
     values: dict[str, Any],
     ciphertext_fields: Mapping[str, tuple[str, str]],
@@ -1350,7 +1384,7 @@ def _checks_that_find_none(
         model = _stand_in_model(model_class, ciphertexts, run.as_none, run.none_given)
         try:
             with _guard_stand_in_type(bool(placed)):
-                model.model_validate(run.values)
+                _build_model(model, run.values)
         except Exception:
             return {
                 MODEL_ERROR_KEY: f"a check of the model judges this file otherwise when the "
@@ -1955,7 +1989,7 @@ class Validator:
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
             with _guard_stand_in_type(bool(placed)):
-                built = model.model_validate(values)
+                built = _build_model(model, values)
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
             _record_constraint_errors(schema, exc, result, left_out, stand_ins, nested_state)
