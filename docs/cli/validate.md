@@ -55,12 +55,14 @@ Type validation mirrors what the real app does at startup:
   keys, where a model takes a key it declares, or any key unless it forbids extras), and a
   mapping's `max_length` and `min_length` count it as the mapping's key type reads it under
   its model's config (`"1"` and `"+1"` are one `int` key; with `str_to_lower`, `HOST` and
-  `host` are one key; a union counts by the mapping that keeps the most keys apart, as
-  `dict[str, str]` does in `dict[int, str] | dict[str, str]`, or with
-  `union_mode="left_to_right"` by its first mapping that takes them all), beside the keys a
-  default model gives under `nested_model_default_partial_update`. A key validator that
-  raises fails the file. A
-  nested input the model never reads is not checked. The field, or a parent within it, may
+  `host` are one key; a union counts by the mapping it picks: with
+  `union_mode="left_to_right"` its first that takes them all, otherwise one with `str` keys,
+  as `dict[str, str]` in `dict[int, str] | dict[str, str]`, which keeps them apart; when its
+  mappings that take them count them apart and read different value types, the encrypted
+  values decide the pick, and validation fails because it cannot check the length), beside
+  the keys a default model gives under `nested_model_default_partial_update`. A key
+  validator that raises fails the file. A nested input the model never reads is not
+  checked. The field, or a parent within it, may
   be set directly to a value that is not a mapping (`DATABASE=null`,
   `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it
   may assign its parent whole (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not

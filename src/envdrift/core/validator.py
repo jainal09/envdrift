@@ -983,7 +983,7 @@ def _record_encrypted_mapping_key_errors(
         if mapping is None:
             continue  # a parent read as null (``DB__OPTIONS=null``) gets none of its keys
         message = _rejected_key_message(schema, at, keys, set(mapping)) or (
-            _over_max_length_message(schema, state, at, keys)
+            _length_limit_message(schema, state, at, keys)
         )
         if message is not None:
             result.type_errors.setdefault(at[0], message)
@@ -1074,23 +1074,41 @@ def _key_error(adapter: pydantic.TypeAdapter[Any], key: str) -> str | None:
     return None
 
 
-def _over_max_length_message(
+def _length_limit_message(
     schema: SchemaMetadata,
     state: _NestedConstraintState,
     at: tuple[str, tuple[str, ...]],
     keys: set[str],
 ) -> str | None:
-    """How many keys the mapping ``at`` holds with ``keys``, when past its ``max_length``."""
-    over = _key_count_over_max_length(schema, state, at, keys)
-    if over is None:
+    """How many keys the mapping ``at`` holds with ``keys`` when past its ``max_length``.
+
+    When its union's mappings count the keys apart and the encrypted values decide which one
+    reads them, its length cannot be checked, which fails the file under either limit.
+    """
+    field_name, parent = at
+    info, owner = _mapping_field(schema, field_name, parent)
+    given = _over_partial_default(schema, state, field_name)
+    mapping = _mapping_at(given, parent, schema.case_sensitive)
+    if mapping is None or not _has_length_limit(info):
         return None
-    max_len, count = over
-    where = f"{'.'.join(at[1])}: " if at[1] else ""
+    count = _key_count(info, set(mapping) | keys, owner)
+    where = f"{'.'.join(parent)}: " if parent else ""
+    if count is None:
+        return f"{where}{_UNDECIDED_COUNT}"
+    max_len = _max_length_of(info)
+    if max_len is None or count <= max_len:
+        return None
     return (
         f"{where}Dictionary should have at most {max_len} "
         f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
         "counting its encrypted keys"
     )
+
+
+_UNDECIDED_COUNT = (
+    "the mappings of its union count its keys apart, and its encrypted values decide which "
+    "one reads them, so validate could not check its length"
+)
 
 
 def _encrypted_keys_by_mapping(
@@ -1102,24 +1120,6 @@ def _encrypted_keys_by_mapping(
         if is_enc and field_name in state.field_inputs:
             children.setdefault((field_name, rel_path[:-1]), set()).add(rel_path[-1])
     return children
-
-
-def _key_count_over_max_length(
-    schema: SchemaMetadata,
-    state: _NestedConstraintState,
-    at: tuple[str, tuple[str, ...]],
-    keys: set[str],
-) -> tuple[int, int] | None:
-    """The ``max_length`` of the mapping ``at`` and its key count with ``keys``, when over it."""
-    field_name, parent = at
-    info, owner = _mapping_field(schema, field_name, parent)
-    max_len = _max_length_of(info)
-    given = _over_partial_default(schema, state, field_name)
-    mapping = _mapping_at(given, parent, schema.case_sensitive)
-    if max_len is None or mapping is None:
-        return None
-    count = _key_count(info, set(mapping) | keys, owner)
-    return (max_len, count) if count > max_len else None
 
 
 def _over_partial_default(
@@ -1176,23 +1176,67 @@ def _max_length_of(info: Any | None) -> int | None:
     return next((limit for limit in limits if isinstance(limit, int)), None)
 
 
-def _key_count(info: Any, keys: set[str], owner: Any = None) -> int:
+def _has_length_limit(info: Any | None) -> bool:
+    """Whether a field declares a ``max_length`` or a ``min_length``."""
+    limits = ("max_length", "min_length")
+    metadata = info.metadata if info is not None else ()
+    return any(isinstance(getattr(m, limit, None), int) for m in metadata for limit in limits)
+
+
+def _key_count(info: Any, keys: set[str], owner: Any = None) -> int | None:
     """How many keys ``keys`` make in the mapping, as the union member that reads them counts.
 
     ``"1"`` and ``"+1"`` are one ``int``; with ``str_to_lower``, ``HOST`` and ``host`` are
-    one ``str``. A mapping that rejects one of the keys does not read them. With
-    ``union_mode="left_to_right"`` the union reads them by its first mapping that takes them
-    all. Its default smart mode prefers a ``str`` key, which reads a variable's name as it
-    is, so the mapping that keeps the most keys apart counts: ``dict[int, str] |
-    dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys. With no mapping that takes them
-    all, the keys count as written.
+    one ``str``. A mapping that rejects one of the keys does not read them; with none that
+    takes them all, they count as written. When the mappings that take them count them
+    apart, the union's pick decides: with ``union_mode="left_to_right"`` its first one, in
+    its default smart mode one with ``str`` keys, which read a variable's name exactly
+    (``dict[int, str] | dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys), or else
+    its first. That pick turns on the values too, so when those mappings take different
+    value types the encrypted values decide it, and the count is None.
     """
-    key_types = _key_readers(info.annotation).key_types
-    readings = (_keys_read_as(_key_adapter(key_type, owner), keys) for key_type in key_types)
-    counts = [len(read) for read in readings if read is not None]
-    if not counts:
+    readings = _key_readings(info.annotation, keys, owner)
+    if not readings:
         return len(keys)
-    return counts[0] if _reads_left_to_right(info) else max(counts)
+    if all(reading.count == readings[0].count for reading in readings):
+        return readings[0].count
+    if any(reading.value_type != readings[0].value_type for reading in readings):
+        return None  # the encrypted values decide which mapping the union picks
+    if _reads_left_to_right(info):
+        return readings[0].count
+    exact = [reading for reading in readings if reading.exact_keys]
+    return (exact or readings)[0].count
+
+
+class _KeyReading(NamedTuple):
+    """How one mapping of a union reads a set of keys."""
+
+    count: int  # how many keys it makes of them
+    value_type: Any  # the type it reads their values as
+    exact_keys: bool  # whether it reads a variable's name as it is (a ``str`` key)
+
+
+def _key_readings(annotation: Any, keys: set[str], owner: Any) -> list[_KeyReading]:
+    """How each mapping of an annotation's union that takes every one of ``keys`` reads them."""
+    readings = []
+    for key_type, value_type in _mapping_members(annotation):
+        read = _keys_read_as(_key_adapter(key_type, owner), keys)
+        if read is not None:
+            exact = _unwrap_annotation(key_type)[0] in (str, Any)
+            readings.append(_KeyReading(len(read), value_type, exact))
+    return readings
+
+
+def _mapping_members(annotation: Any) -> list[tuple[Any, Any]]:
+    """The key and value types of each mapping an annotation's union holds, in its order."""
+    tp, _ = _unwrap_annotation(annotation)
+    members = []
+    for member in get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,):
+        inner, _ = _unwrap_annotation(member)
+        if get_origin(inner) in (dict, Mapping) or inner in (dict, Mapping):
+            args = get_args(inner)
+            members.append((args[0] if args else Any, args[1] if len(args) > 1 else Any))
+    return members
 
 
 def _reads_left_to_right(info: Any) -> bool:
@@ -2397,7 +2441,8 @@ def _encrypted_children_cover_too_short(
     info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
     if info is None:  # a mapping the schema does not reach (in a list): its keys as written
         return actual_len + len(encrypted - existing) >= min_len
-    return _key_count(info, existing | encrypted, owner) >= min_len
+    count = _key_count(info, existing | encrypted, owner)
+    return count is not None and count >= min_len  # an undecided count is reported on its own
 
 
 def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:

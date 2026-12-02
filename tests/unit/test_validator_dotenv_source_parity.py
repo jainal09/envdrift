@@ -623,6 +623,11 @@ class _KeysOrStrictModelSettings(BaseSettings):
     db: dict[int, str] | _StrictY = Field(default_factory=dict)
 
 
+class _OptionalIntKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | None = Field(default=None, max_length=1)
+
+
 class _LeftToRightMinSettings(BaseSettings):
     model_config = SettingsConfigDict(env_nested_delimiter="__")
     db: Annotated[
@@ -789,6 +794,9 @@ class _AppCase(NamedTuple):
         # ``left_to_right`` reads ``"1"`` and ``"+1"`` by the first mapping: one ``int`` key.
         _AppCase(_LeftToRightMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
         _AppCase(_LeftToRightMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # ``Optional`` adds no mapping: ``"1"`` and ``"+1"`` are still one ``int`` key.
+        _AppCase(_OptionalIntKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_OptionalIntKeysMaxSettings, ["DB__1={secret}", "DB__2={secret}"], "y", False),
         # Its ``str`` keys keep ``"1"`` and ``"+1"`` apart, as the app's smart union reads them.
         _AppCase(_UnionKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
         _AppCase(_UnionKeysMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
@@ -852,6 +860,8 @@ class _AppCase(NamedTuple):
         "union-plain-key-no-member-takes",
         "left-to-right-min-short",
         "left-to-right-max-same",
+        "optional-int-keys-max-same",
+        "optional-int-keys-max-over",
         "union-max-over",
         "union-min-enough",
         "null-parent-gets-no-key",
@@ -958,6 +968,51 @@ def test_an_exported_nested_variable_does_not_decide_an_app_control(
     result = _app_case_result(monkeypatch, tmp_path, case)
 
     assert result.valid is True, result.type_errors
+
+
+class _ValuesDecideMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, int] | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _ValuesDecideMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, int] | dict[str, str], Field(union_mode="left_to_right"), Field(min_length=2)
+    ]
+
+
+class _ValuesDecideSmartMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, int] | dict[int, str] = Field(min_length=2)
+
+
+@pytest.mark.parametrize(
+    "settings_cls",
+    [_ValuesDecideMaxSettings, _ValuesDecideMinSettings, _ValuesDecideSmartMinSettings],
+)
+def test_union_whose_values_decide_the_key_count_fails_unchecked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """When the encrypted values decide which mapping of a union reads its keys, the file fails.
+
+    ``DB__1`` and ``DB__+1`` are one ``int`` key or two ``str`` keys, by the member the union
+    picks, and the pick turns on whether the values read as numbers: the app's verdict
+    changes with the ciphertext, so validate fails the file rather than guess.
+    """
+    _without_env(monkeypatch, "DB")
+    lines = "DB__1={secret}\nDB__+1={secret}\n"
+    verdicts = {
+        _app_loads(settings_cls, tmp_path, lines.format(secret=plain)) for plain in ("5", "y")
+    }
+    assert verdicts == {True, False}
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "encrypted values decide" in " ".join(result.type_errors["db"].split())
 
 
 def _app_case_result(
