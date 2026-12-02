@@ -816,7 +816,8 @@ def _extract_fields(
             delimiter
             and field_complexity(field_info.annotation, _field_type_metadata(field_info))[0]
         ):
-            claimed.extend(_read_as(f"{name}{delimiter}", cs) for name in binding_names)
+            # The delimiter keeps its case: pydantic-settings folds the names, not it.
+            claimed.extend(f"{_read_as(name, cs)}{delimiter}" for name in binding_names)
     field_cfg = replace(
         binding_cfg,
         all_primary_bindings=frozenset(all_primary_bindings),

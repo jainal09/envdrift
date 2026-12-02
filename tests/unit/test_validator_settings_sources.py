@@ -16,6 +16,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import AliasChoices, BaseModel, Field, model_validator
@@ -238,3 +239,41 @@ def test_nested_default_partial_update_still_merges_the_default(
 
     assert app_loads is expected_valid
     assert result.valid is expected_valid, result.type_errors
+
+
+class _FixedInitSettings(BaseSettings):
+    port: int = Field(default=1, ge=1)
+
+    def __init__(self, port: int | None = None, _env_file: str | None = None) -> None:
+        if port is None:
+            super().__init__(_env_file=_env_file)
+        else:
+            super().__init__(_env_file=_env_file, port=port)
+
+
+class _KwargsInitSettings(BaseSettings):
+    port: int = Field(default=1, ge=1)
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+@pytest.mark.parametrize("settings_cls", [_FixedInitSettings, _KwargsInitSettings])
+def test_model_with_its_own_constructor_is_still_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """A constructor that cannot take the file's values as a source still gets them checked.
+
+    A fixed signature raised ``TypeError`` on ``_build_sources`` before any check ran, and
+    validate reported a pass for ``PORT=0``, which the app rejects.
+    """
+    _without_env(monkeypatch, "PORT")
+    env_file = tmp_path / ".env"
+    env_file.write_text("PORT=0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="greater than or equal to 1"):
+        settings_cls(_env_file=str(env_file))
+
+    result = _validate(settings_cls, "PORT=0\n")
+
+    assert result.valid is False
+    assert "port" in result.type_errors

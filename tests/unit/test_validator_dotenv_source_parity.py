@@ -11,13 +11,22 @@ from pathlib import Path
 from typing import Annotated, Literal, TypeVar
 
 import pytest
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from typing_extensions import TypeAliasType
 
+from envdrift.core.diff import DiffEngine
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
-from envdrift.core.validator import ValidationResult, Validator
+from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
 
@@ -49,9 +58,18 @@ class _NoDelimiterFallbackSettings(BaseSettings):
     port: int = Field(alias="db__port")
 
 
+class _UpperDelimiterSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="_X_", extra="ignore")
+    db: dict[str, int] = {}
+    port: int = Field(alias="db_x_port")
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "text", "expected_valid"),
     [
+        # The names are folded but not the delimiter, so ``app_db_x_port`` is not nested
+        # under ``_X_``: the prefix-stripped fallback feeds ``port``.
+        (_UpperDelimiterSettings, "APP_DB_X_PORT=42\n", True),
         # ``db`` consumes APP_DB__PORT, so nothing feeds ``port``.
         (_NestedFallbackSettings, "APP_DB__PORT=42\n", False),
         (_NestedFallbackSettings, "APP_DB__PORT=42\ndb__port=42\n", True),
@@ -147,6 +165,9 @@ class _NestedLastSettings(BaseSettings):
         (_NestedFirstSettings, 'APP_DB__PORT=0\nDB={"port":2}\n', True),
         (_NestedLastSettings, 'APP_DB__PORT=0\nDB={"port":1}\n', False),
         (_NestedLastSettings, 'APP_DB__PORT=1\nDB={"port":0}\n', True),
+        # A later field whose JSON is null writes nothing, so the earlier write stands.
+        (_NestedFirstSettings, "APP_DB__PORT=1\nDB=null\nDB__PORT=2\n", True),
+        (_NestedFirstSettings, "APP_DB__PORT=0\nDB=null\n", False),
     ],
 )
 def test_fields_writing_one_input_key_write_in_declaration_order(
@@ -266,3 +287,120 @@ def test_generic_alias_with_unhashable_metadata_keeps_its_type_argument(
     assert _app_loads(_LabeledSettings, tmp_path, text) is expected_valid
     result = _validate(_LabeledSettings, text)
     assert result.valid is expected_valid, result.type_errors
+
+
+class _ExtraBlocksChecksSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="forbid")
+    tok: int = Field(validation_alias=AliasChoices("TOK", "old"))
+
+    @model_validator(mode="after")
+    def _tok_not_zero(self) -> _ExtraBlocksChecksSettings:
+        if self.tok == 0:
+            raise ValueError("tok must not be 0")
+        return self
+
+
+def test_ignored_extra_does_not_skip_the_models_other_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``check_extra=False``, the unused ``old`` is not fed to the model.
+
+    Fed under ``extra="forbid"``, it failed the model before its after-validator ran, the
+    extra error was then ignored, and ``APP_TOK=0`` passed.
+    """
+    _without_env(monkeypatch, "APP_TOK", "TOK", "OLD")
+    schema = SchemaLoader().extract_metadata(_ExtraBlocksChecksSettings)
+    env = EnvParser().parse_string("APP_TOK=0\nold=1\n")
+
+    ignoring = Validator().validate(env, schema, check_encryption=False, check_extra=False)
+    checking = Validator().validate(env, schema, check_encryption=False)
+
+    assert ignoring.valid is False
+    assert "tok must not be 0" in ignoring.type_errors[MODEL_ERROR_KEY]
+    assert checking.valid is False
+    assert "old" in checking.extra_vars
+
+
+class _StrictDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int
+
+
+class _LaxDb(BaseModel):
+    port: int
+
+
+class _StrictNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictDb
+
+
+class _LaxNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxDb
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines", "expected_valid"),
+    [
+        # The nested model forbids the undeclared ``typo`` whatever its decrypted value.
+        (_StrictNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], False),
+        (_StrictNestedSettings, ["DB__PORT={secret}"], True),
+        (_LaxNestedSettings, ["DB__PORT=5432", "DB__TYPO={secret}"], True),
+    ],
+)
+def test_encrypted_nested_key_a_strict_model_does_not_declare_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: list[str],
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "DB", "DB__PORT", "DB__TYPO")
+    encrypted = "\n".join(lines).format(secret=_dotenvx_ciphertext(8)) + "\n"
+    decrypted = "\n".join(lines).format(secret="5433") + "\n"
+
+    assert _app_loads(settings_cls, tmp_path, decrypted) is expected_valid
+    result = _validate(settings_cls, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+    if expected_valid is False:
+        assert "typo" in result.type_errors["db"]
+
+
+class _RawFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="ignore")
+    values_: list[int] | str = Field(default="x", alias="items")
+
+
+@pytest.mark.parametrize(
+    ("text1", "text2", "expected_drift"),
+    [
+        # A fallback hands the field the raw text: two different strings to the app.
+        ("items=[1]\n", "items=[ 1 ]\n", True),
+        ("items=[1]\n", "items=[1]\n", False),
+        # The primary binding is JSON-decoded: both are [1] to the app.
+        ("APP_items=[1]\n", "APP_items=[ 1 ]\n", False),
+    ],
+)
+def test_diff_compares_a_raw_fallback_as_the_text_the_app_gets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    text1: str,
+    text2: str,
+    expected_drift: bool,
+) -> None:
+    _without_env(monkeypatch, "ITEMS", "APP_ITEMS", "VALUES_")
+    app1 = tmp_path / "one.env"
+    app2 = tmp_path / "two.env"
+    app1.write_text(text1, encoding="utf-8")
+    app2.write_text(text2, encoding="utf-8")
+    loaded1 = _RawFallbackSettings(_env_file=str(app1))
+    loaded2 = _RawFallbackSettings(_env_file=str(app2))
+    assert (loaded1.values_ != loaded2.values_) is expected_drift
+
+    schema = SchemaLoader().extract_metadata(_RawFallbackSettings)
+    result = DiffEngine().diff(
+        EnvParser().parse_string(text1), EnvParser().parse_string(text2), schema=schema
+    )
+
+    assert result.has_drift is expected_drift

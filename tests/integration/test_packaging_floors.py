@@ -196,4 +196,6 @@ def test_validate_parity_at_declared_pydantic_settings_floor(
     )
     bad_out = " ".join((bad_res.stdout + bad_res.stderr).split())
     assert bad_res.returncode == 1, bad_out
-    assert "token" in bad_out
+    # ``token`` is an extra (the field binds TOK); it is not reported missing.
+    assert "EXTRA VARIABLES (not in schema): * token" in bad_out
+    assert "MISSING REQUIRED VARIABLES" not in bad_out

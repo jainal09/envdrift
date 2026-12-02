@@ -19,10 +19,14 @@ from envdrift.core.env_semantics import (
 from envdrift.core.parser import EnvFile
 from envdrift.core.schema import FieldMetadata, SchemaMetadata
 from envdrift.core.validator import (
+    _field_binding_names,
     _field_lookup_keys,
     _normalize_env_name,
     _sensitive_nested_prefixes,
 )
+
+# A dotenv fallback hands the model the raw text: no JSON decoding, no env_parse_none_str.
+_RAW_FALLBACK_OPTIONS = EnvDecodeOptions(enable_decoding=False, parse_none_str=None)
 
 _BOOL_RE = re.compile(r"^(true|false|yes|no|on|off|1|0)$", re.IGNORECASE)
 _BOOL_TRUTHY = {"true", "yes", "on", "1"}
@@ -161,13 +165,34 @@ class _SchemaFields:
         # its values differ if any one of them reads them differently.
         self._other_fields: dict[str, tuple[FieldMetadata, ...]] = {}
         self._sensitive_env_names: set[str] = set()
+        # Names whose field reads them only through a dotenv fallback, as raw text.
+        self._raw_env_names: set[str] = set()
         self._sensitive_nested_prefixes = _sensitive_nested_prefixes(schema)
         for field_meta in schema.fields.values():
+            primary = {
+                _normalize_env_name(name, schema.case_sensitive)
+                for name in _field_binding_names(field_meta)
+            }
             for key in _field_lookup_keys(field_meta, schema.case_sensitive):
                 if self._by_env_name.setdefault(key, field_meta) is not field_meta:
                     self._other_fields[key] = (*self._other_fields.get(key, ()), field_meta)
+                elif key not in primary:
+                    self._raw_env_names.add(key)
                 if field_meta.sensitive:
                     self._sensitive_env_names.add(key)
+
+    def options_for(
+        self, var_name: str, options: EnvDecodeOptions | None
+    ) -> EnvDecodeOptions | None:
+        """``options`` for ``var_name``, or the raw-text options when a fallback binds it.
+
+        The fallback hands the model the text as written: ``items=[1]`` and ``items=[ 1 ]``
+        are two strings to a ``list[int] | str`` field, which JSON decoding made equal.
+        """
+        if options is None:
+            return None
+        key = _normalize_env_name(var_name, self._schema.case_sensitive)
+        return _RAW_FALLBACK_OPTIONS if key in self._raw_env_names else options
 
     def lookup(self, var_name: str) -> tuple[FieldMetadata | None, tuple[FieldMetadata, ...], bool]:
         """The field ``var_name`` sets or None, the other fields it sets, and if it is sensitive.
@@ -341,6 +366,7 @@ class DiffEngine:
             field_meta, other_fields, is_sensitive = (
                 fields.lookup(var_name) if fields else (None, (), False)
             )
+            var_options = fields.options_for(var_name, decode_options) if fields else decode_options
 
             var1 = env1.variables.get(var_name)
             var2 = env2.variables.get(var_name)
@@ -361,7 +387,7 @@ class DiffEngine:
                 diff_type = DiffType.ADDED
             elif in_env1 and not in_env2:
                 diff_type = DiffType.REMOVED
-            elif not _entries_equal(value1, value2, field_meta, decode_options):
+            elif not _entries_equal(value1, value2, field_meta, var_options):
                 diff_type = DiffType.CHANGED
             elif other_fields and not all(
                 _entries_equal(value1, value2, f, decode_options) for f in other_fields

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import inspect
 import json
 import re
 import sys
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from types import UnionType
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, get_args, get_origin
 
+import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
 from pydantic_settings import DotEnvSettingsSource
@@ -670,7 +672,9 @@ def _input_value(
     values (unless ``NoDecode`` / ``enable_decoding=False`` disables decoding) and
     multi-part ``AliasPath`` bindings are JSON-decoded, and a union with a complex
     member falls back to the raw string. A plain complex field with invalid JSON was
-    already reported by the base check, so it is not fed.
+    already reported by the base check, so it is not fed. Nor is JSON ``null``: the env
+    source writes no field whose value decodes to ``None``, so another field writing the
+    same input key keeps its value (``env_parse_none_str``'s ``None`` is written).
     """
     if raw_only:
         return value
@@ -680,12 +684,14 @@ def _input_value(
         field_meta.field_type, field_meta.type_metadata
     )
     if _nested_binding_for_input_key(field_meta, model_input_key) is not None:
-        return _decode_json_or_not_fed(value, allow_failure=False)
-    if not is_complex or decoding_disabled(
+        decoded = _decode_json_or_not_fed(value, allow_failure=False)
+    elif not is_complex or decoding_disabled(
         field_meta.type_metadata, schema.enable_decoding, field_meta.field_type
     ):
         return value
-    return _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
+    else:
+        decoded = _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
+    return _NOT_FED if decoded is None else decoded
 
 
 def _encrypted_nested_path(
@@ -722,6 +728,8 @@ def _collect_constraint_values(
     env_by_name: dict[str, EnvVar],
     result: ValidationResult | None = None,
     key_owners: dict[str, set[str]] | None = None,
+    *,
+    feed_unconsumed: bool = True,
 ) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
     """Assemble the values dict the constraint pass feeds to the live model.
 
@@ -752,7 +760,10 @@ def _collect_constraint_values(
             if key_owners is not None:
                 key_owners.setdefault(model_input_key, set()).add(field_name)
 
-    _merge_unconsumed_plaintext_entries(values, schema, env_by_name)
+    if feed_unconsumed:
+        # Under ``check_extra=False`` an extra is ignored, so it must not stop the model's
+        # other checks: ``extra="forbid"`` rejects it before any after-validator runs.
+        _merge_unconsumed_plaintext_entries(values, schema, env_by_name)
     return values, ciphertext_fields
 
 
@@ -797,6 +808,78 @@ def _partition_nested_vars(
         if rel_path:
             state.nested_var_order.append((field_name, rel_path, is_enc))
     return enc_vars, plain_vars
+
+
+def _nested_model_class(tp: Any) -> type[pydantic.BaseModel] | None:
+    """The model class ``tp`` is, through ``Optional``, ``Annotated`` and aliases, or None."""
+    inner, _ = _unwrap_annotation(tp)
+    if get_origin(inner) in (Union, UnionType):
+        members = [arg for arg in get_args(inner) if arg is not type(None)]
+        if len(members) != 1:
+            return None
+        inner, _ = _unwrap_annotation(members[0])
+    if isinstance(inner, type) and issubclass(inner, pydantic.BaseModel):
+        return inner
+    return None
+
+
+def _model_field_for_key(
+    model: type[pydantic.BaseModel], key: str, case_sensitive: bool
+) -> Any | None:
+    """The field of ``model`` the nested key ``key`` sets, by its name or an alias, or None."""
+    want = key if case_sensitive else key.lower()
+    for name, info in model.model_fields.items():
+        names = [name]
+        if isinstance(info.alias, str):
+            names.append(info.alias)
+        choice = info.validation_alias
+        if isinstance(choice, str):
+            names.append(choice)
+        elif isinstance(choice, pydantic.AliasChoices):
+            names.extend(alias for alias in choice.choices if isinstance(alias, str))
+        if any((n if case_sensitive else n.lower()) == want for n in names):
+            return info
+    return None
+
+
+def _undeclared_nested_key(
+    tp: Any, rel_path: tuple[str, ...], case_sensitive: bool
+) -> tuple[str, ...]:
+    """The leading part of ``rel_path`` a nested model with ``extra="forbid"`` does not declare.
+
+    Empty when the model declares every key, or allows extras, or the path leaves nested
+    models (a ``dict``, a union of models): there the value decides, and it is encrypted.
+    """
+    for depth, key in enumerate(rel_path):
+        model = _nested_model_class(tp)
+        if model is None:
+            return ()
+        info = _model_field_for_key(model, key, case_sensitive)
+        if info is None:
+            forbids = model.model_config.get("extra") == "forbid"
+            return rel_path[: depth + 1] if forbids else ()
+        tp = info.annotation
+    return ()
+
+
+def _record_undeclared_encrypted_keys(
+    schema: SchemaMetadata, state: _NestedConstraintState, result: ValidationResult
+) -> None:
+    """Fail an encrypted nested key that a nested model with ``extra="forbid"`` does not declare.
+
+    The key is left out of the model's input because its value is encrypted, but the model
+    rejects it whatever its value: ``DB__TYPO=encrypted:...`` under a ``Db`` that forbids
+    extras passed a file the app rejects.
+    """
+    for field_name, rel_path in sorted(state.encrypted_locs):
+        field_meta = schema.fields.get(field_name)
+        if field_meta is None:  # pragma: no cover - locations come from the schema's fields
+            continue
+        undeclared = _undeclared_nested_key(field_meta.field_type, rel_path, schema.case_sensitive)
+        if undeclared:
+            result.type_errors.setdefault(
+                field_name, f"{'.'.join(undeclared)}: Extra inputs are not permitted"
+            )
 
 
 def _record_nested_own_checks_error(
@@ -867,42 +950,54 @@ def _seed_encrypted_nested_containers(
     return target
 
 
+class _NestedWrite(NamedTuple):
+    """What the nested pass resolved for one field, and how it may write it."""
+
+    field_key: str
+    found: bool
+    prepared: Any
+    has_enc_vars: bool
+    # The file binds the field directly too (``DATABASE=...``), even to JSON null.
+    has_direct_input: bool
+    # A field declared later writes the same input key (``_key_written_later``).
+    written_later: bool
+
+
 def _store_nested_field_value(
     dotenv_source: _ParsedDotEnvSource,
     field_name: str,
     field_meta: FieldMetadata,
-    field_key: str,
-    found: bool,
-    prepared: Any,
-    has_enc_vars: bool,
+    write: _NestedWrite,
     state: _NestedConstraintState,
     case_sensitive: bool,
     values: dict[str, Any],
     key_owners: dict[str, set[str]],
-    written_later: bool = False,
 ) -> None:
     """Store resolved nested input, seeding ancestor containers for encrypted leaves (#953).
 
-    Nothing is stored when ``written_later``: a field declared after this one writes the
-    same input key, and the model reads that field's value there (``_key_written_later``).
+    Nothing is stored when a field declared after this one writes the same input key: the
+    model reads that field's value there. Nor is a container seeded for encrypted leaves
+    when the file sets the field directly: ``DATABASE=null`` merges no nested input in the
+    app, which reports ``DATABASE`` missing.
     """
-    had_parent_input = _drop_own_direct_inputs(field_name, field_meta, values, key_owners)
-    if written_later:
+    _drop_own_direct_inputs(field_name, field_meta, values, key_owners)
+    if write.written_later:
         return
-    if found:
-        if has_enc_vars and isinstance(prepared, dict):
+    prepared = write.prepared
+    if write.found:
+        if write.has_enc_vars and isinstance(prepared, dict):
             prepared = _seed_encrypted_nested_containers(
                 dotenv_source, field_name, prepared, state.encrypted_locs, case_sensitive
             )
             state.seeded_dict_fields.add(field_name)
-        values[field_key] = prepared
-        key_owners.setdefault(field_key, set()).add(field_name)
-    elif has_enc_vars and not had_parent_input:
-        values[field_key] = _seed_encrypted_nested_containers(
+        values[write.field_key] = prepared
+        key_owners.setdefault(write.field_key, set()).add(field_name)
+    elif write.has_enc_vars and not write.has_direct_input:
+        values[write.field_key] = _seed_encrypted_nested_containers(
             dotenv_source, field_name, {}, state.encrypted_locs, case_sensitive
         )
         state.seeded_dict_fields.add(field_name)
-        key_owners.setdefault(field_key, set()).add(field_name)
+        key_owners.setdefault(write.field_key, set()).add(field_name)
 
 
 def _drop_own_direct_inputs(
@@ -910,20 +1005,17 @@ def _drop_own_direct_inputs(
     field_meta: FieldMetadata,
     values: dict[str, Any],
     key_owners: dict[str, set[str]],
-) -> bool:
-    """Drop the direct inputs of ``field_name`` its nested value replaces; whether it had one.
+) -> None:
+    """Drop the direct inputs of ``field_name`` its nested value replaces.
 
     A key another field also writes keeps that field's value.
     """
-    had_input = False
     for stale_key in _field_input_keys(field_meta):
         owners = key_owners.get(stale_key)
         if owners is not None and field_name in owners:
-            had_input = True
             owners.discard(field_name)
             if not owners:
                 values.pop(stale_key, None)
-    return had_input
 
 
 def _key_written_later(
@@ -1010,19 +1102,29 @@ def _collect_nested_constraint_values(
         resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
         if resolved is not None:
             found, field_key, prepared = resolved
-            _store_nested_field_value(
-                dotenv_source,
-                field_name,
-                field_meta,
+            write = _NestedWrite(
                 field_key,
                 found,
                 prepared,
                 bool(enc_vars),
+                _effective_field_binding(
+                    field_meta,
+                    env_by_name,
+                    schema.case_sensitive,
+                    ignore_empty=schema.env_ignore_empty,
+                )
+                is not None,
+                _key_written_later(field_key, declared[index + 1 :], owners, ciphertext_fields),
+            )
+            _store_nested_field_value(
+                dotenv_source,
+                field_name,
+                field_meta,
+                write,
                 state,
                 schema.case_sensitive,
                 values,
                 owners,
-                _key_written_later(field_key, declared[index + 1 :], owners, ciphertext_fields),
             )
 
     return state
@@ -1258,11 +1360,32 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
     and the model's own ``env_file``, so an exported ``PORT=0`` failed a file without
     ``PORT``. The default source stays, for ``nested_model_default_partial_update``.
     """
+    if not _takes_build_sources(model):
+        # A constructor of the model's own that cannot take the sources still gets the values
+        # as it did before, as keywords: skipping its checks would pass what they reject.
+        return model.model_validate(values)
     sources = (
         _FileValuesSource(model, values),
         _pydantic_settings_sources.DefaultSettingsSource(model),
     )
     return model(_build_sources=(sources, {}))
+
+
+def _takes_build_sources(model: type[BaseSettings]) -> bool:
+    """Whether ``model``'s constructor accepts ``_build_sources``.
+
+    ``BaseSettings.__init__`` does, and so does an override that passes ``**kwargs`` on. One
+    with a fixed signature (``def __init__(self, port=None, _env_file=None)``) raised
+    ``TypeError`` before any check ran, and validate reported a pass.
+    """
+    init = model.__init__
+    if init is pydantic_settings.BaseSettings.__init__:
+        return True
+    try:
+        params = inspect.signature(init).parameters.values()
+    except (TypeError, ValueError):  # pragma: no cover - a builtin or C-level __init__
+        return False
+    return any(p.kind is p.VAR_KEYWORD or p.name == "_build_sources" for p in params)
 
 
 def _add_stand_ins(
@@ -1890,7 +2013,7 @@ class Validator:
         if check_encryption:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
-        self._check_constraints(schema, env_by_name, result, deferred_fields)
+        self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
 
         # Determine overall validity
         # Note: unencrypted_secrets are warnings, not errors
@@ -2078,6 +2201,7 @@ class Validator:
         env_by_name: dict[str, EnvVar],
         result: ValidationResult,
         deferred_fields: Collection[str] = (),
+        check_extra: bool = True,
     ) -> None:
         """Field-constraint validation (ge/le, Literal, min_length, pattern, ...).
 
@@ -2095,11 +2219,12 @@ class Validator:
 
         key_owners: dict[str, set[str]] = {}
         values, ciphertext_fields = _collect_constraint_values(
-            schema, env_by_name, result, key_owners
+            schema, env_by_name, result, key_owners, feed_unconsumed=check_extra
         )
         nested_state = _collect_nested_constraint_values(
             schema, env_by_name, values, ciphertext_fields, result, key_owners
         )
+        _record_undeclared_encrypted_keys(schema, nested_state, result)
         model, stand_ins = _model_with_stand_ins(
             schema, model_class, ciphertext_fields, result, nested_state.no_stand_in
         )
