@@ -979,44 +979,90 @@ def _record_encrypted_mapping_key_errors(
     """
     for at, keys in sorted(_encrypted_keys_by_mapping(state).items()):
         given = _over_partial_default(schema, state, at[0])
-        if _mapping_at(given, at[1], schema.case_sensitive) is None:
+        mapping = _mapping_at(given, at[1], schema.case_sensitive)
+        if mapping is None:
             continue  # a parent read as null (``DB__OPTIONS=null``) gets none of its keys
-        message = _rejected_key_message(schema, at, keys) or _over_max_length_message(
-            schema, state, at, keys
+        message = _rejected_key_message(schema, at, keys, set(mapping)) or (
+            _over_max_length_message(schema, state, at, keys)
         )
         if message is not None:
             result.type_errors.setdefault(at[0], message)
 
 
 def _rejected_key_message(
-    schema: SchemaMetadata, at: tuple[str, tuple[str, ...]], keys: set[str]
+    schema: SchemaMetadata,
+    at: tuple[str, tuple[str, ...]],
+    keys: set[str],
+    plain_keys: set[str],
 ) -> str | None:
-    """Why the mapping ``at`` rejects the name of one of the encrypted ``keys``, if it does.
+    """Why the mapping ``at`` rejects its encrypted ``keys`` beside its ``plain_keys``, if it does.
 
-    The app reads a key by each member of its field's union: ``DB__ABC`` under
-    ``dict[int, str] | dict[str, str]`` is a ``str`` key, and a model member takes it as a
-    field, or as an extra unless it forbids them. Only a key no member takes is rejected.
+    A union takes the mapping by one member that takes every key: ``DB__ABC`` under
+    ``dict[int, str] | dict[str, str]`` is a ``str`` key, and a model member takes a key as
+    a field, or as an extra unless it forbids them. ``DB__1=v`` beside an encrypted
+    ``DB__Y`` under ``dict[int, str] | Db`` passed, though no one member takes both keys.
     """
     field_name, parent = at
     info, owner = _mapping_field(schema, field_name, parent)
-    readers = _key_readers(info.annotation if info is not None else None)
+    readers = _key_readers(getattr(info, "annotation", None))
     if readers.unknown or not readers.key_types:
         return None
-    adapters = [_key_adapter(key_type, owner) for key_type in readers.key_types]
+    judge = _UnionKeyJudge(readers, owner, schema.case_sensitive)
+    if not judge.members_taking_all(plain_keys):
+        return None  # no member takes the plain keys alone: the model's own build says why
     for key in sorted(keys):
-        if any(_model_takes_key(model, key, schema.case_sensitive) for model in readers.models):
-            continue
-        where = ".".join((*parent, key))
+        message = _key_rejection(judge, key)
+        if message is not None:
+            return f"{'.'.join((*parent, key))}: {message}"
+    if judge.members_taking_all(plain_keys | keys):
+        return None
+    where = f"{'.'.join(parent)}: " if parent else ""
+    every_key = ", ".join(sorted(plain_keys | keys))
+    return f"{where}no member of its union takes all of its keys ({every_key})"
+
+
+class _UnionKeyJudge:
+    """Which members of a mapping's union take a key: its mappings by key type, models as fields."""
+
+    def __init__(self, readers: _KeyReaders, owner: Any, case_sensitive: bool) -> None:
+        self.adapters = [_key_adapter(key_type, owner) for key_type in readers.key_types]
+        self.models = readers.models
+        self.case_sensitive = case_sensitive
+
+    def members_taking(self, key: str) -> frozenset[int]:
+        """The members that take ``key``, by index, mappings first; a key validator may raise."""
+        mappings = [
+            i for i, adapter in enumerate(self.adapters) if _key_error(adapter, key) is None
+        ]
+        models = [
+            len(self.adapters) + i
+            for i, model in enumerate(self.models)
+            if _model_takes_key(model, key, self.case_sensitive)
+        ]
+        return frozenset(mappings + models)
+
+    def members_taking_all(self, keys: Collection[str]) -> frozenset[int]:
+        """The members that take every one of ``keys``; none if a key's validator raises."""
+        viable = frozenset(range(len(self.adapters) + len(self.models)))
         try:
-            errors = [_key_error(adapter, key) for adapter in adapters]
-        except Exception as exc:  # a key validator is user code, and may raise anything
-            return (
-                f"{where}: the key's validator raised {type(exc).__name__} and did not "
-                "finish, so it did not check this key"
-            )
-        if all(errors):
-            return f"{where}: {errors[0]}"
-    return None
+            for key in keys:
+                viable &= self.members_taking(key)
+        except Exception:  # a key validator is user code, and may raise anything
+            return frozenset()
+        return viable
+
+
+def _key_rejection(judge: _UnionKeyJudge, key: str) -> str | None:
+    """Why every member of the union rejects ``key`` on its own, if each does."""
+    try:
+        if judge.members_taking(key):
+            return None
+    except Exception as exc:  # a key validator is user code, and may raise anything
+        return (
+            f"the key's validator raised {type(exc).__name__} and did not finish, so it did "
+            "not check this key"
+        )
+    return _key_error(judge.adapters[0], key)
 
 
 def _key_error(adapter: pydantic.TypeAdapter[Any], key: str) -> str | None:
@@ -1131,17 +1177,27 @@ def _max_length_of(info: Any | None) -> int | None:
 
 
 def _key_count(info: Any, keys: set[str], owner: Any = None) -> int:
-    """How many keys ``keys`` make in the mapping, as its key type reads them.
+    """How many keys ``keys`` make in the mapping, as the union member that reads them counts.
 
     ``"1"`` and ``"+1"`` are one ``int``; with ``str_to_lower``, ``HOST`` and ``host`` are
-    one ``str``. Of a union's mappings, the one that keeps the most keys apart counts: a
-    ``str`` key reads a variable's name as it is, which pydantic's smart union prefers, so
-    ``dict[int, str] | dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys. A mapping
-    that rejects one of the keys does not count; with none left, the keys count as written.
+    one ``str``. A mapping that rejects one of the keys does not read them. With
+    ``union_mode="left_to_right"`` the union reads them by its first mapping that takes them
+    all. Its default smart mode prefers a ``str`` key, which reads a variable's name as it
+    is, so the mapping that keeps the most keys apart counts: ``dict[int, str] |
+    dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys. With no mapping that takes them
+    all, the keys count as written.
     """
     key_types = _key_readers(info.annotation).key_types
     readings = (_keys_read_as(_key_adapter(key_type, owner), keys) for key_type in key_types)
-    return max((len(read) for read in readings if read is not None), default=len(keys))
+    counts = [len(read) for read in readings if read is not None]
+    if not counts:
+        return len(keys)
+    return counts[0] if _reads_left_to_right(info) else max(counts)
+
+
+def _reads_left_to_right(info: Any) -> bool:
+    """Whether a field's union takes its first member that validates, not the best one."""
+    return any(getattr(m, "union_mode", None) == "left_to_right" for m in info.metadata)
 
 
 def _keys_read_as(adapter: pydantic.TypeAdapter[Any], keys: set[str]) -> set[Any] | None:

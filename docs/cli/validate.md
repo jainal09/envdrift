@@ -51,13 +51,15 @@ Type validation mirrors what the real app does at startup:
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
   declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
-  `dict[int, str]`; under a union, one that none of its members takes, where a model takes
-  a key it declares, or any key unless it forbids extras), and a mapping's `max_length` and
-  `min_length` count it as the mapping's key type reads it under its model's config (`"1"` and `"+1"`
-  are one `int` key; with `str_to_lower`, `HOST` and `host` are one key; a union counts by
-  the mapping that keeps the most keys apart, as `dict[str, str]` does in
-  `dict[int, str] | dict[str, str]`), beside the keys a default model gives under
-  `nested_model_default_partial_update`. A key validator that raises fails the file. A
+  `dict[int, str]`; under a union, one that leaves no member taking all of the mapping's
+  keys, where a model takes a key it declares, or any key unless it forbids extras), and a
+  mapping's `max_length` and `min_length` count it as the mapping's key type reads it under
+  its model's config (`"1"` and `"+1"` are one `int` key; with `str_to_lower`, `HOST` and
+  `host` are one key; a union counts by the mapping that keeps the most keys apart, as
+  `dict[str, str]` does in `dict[int, str] | dict[str, str]`, or with
+  `union_mode="left_to_right"` by its first mapping that takes them all), beside the keys a
+  default model gives under `nested_model_default_partial_update`. A key validator that
+  raises fails the file. A
   nested input the model never reads is not checked. The field, or a parent within it, may
   be set directly to a value that is not a mapping (`DATABASE=null`,
   `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it

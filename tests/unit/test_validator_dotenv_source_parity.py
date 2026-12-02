@@ -623,6 +623,20 @@ class _KeysOrStrictModelSettings(BaseSettings):
     db: dict[int, str] | _StrictY = Field(default_factory=dict)
 
 
+class _LeftToRightMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], Field(union_mode="left_to_right"), Field(min_length=2)
+    ]
+
+
+class _LeftToRightMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], Field(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
 class _NullableOptions(BaseModel):
     options: dict[int, str] | None = None
 
@@ -766,6 +780,15 @@ class _AppCase(NamedTuple):
         # A model that forbids extras takes only a key it declares.
         _AppCase(_KeysOrStrictModelSettings, ["DB__ABC={secret}"], "y", False),
         _AppCase(_KeysOrStrictModelSettings, ["DB__Y={secret}"], "y", True),
+        # One member must take every key: the mapping rejects ``y`` and the model ``1``.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__1=v", "DB__Y={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__Y=v", "DB__1={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__1={secret}", "DB__Y={secret}"], "y", False),
+        # A plain key no member takes is the model's own build's to report.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__ABC=v", "DB__Y={secret}"], "y", False),
+        # ``left_to_right`` reads ``"1"`` and ``"+1"`` by the first mapping: one ``int`` key.
+        _AppCase(_LeftToRightMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_LeftToRightMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
         # Its ``str`` keys keep ``"1"`` and ``"+1"`` apart, as the app's smart union reads them.
         _AppCase(_UnionKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
         _AppCase(_UnionKeysMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
@@ -823,6 +846,12 @@ class _AppCase(NamedTuple):
         "union-text-key-rejected",
         "union-strict-model-key-rejected",
         "union-strict-model-field",
+        "union-no-member-takes-plain-and-encrypted",
+        "union-no-member-takes-encrypted-and-plain",
+        "union-no-member-takes-both-encrypted",
+        "union-plain-key-no-member-takes",
+        "left-to-right-min-short",
+        "left-to-right-max-same",
         "union-max-over",
         "union-min-enough",
         "null-parent-gets-no-key",
@@ -857,17 +886,22 @@ class _RaisingKeyMinSettings(BaseSettings):
     db: dict[_BoomCheckedKey, str] = Field(min_length=2)
 
 
+@pytest.mark.parametrize(
+    "lines",
+    ["DB__BOOM={secret}\nDB__X={secret}\n", "DB__BOOM=y\nDB__X={secret}\n"],
+    ids=["encrypted-key", "plain-key"],
+)
 @pytest.mark.parametrize("settings_cls", [_RaisingKeySettings, _RaisingKeyMinSettings])
 def test_key_validator_that_raises_fails_the_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings], lines: str
 ) -> None:
     """A key validator that raises ``TypeError`` fails the file; it once crashed validate.
 
     The app does not start on the key ``boom``. Validate's probe of the encrypted key's name
-    raised the same ``TypeError`` out of ``Validator.validate`` instead of failing the file.
+    raised the same ``TypeError`` out of ``Validator.validate`` instead of failing the file;
+    a plain ``boom`` beside an encrypted key is left to the model's own build.
     """
     _without_env(monkeypatch, "DB")
-    lines = "DB__BOOM={secret}\nDB__X={secret}\n"
     with pytest.raises(TypeError, match="no key may be named boom"):
         _app_loads(settings_cls, tmp_path, lines.format(secret="y"))
 
