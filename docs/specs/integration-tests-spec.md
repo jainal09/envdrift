@@ -35,7 +35,7 @@ which emulates Secrets Manager and STS (the only AWS APIs the suite drives) with
 no account, token or secret. It replaced LocalStack in December 2026: LocalStack
 has been account-gated since 2026.03.0, and GitHub gives pull requests from forks
 no repository secrets, so on a fork PR the four required `Integration Tests` jobs
-could never start it (#1149). `tests/unit/test_dev_stack_hygiene.py` fails if that
+could never start it (#1149). `tests/unit/test_stack_needs_no_credentials.py` fails if that
 job reads a secret again, or if the compose stack requires a variable to be set.
 
 **Container Setup:**

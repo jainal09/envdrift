@@ -15,7 +15,7 @@
 # is account-gated since 2026.03.0: a run with the token on a branch of this
 # repository, on the same commit, did not count for the fork PR, and nothing
 # may bypass the check (#1149). moto needs no account or token.
-# tests/unit/test_dev_stack_hygiene.py fails CI if this job reads a secret again.
+# tests/unit/test_stack_needs_no_credentials.py fails CI if this job reads a secret again.
 # Secrets are fine in the dispatch-only cloud job and the coverage upload,
 # which are not required checks.
 

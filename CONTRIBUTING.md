@@ -50,7 +50,7 @@ uv run pytest -m integration
 make test-integration-down
 ```
 
-Keep it that way: `tests/unit/test_dev_stack_hygiene.py` fails if the compose
+Keep it that way: `tests/unit/test_stack_needs_no_credentials.py` fails if the compose
 stack requires a variable to be set, or if the CI integration job reads a
 repository secret.
 
