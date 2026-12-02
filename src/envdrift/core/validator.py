@@ -33,6 +33,7 @@ import annotated_types
 import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
+from pydantic._internal._fields import PydanticMetadata  # pydantic's own Annotated markers
 from pydantic._internal._utils import deep_update  # the merge pydantic-settings' sources use
 from pydantic.fields import FieldInfo
 from pydantic_core import core_schema
@@ -834,7 +835,7 @@ def _applied_nested_vars(
 
     An ancestor assigned later replaces what was under it, so an encrypted
     ``DB__OPTIONS__X`` before ``DB__OPTIONS={"y":"v"}`` never reaches the model, and is
-    left out.
+    left out; so is one whose key a later variable assigns again (``_replaced_later``).
     """
     entries = [
         (ev, _encrypted_nested_path(ev.name, prefixes, schema), _is_ciphertext(ev.value))
@@ -854,13 +855,15 @@ def _replaced_later(
     later: list[tuple[EnvVar, tuple[str, ...], bool]],
     none_text: str | None,
 ) -> bool:
-    """Whether a variable after this one assigns an ancestor of ``rel_path`` whole.
+    """Whether a variable after this one assigns ``rel_path`` again, or an ancestor of it whole.
 
-    ``env_parse_none_str`` assigns nothing here: the source writes it only over an
-    ancestor that is missing or ``{}``, and this variable already put a key in it.
+    The same key comes again through another of the field's aliases: ``LEGACY__HOST`` after
+    ``PRIMARY__HOST`` under ``AliasChoices("PRIMARY", "LEGACY")``. ``env_parse_none_str``
+    assigns nothing here: the source writes it only where a key is missing or ``{}``, and
+    this variable already put one there.
     """
     return any(
-        0 < len(path) < len(rel_path) and rel_path[: len(path)] == path and ev.value != none_text
+        0 < len(path) <= len(rel_path) and rel_path[: len(path)] == path and ev.value != none_text
         for ev, path, _ in later
     )
 
@@ -1282,13 +1285,13 @@ def _limit_of(markers: Iterable[Any], limit: str, *, each: bool = False) -> int 
     """The ``limit`` (``max_length`` or ``min_length``) ``Annotated`` markers set, in order.
 
     The last one holds, as pydantic sets each on the mapping in turn; with ``each`` (a
-    union's limits) every one holds, so the strictest does. pydantic opens a ``Field`` and
-    a ``Len`` into the limits they hold (``_opened_markers``).
+    union's limits) every one holds, so the strictest does. Only the markers pydantic reads
+    set one (``_applied_constraints``).
     """
     limits = [
         value
-        for marker in _opened_markers(markers)
-        if isinstance(value := getattr(marker, limit, None), int)
+        for name, value in _applied_constraints(markers)
+        if name == limit and isinstance(value, int)
     ]
     if not limits:
         return None
@@ -1309,6 +1312,26 @@ def _opened_markers(markers: Iterable[Any]) -> Iterator[Any]:
             yield from marker.metadata
         else:
             yield marker
+
+
+# The ``annotated_types`` markers pydantic reads as length limits, matched by exact type.
+_LENGTH_MARKERS = {annotated_types.MinLen: "min_length", annotated_types.MaxLen: "max_length"}
+
+
+def _applied_constraints(markers: Iterable[Any]) -> Iterator[tuple[str, Any]]:
+    """The constraints pydantic reads from ``Annotated`` markers, in order: ``(name, value)``.
+
+    It reads ``MinLen``, ``MaxLen`` and its own metadata (``Field(union_mode=...)``), with a
+    ``Field`` or a ``Len`` opened into the ones they hold (``_opened_markers``). An app's
+    own marker that has a ``min_length`` attribute sets nothing.
+    """
+    for marker in _opened_markers(markers):
+        name = _LENGTH_MARKERS.get(type(marker))
+        if name is not None:
+            yield name, getattr(marker, name)
+        elif isinstance(marker, PydanticMetadata):
+            given = getattr(marker, "__dict__", {})
+            yield from ((key, value) for key, value in given.items() if value is not None)
 
 
 def _has_length_limit(markers: Iterable[Any]) -> bool:
@@ -1599,10 +1622,12 @@ def _length_markers(metadata: tuple[Any, ...]) -> list[Any]:
 def _reads_left_to_right(info: Any) -> bool:
     """Whether a field's union takes its first member that validates, not the best one.
 
-    ``Field(union_mode=...)`` may be on the field or in its type, as an alias's marker.
+    ``Field(union_mode=...)`` may be on the field or in its type, as an alias's marker; the
+    last one pydantic applies holds.
     """
-    markers = _opened_markers(_field_markers(info))
-    return any(getattr(m, "union_mode", None) == "left_to_right" for m in markers)
+    constraints = _applied_constraints(_field_markers(info))
+    modes = [value for name, value in constraints if name == "union_mode"]
+    return bool(modes) and modes[-1] == "left_to_right"
 
 
 def _keys_read_as(adapter: pydantic.TypeAdapter[Any], keys: set[str]) -> set[Any] | None:
@@ -2868,11 +2893,15 @@ def _member_key_counts(
 
 
 def _member_label(member: _MappingMember, owner: Any) -> str | None:
-    """The label pydantic tags a union member's errors with: ``dict[int,str]``.
+    """The label pydantic tags a union member's errors with: its ``Tag``, or ``dict[int,str]``.
 
-    The model's config shapes it (``str_max_length`` reads ``dict[int,constrained-str]``),
-    but its ``title`` names only the model, not a member.
+    The last ``Tag`` among its markers names it. Else the model's config shapes the label
+    (``str_max_length`` reads ``dict[int,constrained-str]``), but its ``title`` names only
+    the model, not a member.
     """
+    tags = [marker.tag for marker in member.metadata if isinstance(marker, pydantic.Tag)]
+    if tags:
+        return tags[-1]
     config = {k: v for k, v in _key_config(owner).items() if k != "title"}
     mapping = dict[member.key_type, member.value_type]
     try:

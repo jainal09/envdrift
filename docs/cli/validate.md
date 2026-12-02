@@ -62,9 +62,11 @@ Type validation mirrors what the real app does at startup:
   exactly (`str`, a `Literal`), the member that reads the keys and plain values most exactly
   (`dict[str, str]` in `dict[int, str] | dict[str, str]`, which keeps `"1"` and `"+1"`
   apart, unless a plain value is coerced), and for coerced values (a number, an enum) its
-  first. Limits hold as pydantic sets them: on a mapping the last one does (an alias's own
-  come before the ones around it), and on a union each of the field's limits does. A
-  member's own `too_short` error is judged by that member's keys. When the
+  first. Limits and `union_mode` hold as pydantic sets them, from its own markers (`MinLen`,
+  `MaxLen`, `Len`, `Field`; an app's own marker sets none): on a mapping the last limit
+  does (an alias's own come before the ones around it), on a union each of the field's
+  limits does, and the last `union_mode` holds. A member's own `too_short` error is judged
+  by that member's keys, under its `Tag` if it has one. When the
   encrypted values decide the pick, the file passes if every count the union may read
   passes and fails if every one fails; when some pass and some do not, or a member
   validate does not read (`Any`, a model) may take the keys, validation fails because it
@@ -75,7 +77,9 @@ Type validation mirrors what the real app does at startup:
   be set directly to a value that is not a mapping (`DATABASE=null`,
   `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it
   may assign its parent whole (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not
-  `env_parse_none_str`, which the source writes only over a missing or empty parent). Or a
+  `env_parse_none_str`, which the source writes only over a missing or empty parent), or
+  assign the same key again through another of the field's aliases (`LEGACY__HOST` after
+  `PRIMARY__HOST`). Or a
   field declared later writes the same input key: the model then reads that later field's
   value, so the earlier field's nested input is not checked.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`

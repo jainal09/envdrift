@@ -23,6 +23,7 @@ from pydantic import (
     ConfigDict,
     Field,
     Json,
+    Tag,
     ValidationError,
     field_validator,
     model_validator,
@@ -917,6 +918,70 @@ class _TitledShortTextSharedMinSettings(BaseSettings):
     db: _MinTwoIntKeys | _MinTwoStrKeys = Field(default_factory=dict)
 
 
+# pydantic applies the last ``union_mode`` it reads, the field's after its alias's.
+class _AliasLeftToRightSmartMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[_AliasLeftToRightUnion, Field(union_mode="smart"), Field(max_length=1)] = Field(
+        default_factory=dict
+    )
+
+
+class _LeftToRightThenSmartMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(union_mode="smart"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# An app's own markers, which pydantic does not read.
+@dataclass(frozen=True)
+class _UiHint:
+    min_length: int
+
+
+@dataclass(frozen=True)
+class _ModeHint:
+    union_mode: str
+
+
+class _HintedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[str, str], _UiHint(min_length=2), MaxLen(5)] = Field(default_factory=dict)
+
+
+class _RealMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[dict[str, str], MinLen(2), MaxLen(5)] = Field(default_factory=dict)
+
+
+class _HintedModeSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        dict[int, str] | dict[str, str], _ModeHint(union_mode="left_to_right"), Field(max_length=1)
+    ] = Field(default_factory=dict)
+
+
+class _HintedMemberMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: Annotated[
+        Annotated[dict[int, str], _UiHint(min_length=2)] | dict[str, str],
+        Field(union_mode="left_to_right"),
+        Field(max_length=1),
+    ] = Field(default_factory=dict)
+
+
+# An explicit ``Tag`` labels a member's errors in place of ``dict[int,str]``.
+class _TaggedSharedMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: (
+        Annotated[dict[int, str], Field(min_length=2), Tag("numeric")]
+        | Annotated[dict[str, str], Field(min_length=2), Tag("text")]
+    ) = Field(default_factory=dict)
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -1155,6 +1220,21 @@ class _AppCase(NamedTuple):
         _AppCase(
             _TitledShortTextSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True
         ),
+        # The last ``union_mode`` holds: smart mode keeps the ``str`` member's two keys.
+        _AppCase(
+            _AliasLeftToRightSmartMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False
+        ),
+        _AppCase(
+            _LeftToRightThenSmartMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False
+        ),
+        # pydantic reads no limit or mode from an app's own marker; a real ``MinLen`` holds.
+        _AppCase(_HintedMinSettings, ["DB__A={secret}"], "y", True),
+        _AppCase(_RealMinSettings, ["DB__A={secret}"], "y", False),
+        _AppCase(_HintedModeSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_HintedMemberMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # A member's own error comes under its ``Tag``, which matches it.
+        _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        _AppCase(_TaggedSharedMinSettings, ["DB__1={secret}"], "y", False),
     ],
     ids=[
         "legacy",
@@ -1262,6 +1342,14 @@ class _AppCase(NamedTuple):
         "titled-shared-min-str-member-takes",
         "titled-shared-min-one-key-short",
         "titled-short-text-shared-min",
+        "union-alias-left-to-right-overridden-smart",
+        "union-left-to-right-overridden-smart",
+        "app-marker-sets-no-min",
+        "real-min-still-holds",
+        "app-marker-sets-no-union-mode",
+        "member-app-marker-sets-no-min",
+        "tagged-shared-min-str-member-takes",
+        "tagged-shared-min-one-key-short",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -1271,6 +1359,63 @@ def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
     result = _app_case_result(monkeypatch, tmp_path, case)
 
     assert result.valid is case.app_loads, result.type_errors
+
+
+class _AliasedChecksSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices("DB", "DB_LEGACY")
+    )
+
+    @model_validator(mode="after")
+    def _checked(self) -> _AliasedChecksSettings:
+        return self
+
+
+@pytest.mark.parametrize(
+    ("lines", "checks_run"),
+    [
+        # The app reads ``ok``, written last through the other alias, and checks it.
+        (["DB__HOST={secret}", "DB_LEGACY__HOST=ok"], True),
+        (["DB_LEGACY__HOST={secret}", "DB__HOST=ok"], True),
+        # The ciphertext is written last, so the model's validators would read its value.
+        (["DB_LEGACY__HOST=ok", "DB__HOST={secret}"], False),
+    ],
+    ids=["plain-legacy-last", "plain-primary-last", "ciphertext-last"],
+)
+def test_a_key_written_again_through_another_alias_replaces_the_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lines: list[str], checks_run: bool
+) -> None:
+    """A key the app takes from a later variable, through another alias, replaces the first."""
+    _without_env(monkeypatch, "DB", "DB_LEGACY")
+    text = "\n".join(lines) + "\n"
+
+    assert _app_loads(_AliasedChecksSettings, tmp_path, text.format(secret="y"))
+    result = _validate(_AliasedChecksSettings, text.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is checks_run, result.type_errors
+    if not checks_run:
+        assert "could not run" in " ".join(result.type_errors["db"].split())
+
+
+class _MixedValuesMaxOneSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, _NumberOrX] | dict[str, _NumberOrX] = Field(default_factory=dict, max_length=1)
+
+
+def test_values_that_decide_the_pick_leave_the_length_unchecked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``x`` reads exactly and the ``str`` member keeps two keys; ``5`` is coerced, one key."""
+    _without_env(monkeypatch, "DB", "APP_DB")
+    text = "DB__1={secret}\nDB__+1={secret}\n"
+
+    assert not _app_loads(_MixedValuesMaxOneSettings, tmp_path, text.format(secret="x"))
+    assert _app_loads(_MixedValuesMaxOneSettings, tmp_path, text.format(secret="5"))
+    result = _validate(_MixedValuesMaxOneSettings, text.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "could not check its length" in " ".join(result.type_errors["db"].split())
 
 
 def _no_key_named_boom(key: str) -> str:
