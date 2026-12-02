@@ -355,6 +355,16 @@ class _NamedAsTheLastBeforeItSettings(_AddedSourceSettings):
         return (*sources[:-1], added, sources[-1])
 
 
+class _RerunSourcesSettings(_FixedInitProdSettings):
+    """Builds itself with the process environment added, then runs the given sources alone."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        sources, init_kwargs = kwargs["_build_sources"]
+        added = (*sources, EnvSettingsSource(type(self)))
+        BaseSettings.__init__(self, _build_sources=(added, init_kwargs))
+        type(self)._settings_build_values(tuple(sources), init_kwargs)  # a file-only preview
+
+
 class _EnvAsDefaultSource(EnvSettingsSource):
     """The process environment, under the class name of the default source envdrift passes."""
 
@@ -399,6 +409,8 @@ class _AddedAsFileSourceSettings(_AddedSourceSettings):
         (_NamedAsTheLastSettings, "MODE=prod\n"),
         (_NamedAsTheFirstBeforeItSettings, "MODE=prod\n"),
         (_NamedAsTheLastBeforeItSettings, "MODE=prod\n"),
+        # The second run of envdrift's sources, on their own, left the record envdrift read.
+        (_RerunSourcesSettings, "MODE=prod\n"),
     ],
 )
 def test_constructor_that_cannot_take_the_file_alone_fails_closed(
@@ -419,3 +431,38 @@ def test_constructor_that_cannot_take_the_file_alone_fails_closed(
 
     assert result.valid is False
     assert "could not judge this file" in result.type_errors[MODEL_ERROR_KEY]
+
+
+class _NestedDbSettings(BaseSettings):
+    port: int = 1
+    token: str = ""
+
+    @model_validator(mode="after")
+    def _zero_needs_token(self) -> _NestedDbSettings:
+        if self.port == 0 and not self.token:
+            raise ValueError("port 0 needs a token")
+        return self
+
+
+class _HoldsNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NestedDbSettings
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="a nested settings class builds itself from the process environment (see #1145)",
+)
+@pytest.mark.parametrize("text", ["DB__PORT=0\n", 'DB={"port":0}\n'])
+def test_nested_settings_class_reads_only_the_file(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """An exported ``TOKEN`` does not decide the verdict on a nested settings class."""
+    _without_env(monkeypatch, "PORT", "TOKEN", "DB", "DB__PORT")
+    without_token = _validate(_HoldsNestedSettings, text)
+    monkeypatch.setenv("TOKEN", "from-the-shell")
+
+    with_token = _validate(_HoldsNestedSettings, text)
+
+    assert without_token.valid is False
+    assert with_token.valid is False

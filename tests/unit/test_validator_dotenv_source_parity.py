@@ -538,6 +538,45 @@ class _NilCheckedSettings(BaseSettings):
         return self
 
 
+class _NilKeptDb(BaseModel):
+    options: _StrictDb | None = None
+
+
+class _NilKeptSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _NilKeptDb
+
+
+class _DefaultOptions(BaseModel):
+    options: dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+class _PartialDefaultSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", nested_model_default_partial_update=True
+    )
+    db: _DefaultOptions = _DefaultOptions(options={"host": "x"})
+
+
+class _LowerKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", str_to_lower=True)
+    db: dict[str, str] = Field(max_length=1)
+
+
+class _LowerKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", str_to_lower=True)
+    db: dict[str, str] = Field(min_length=2)
+
+
+class _IntKeysMin(BaseModel):
+    options: dict[int, str] = Field(min_length=2)
+
+
+class _IntKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _IntKeysMin
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -638,6 +677,29 @@ class _AppCase(NamedTuple):
         # ``DB=NIL`` takes no nested input, so nothing encrypted stops the model's checks.
         _AppCase(_NilCheckedSettings, ["DB=NIL", "DB__TYPO={secret}"], "5", True),
         _AppCase(_NilCheckedSettings, ["DB__PORT=1", "DB__TYPO={secret}"], "5", False),
+        # A later ``NIL`` does not replace a parent that already holds a key: ``typo`` stays.
+        _AppCase(
+            _NilKeptSettings,
+            ["DB__OPTIONS__PORT=1", "DB__OPTIONS__TYPO={secret}", "DB__OPTIONS=NIL"],
+            "x",
+            False,
+        ),
+        _AppCase(_NilKeptSettings, ["DB__OPTIONS__PORT={secret}", "DB__OPTIONS=NIL"], "1", True),
+        # Under ``nested_model_default_partial_update`` the default's ``host`` is a key too.
+        _AppCase(_PartialDefaultSettings, ["DB__OPTIONS__PASSWORD={secret}"], "s", False),
+        _AppCase(_PartialDefaultSettings, ["DB__OPTIONS__HOST={secret}"], "s", True),
+        # ``str_to_lower`` makes the JSON key ``HOST`` and the child ``host`` one key.
+        _AppCase(_LowerKeysMaxSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", True),
+        _AppCase(_LowerKeysMaxSettings, ['DB={{"HOST":"x"}}', "DB__PASSWORD={secret}"], "y", False),
+        _AppCase(_LowerKeysMinSettings, ['DB={{"HOST":"x"}}', "DB__HOST={secret}"], "y", False),
+        _AppCase(_LowerKeysMinSettings, ['DB={{"HOST":"x"}}', "DB__PASSWORD={secret}"], "y", True),
+        # ``"1"`` and ``"+1"`` are one ``int`` key, short of ``min_length=2``; ``"2"`` is not.
+        _AppCase(
+            _IntKeysMinSettings, ['DB__OPTIONS={{"1":"x"}}', "DB__OPTIONS__+1={secret}"], "y", False
+        ),
+        _AppCase(
+            _IntKeysMinSettings, ['DB__OPTIONS={{"1":"x"}}', "DB__OPTIONS__2={secret}"], "y", True
+        ),
     ],
     ids=[
         "legacy",
@@ -668,6 +730,16 @@ class _AppCase(NamedTuple):
         "int-keys-two",
         "nil-checks-run",
         "nil-checks-blocked",
+        "nil-keeps-typo",
+        "nil-keeps-port",
+        "partial-default-over",
+        "partial-default-same",
+        "lower-max-same",
+        "lower-max-over",
+        "lower-min-short",
+        "lower-min-enough",
+        "int-keys-min-one",
+        "int-keys-min-two",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -697,6 +769,11 @@ _APP_CASE_ENV = (
     "DB__OPTIONS",
     "DB__OPTIONS__X",
     "DB__OPTIONS__TYPO",
+    "DB__OPTIONS__PORT",
+    "DB__OPTIONS__PASSWORD",
+    "DB__OPTIONS__HOST",
+    "DB__OPTIONS__+1",
+    "DB__OPTIONS__2",
     "DB__+1",
     "DB__2",
     "DB__TYPO",

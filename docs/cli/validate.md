@@ -50,12 +50,16 @@ Type validation mirrors what the real app does at startup:
   required nested models without flagging the exploded names as extra variables and
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
-  declare, and a mapping's `max_length` counts it as the mapping's key type reads it (`"1"`
-  and `"+1"` are one `int` key). A nested input the model never reads is not checked. The
-  field may be set directly to a value that is not a mapping (`DATABASE=null`), or a
-  variable after it may assign its parent whole (`DATABASE__OPTIONS={...}` after
-  `DATABASE__OPTIONS__X`). Or a field declared later writes the same input key: the model
-  then reads that later field's value, so the earlier field's nested input is not checked.
+  declare, and a mapping's `max_length` and `min_length` count it as the mapping's key type
+  reads it under its model's config (`"1"` and `"+1"` are one `int` key; with
+  `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model gives
+  under `nested_model_default_partial_update`. A nested input the model never reads is not
+  checked. The field may be set directly to a value that is not a mapping
+  (`DATABASE=null`), or a variable after it may assign its parent whole
+  (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not `env_parse_none_str`, which
+  the source writes only over a missing or empty parent). Or a field declared later writes
+  the same input key: the model then reads that later field's value, so the earlier field's
+  nested input is not checked.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.
@@ -68,9 +72,15 @@ Type validation mirrors what the real app does at startup:
   take the values only as init kwargs, which also read the process environment and the
   model's own `env_file`, and one that takes `**kwargs` without passing them on to
   `BaseSettings.__init__` reads those instead of the file. One that adds a settings source
-  of its own to the ones it is passed, such as an `EnvSettingsSource`, reads it beside the
-  file. When such a class has checks to run, validation fails and says its validators could
-  not judge the file.
+  of its own to the ones it is passed, such as an `EnvSettingsSource`, also gets that
+  source's values beside the file's, and one that runs the sources it is passed a second
+  time may have built the model from others. When such a class has checks to run,
+  validation fails and says its validators could not judge the file. A field whose type is
+  itself a settings class (a `BaseSettings` subclass, not a `BaseModel`) is built by that
+  class's own `__init__`, which reads the process environment and its own `env_file` too,
+  so the checks on it can follow the shell
+  ([#1145](https://github.com/jainal09/envdrift/issues/1145)). Declare nested models as
+  `BaseModel`s to have them judged on the file alone.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
   checked against its field's constraints, since its plaintext is unknown. Nor is the

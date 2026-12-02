@@ -13,11 +13,12 @@ import threading
 from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, field
 from types import UnionType
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, cast, get_args, get_origin
 
 import pydantic
 import pydantic_settings
 import pydantic_settings.sources as _pydantic_settings_sources
+from pydantic._internal._utils import deep_update  # the merge pydantic-settings' sources use
 from pydantic_settings import DotEnvSettingsSource
 
 from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_var
@@ -824,16 +825,25 @@ def _applied_nested_vars(
     return [
         (ev, rel_path, is_enc)
         for index, (ev, rel_path, is_enc) in enumerate(entries)
-        if not (is_enc and _replaced_later(rel_path, entries[index + 1 :]))
+        if not (
+            is_enc and _replaced_later(rel_path, entries[index + 1 :], schema.env_parse_none_str)
+        )
     ]
 
 
 def _replaced_later(
-    rel_path: tuple[str, ...], later: list[tuple[EnvVar, tuple[str, ...], bool]]
+    rel_path: tuple[str, ...],
+    later: list[tuple[EnvVar, tuple[str, ...], bool]],
+    none_text: str | None,
 ) -> bool:
-    """Whether a variable after this one assigns an ancestor of ``rel_path`` whole."""
+    """Whether a variable after this one assigns an ancestor of ``rel_path`` whole.
+
+    ``env_parse_none_str`` assigns nothing here: the source writes it only over an
+    ancestor that is missing or ``{}``, and this variable already put a key in it.
+    """
     return any(
-        0 < len(path) < len(rel_path) and rel_path[: len(path)] == path for _, path, _ in later
+        0 < len(path) < len(rel_path) and rel_path[: len(path)] == path and ev.value != none_text
+        for ev, path, _ in later
     )
 
 
@@ -987,26 +997,55 @@ def _key_count_over_max_length(
 ) -> tuple[int, int] | None:
     """The ``max_length`` of the mapping ``at`` and its key count with ``keys``, when over it."""
     field_name, parent = at
-    info = _mapping_field_info(schema, field_name, parent)
+    info, owner = _mapping_field(schema, field_name, parent)
     max_len = _max_length_of(info)
-    mapping = _mapping_at(state.field_inputs[field_name], parent, schema.case_sensitive)
+    given = _over_partial_default(schema, state, field_name)
+    mapping = _mapping_at(given, parent, schema.case_sensitive)
     if max_len is None or mapping is None:
         return None
-    count = len(_validated_keys(info, set(mapping) | keys))
+    count = len(_validated_keys(info, set(mapping) | keys, owner))
     return (max_len, count) if count > max_len else None
+
+
+def _over_partial_default(
+    schema: SchemaMetadata, state: _NestedConstraintState, field_name: str
+) -> Any:
+    """A field's nested input as the app merges it over the field's default model.
+
+    With ``nested_model_default_partial_update`` the default source gives the dump of a
+    default model, under the file's values: ``DB__OPTIONS__PASSWORD`` beside a default
+    ``options={"host": "x"}`` is two keys.
+    """
+    given = state.field_inputs[field_name]
+    model = schema.model_class
+    if not (model and model.model_config.get("nested_model_default_partial_update")):
+        return given
+    defaults = _pydantic_settings_sources.DefaultSettingsSource(model).defaults
+    default = defaults.get(state.field_keys.get(field_name, field_name))
+    if isinstance(default, dict) and isinstance(given, dict):
+        return deep_update(default, given)
+    return given
+
+
+def _mapping_field(
+    schema: SchemaMetadata, field_name: str, parent: tuple[str, ...]
+) -> tuple[Any | None, Any | None]:
+    """The field info of the mapping at ``parent`` under a field, and the model it is on."""
+    owner: Any = schema.model_class
+    info: Any = owner.model_fields.get(field_name) if owner else None
+    for key in parent:
+        owner = _nested_model_class(info.annotation) if info is not None else None
+        info = _model_field_for_key(owner, key, schema.case_sensitive) if owner else None
+        if info is None or info is _PATH_HEAD:
+            return None, None
+    return info, owner
 
 
 def _mapping_field_info(
     schema: SchemaMetadata, field_name: str, parent: tuple[str, ...]
 ) -> Any | None:
     """The field info of the mapping at ``parent`` under a field, through nested models."""
-    info: Any = schema.model_class.model_fields.get(field_name) if schema.model_class else None
-    for key in parent:
-        model = _nested_model_class(info.annotation) if info is not None else None
-        info = _model_field_for_key(model, key, schema.case_sensitive) if model else None
-        if info is None or info is _PATH_HEAD:
-            return None
-    return info
+    return _mapping_field(schema, field_name, parent)[0]
 
 
 def _mapping_max_length(
@@ -1022,15 +1061,16 @@ def _max_length_of(info: Any | None) -> int | None:
     return next((limit for limit in limits if isinstance(limit, int)), None)
 
 
-def _validated_keys(info: Any, keys: set[str]) -> set[Any]:
-    """``keys`` as the mapping's key type reads them: ``"1"`` and ``"+1"`` are one ``int``.
+def _validated_keys(info: Any, keys: set[str], owner: Any = None) -> set[Any]:
+    """``keys`` as the mapping's key type reads them, under the config of the model it is on.
 
-    A key its type rejects stays as written; the app rejects the key itself.
+    ``"1"`` and ``"+1"`` are one ``int``; with ``str_to_lower``, ``HOST`` and ``host`` are
+    one ``str``. A key its type rejects stays as written; the app rejects the key itself.
     """
     key_type = _mapping_key_type(info.annotation)
-    if key_type in (None, str, Any):
+    if key_type in (None, Any):
         return set(keys)
-    adapter: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(key_type)
+    adapter: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(key_type, config=_key_config(owner))
     validated: set[Any] = set()
     for key in keys:
         try:
@@ -1038,6 +1078,13 @@ def _validated_keys(info: Any, keys: set[str]) -> set[Any]:
         except pydantic.ValidationError:
             validated.add(key)
     return validated
+
+
+def _key_config(owner: Any) -> pydantic.ConfigDict:
+    """The pydantic config of the model a mapping is on, which its key validator reads."""
+    config = getattr(owner, "model_config", None) or {}
+    known = pydantic.ConfigDict.__annotations__  # a settings model's config has more keys
+    return cast(pydantic.ConfigDict, {k: v for k, v in config.items() if k in known})
 
 
 def _mapping_key_type(annotation: Any) -> Any | None:
@@ -1589,11 +1636,13 @@ class _FileValuesSource(_pydantic_settings_sources.PydanticBaseSettingsSource):
         super().__init__(settings_cls)
         self.gave = values
         self.found: dict[str, Any] | None = None  # the build's record of sources, when it ran
+        self.runs = 0
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         return None, field_name, False  # pragma: no cover - never asked: __call__ is overridden
 
     def __call__(self) -> dict[str, Any]:
+        self.runs += 1
         self.found = dict(self.settings_sources_data)
         return self.gave
 
@@ -1603,8 +1652,10 @@ class _ModelDefaultsSource(_pydantic_settings_sources.DefaultSettingsSource):
 
     found: dict[str, Any] | None = None
     gave: dict[str, Any] | None = None
+    runs = 0
 
     def __call__(self) -> dict[str, Any]:
+        self.runs += 1
         self.found = dict(self.settings_sources_data)
         self.gave = super().__call__()
         return self.gave
@@ -1649,10 +1700,13 @@ def _built_from_these_alone(file_source: _FileValuesSource, defaults: _ModelDefa
     added shows up there. Unless it has the name of one of ours, which it can copy: its entry
     and ours then take each other's place, and an exported ``TOKEN`` passed the file. So each
     of ours notes the record as it found it, and the record must end with what each gave.
+    Each must have run once: a constructor that built the model with another source, then
+    ran ours again on their own, left the record of that second run.
     """
     file_entry = {_recorded_name(file_source): file_source.gave}
     return (
-        file_source.found == {}
+        file_source.runs == defaults.runs == 1
+        and file_source.found == {}
         and _holds_just(defaults.found, file_entry)
         and _holds_just(
             file_source.settings_sources_data,
@@ -2018,6 +2072,7 @@ class _ConstraintErrorContext:
     nested_state: _NestedConstraintState | None = None
     case_sensitive: bool = False
     missing_required: Collection[str] = ()
+    schema: SchemaMetadata | None = None
 
 
 def _record_constraint_errors(
@@ -2045,6 +2100,7 @@ def _record_constraint_errors(
         nested_state=nested_state,
         case_sensitive=schema.case_sensitive,
         missing_required=result.missing_required,
+        schema=schema,
     )
     alias_to_field = {
         input_key: name
@@ -2132,11 +2188,13 @@ def _encrypted_children_cover_too_short(
     field_name: str,
     norm_tail: tuple[str, ...],
     ns: _NestedConstraintState,
+    schema: SchemaMetadata | None,
 ) -> bool:
     """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check.
 
-    The mapping's keys count as written: the source merges a child read from a variable
-    (``host`` under the case-insensitive default) beside a JSON key ``HOST``, as two keys.
+    The mapping's keys count as its key type reads them (``_validated_keys``): the source
+    merges a child read from a variable (``host`` under the case-insensitive default)
+    beside a JSON key ``HOST`` as two keys, but ``"1"`` and ``"+1"`` are one ``int``.
     """
     if err.get("type") != "too_short":
         return False
@@ -2150,7 +2208,7 @@ def _encrypted_children_cover_too_short(
         return False
     existing = {str(k) for k in err_input}
     depth = len(norm_tail)
-    extra_encrypted_keys = {
+    encrypted = {
         rel_path[depth]
         for f_name, rel_path, is_enc in ns.nested_var_order
         if (
@@ -2159,8 +2217,11 @@ def _encrypted_children_cover_too_short(
             and len(rel_path) > depth
             and rel_path[:depth] == norm_tail
         )
-    } - existing
-    return actual_len + len(extra_encrypted_keys) >= min_len
+    }
+    info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
+    if info is None:  # a mapping the schema does not reach (in a list): its keys as written
+        return actual_len + len(encrypted - existing) >= min_len
+    return len(_validated_keys(info, existing | encrypted, owner)) >= min_len
 
 
 def _is_suppressed_nested_loc(
@@ -2183,7 +2244,7 @@ def _is_suppressed_nested_loc(
         return True
     # A mapping assigned whole (``DB__OPTIONS={"y":"v"}``) still gains the encrypted keys
     # assigned after it, which ``_partition_nested_vars`` keeps.
-    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns)
+    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.schema)
 
 
 def _suppress_for_encryption(
@@ -2201,7 +2262,7 @@ def _suppress_for_encryption(
             len(loc) == 1
             and field_name in ns.encrypted_nested_fields
             and field_name in ns.seeded_dict_fields
-            and _encrypted_children_cover_too_short(err, field_name, (), ns)
+            and _encrypted_children_cover_too_short(err, field_name, (), ns, ctx.schema)
         ):
             return True
     return field_name in ctx.left_out
