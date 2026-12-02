@@ -105,15 +105,27 @@ def _annotation_is_complex_inner(tp: Any) -> bool:
     return issubclass(tp, _COMPLEX_CONTAINERS) or is_dataclass(tp)
 
 
+def _is_type_param(tp_node: Any) -> bool:
+    """Whether ``tp_node`` is a ``TypeVar``, ``ParamSpec`` or ``TypeVarTuple``."""
+    return (
+        typing_objects.is_typevar(tp_node)
+        or typing_objects.is_paramspec(tp_node)
+        or typing_objects.is_typevartuple(tp_node)
+    )
+
+
 def _substitute_type_params(tp_node: Any, mapping: Mapping[Any, Any]) -> Any:
-    """Substitute PEP 695 generic type parameters within ``tp_node``."""
+    """Substitute PEP 695 generic type parameters within ``tp_node``.
+
+    Only a type parameter is looked up in ``mapping``, as pydantic does. Looking up every
+    node hashed it: ``Annotated[T, {"label": ...}]`` holds an unhashable dict, the lookup
+    raised, the node came back with ``T`` in it, and ``tags: Labeled[list[str]]`` was no
+    longer complex, so ``TAGS=["a","b"]`` failed a file the app loads.
+    """
     if isinstance(tp_node, list):
         return [_substitute_type_params(item, mapping) for item in tp_node]
-    try:
-        if tp_node in mapping:
-            return mapping[tp_node]
-    except TypeError:
-        return tp_node
+    if _is_type_param(tp_node):
+        return mapping.get(tp_node, tp_node)
     node_origin = get_origin(tp_node)
     node_args = get_args(tp_node)
     if node_origin is None or not node_args:

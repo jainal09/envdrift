@@ -8,11 +8,12 @@ write one input key were written in the wrong order.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 import pytest
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing_extensions import TypeAliasType
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
@@ -238,3 +239,27 @@ def test_env_prefix_target_none_applies_no_prefix(
     assert _app_loads(_NoPrefixTargetSettings, tmp_path, text) is expected_valid
     result = _validate(_NoPrefixTargetSettings, text)
     assert result.valid is expected_valid, (result.extra_vars, result.type_errors)
+
+
+_T = TypeVar("_T")
+# A generic alias whose Annotated metadata is unhashable: substituting ``_T`` must not hash
+# the whole node, or the field keeps ``_T`` and stops being complex (#1129 review).
+_Labeled = TypeAliasType("_Labeled", Annotated[_T, {"label": "example"}], type_params=(_T,))
+
+
+class _LabeledSettings(BaseSettings):
+    tags: _Labeled[list[str]] = []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_valid"),
+    [('TAGS=["a","b"]\n', True), ("TAGS=a,b\n", False)],
+)
+def test_generic_alias_with_unhashable_metadata_keeps_its_type_argument(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str, expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "TAGS")
+
+    assert _app_loads(_LabeledSettings, tmp_path, text) is expected_valid
+    result = _validate(_LabeledSettings, text)
+    assert result.valid is expected_valid, result.type_errors
