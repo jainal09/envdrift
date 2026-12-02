@@ -303,9 +303,16 @@ def test_renovate_pr_body_copy_matches_automerge_reality() -> None:
 # scanning to the expression's closing ``}}`` (a format string holds single braces).
 _SECRET_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.DOTALL)
 
-# A compose interpolation that refuses to parse until the variable is set:
-# ``${VAR:?message}`` or ``${VAR?message}``.
-_REQUIRED_INTERPOLATION = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?\?")
+# A compose interpolation of the caller's environment: ``$VAR`` or ``${VAR...}``.
+# ``$$`` is compose's escaped, literal dollar sign.
+_INTERPOLATION = re.compile(
+    r"(?<!\$)\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>[^}]*)\}|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
+)
+# The only interpolation the stack may use: a non-empty default, ``${VAR:-value}``
+# or ``${VAR-value}``, which starts the stack identically when VAR is unset.
+_SAFE_DEFAULT = re.compile(r":?-.+", re.DOTALL)
+# A list-form ``environment`` item; one without ``=`` passes the caller's value through.
+_ENVIRONMENT_ITEM = re.compile(r"\.environment\[\d+\]$")
 
 
 def _leaves(node: object, path: str) -> Iterator[tuple[str, object]]:
@@ -333,6 +340,27 @@ def _secret_references(node: object, path: str) -> list[str]:
         if where.endswith(".secrets")
         or (isinstance(value, str) and _SECRET_EXPRESSION.search(value))
     ]
+
+
+def _interpolated_names(value: str) -> list[str]:
+    """Variables a compose string reads from the caller's environment with no default."""
+    return [
+        match.group("braced") or match.group("bare")
+        for match in _INTERPOLATION.finditer(value)
+        if not _SAFE_DEFAULT.fullmatch(match.group("op") or "")
+    ]
+
+
+def _caller_environment_reads(where: str, value: object) -> list[str]:
+    """What one compose leaf takes from the caller's environment (#1149)."""
+    if ".env_file" in where:
+        return [f"env_file {value!r}"]
+    if value is None and ".environment." in where:
+        return ["passed through from the caller"]
+    if not isinstance(value, str):
+        return []
+    passed_through = [value] if _ENVIRONMENT_ITEM.search(where) and "=" not in value else []
+    return passed_through + _interpolated_names(value)
 
 
 def test_integration_job_reads_no_repository_secret() -> None:
@@ -376,22 +404,65 @@ def test_secret_reference_matcher_actually_matches() -> None:
 def test_compose_stack_needs_no_credentials() -> None:
     """``make test-integration-up`` must start for anyone, with no account or token (#1149).
 
-    A ``${VAR:?message}`` interpolation makes compose refuse every command,
-    ``down`` and ``ps`` included, until the variable is set; LocalStack's
-    ``LOCALSTACK_AUTH_TOKEN`` was such a guard. Contributors, fork PR authors
-    among them, need to run the same stack as CI without signing up anywhere.
+    The stack may read nothing from the caller's environment. LocalStack's
+    ``${LOCALSTACK_AUTH_TOKEN:?...}`` made compose refuse every command, ``down``
+    and ``ps`` included, until a token was set; a plain ``${VAR}`` or ``$VAR``, an
+    empty default, a value-less ``environment`` entry (passed through from the
+    caller) or an ``env_file`` would make the stack depend on the caller just as
+    much, only more quietly. Contributors, fork PR authors among them, need to
+    run the same stack as CI without signing up anywhere. Only a non-empty
+    default, which starts the stack identically when the variable is unset, is
+    allowed.
     """
     compose = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
-    required = [
-        f"{where}: {name}"
+    reads = [
+        f"{where}: {read}"
         for where, value in _leaves(compose, "compose")
-        if isinstance(value, str)
-        for name in _REQUIRED_INTERPOLATION.findall(value)
+        for read in _caller_environment_reads(where, value)
     ]
-    assert not required, (
-        "tests/docker-compose.test.yml requires variables to be set before the "
-        f"stack can start or stop: {required}"
+    assert not reads, (
+        "tests/docker-compose.test.yml reads the caller's environment, so the stack "
+        f"depends on how it is started: {reads}"
     )
+
+
+def test_caller_environment_matcher_actually_matches() -> None:
+    """Guard the guard: every way compose reads the caller's environment is caught."""
+    sample = {
+        "services": {
+            "a": {
+                "environment": [
+                    "BRACED=${TOKEN_A}",
+                    "BARE=$TOKEN_B",
+                    "REQUIRED=${TOKEN_C:?set it}",
+                    "EMPTY_DEFAULT=${TOKEN_D:-}",
+                    "TOKEN_E",
+                    "DEFAULTED=${PORT:-4566}",
+                    "ESCAPED=$$NOT_A_VARIABLE",
+                    "PLAIN=value",
+                ],
+                "env_file": "tests/.env",
+            },
+            "b": {"environment": {"TOKEN_F": None, "SET": "1"}},
+        }
+    }
+    reads = " ".join(
+        read
+        for where, value in _leaves(sample, "compose")
+        for read in _caller_environment_reads(where, value)
+    )
+    for name in (
+        "TOKEN_A",
+        "TOKEN_B",
+        "TOKEN_C",
+        "TOKEN_D",
+        "TOKEN_E",
+        "env_file",
+        "passed through",
+    ):
+        assert name in reads, f"{name} not caught: {reads!r}"
+    for name in ("PORT", "NOT_A_VARIABLE", "value", "SET"):
+        assert name not in reads, f"{name} wrongly flagged: {reads!r}"
 
 
 # The endpoint both stacks' moto health checks must probe: moto's own API page
