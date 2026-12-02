@@ -955,27 +955,61 @@ def _record_undeclared_encrypted_keys(
             result.type_errors.setdefault(field_name, f"{where}: Extra inputs are not permitted")
 
 
-def _record_encrypted_keys_over_max_length(
+def _record_encrypted_mapping_key_errors(
     schema: SchemaMetadata, state: _NestedConstraintState, result: ValidationResult
 ) -> None:
-    """Fail a mapping that its encrypted keys take past its ``max_length``, whatever they hold.
+    """Fail a mapping that rejects an encrypted key's name, or that its encrypted keys overfill.
 
-    The keys are left out of the model's input because their values are encrypted, but the
-    app counts them: ``DB__HOST=x`` and an encrypted ``DB__PASSWORD`` give a
-    ``dict[str, str]`` with ``max_length=1`` two keys, and validate passed a file the app
-    rejects. A key the mapping already holds as written counts once.
+    The keys are left out of the model's input because their values are encrypted, but their
+    names are plain text, and the app reads and counts them, whatever they hold. ``DB__ABC``
+    under a ``dict[int, str]`` is a key it cannot read as an ``int``, and ``DB__HOST=x`` with
+    an encrypted ``DB__PASSWORD`` give a ``dict[str, str]`` with ``max_length=1`` two keys:
+    validate passed both files, which the app rejects. A key the mapping already holds as
+    written counts once.
     """
-    for (field_name, parent), keys in sorted(_encrypted_keys_by_mapping(state).items()):
-        over = _key_count_over_max_length(schema, state, (field_name, parent), keys)
-        if over is not None:
-            max_len, count = over
-            where = f"{'.'.join(parent)}: " if parent else ""
-            result.type_errors.setdefault(
-                field_name,
-                f"{where}Dictionary should have at most {max_len} "
-                f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
-                "counting its encrypted keys",
-            )
+    for at, keys in sorted(_encrypted_keys_by_mapping(state).items()):
+        message = _rejected_key_message(schema, at, keys) or _over_max_length_message(
+            schema, state, at, keys
+        )
+        if message is not None:
+            result.type_errors.setdefault(at[0], message)
+
+
+def _rejected_key_message(
+    schema: SchemaMetadata, at: tuple[str, tuple[str, ...]], keys: set[str]
+) -> str | None:
+    """Why the mapping ``at`` rejects the name of one of the encrypted ``keys``, if it does."""
+    field_name, parent = at
+    info, owner = _mapping_field(schema, field_name, parent)
+    key_type = _mapping_key_type(info.annotation) if info is not None else None
+    if key_type in (None, Any):
+        return None
+    adapter = _key_adapter(key_type, owner)
+    for key in sorted(keys):
+        try:
+            adapter.validate_python(key)
+        except pydantic.ValidationError as exc:
+            return f"{'.'.join((*parent, key))}: {exc.errors()[0]['msg']}"
+    return None
+
+
+def _over_max_length_message(
+    schema: SchemaMetadata,
+    state: _NestedConstraintState,
+    at: tuple[str, tuple[str, ...]],
+    keys: set[str],
+) -> str | None:
+    """How many keys the mapping ``at`` holds with ``keys``, when past its ``max_length``."""
+    over = _key_count_over_max_length(schema, state, at, keys)
+    if over is None:
+        return None
+    max_len, count = over
+    where = f"{'.'.join(at[1])}: " if at[1] else ""
+    return (
+        f"{where}Dictionary should have at most {max_len} "
+        f"item{'' if max_len == 1 else 's'} after validation, not {count}, "
+        "counting its encrypted keys"
+    )
 
 
 def _encrypted_keys_by_mapping(
@@ -1070,7 +1104,7 @@ def _validated_keys(info: Any, keys: set[str], owner: Any = None) -> set[Any]:
     key_type = _mapping_key_type(info.annotation)
     if key_type in (None, Any):
         return set(keys)
-    adapter: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(key_type, config=_key_config(owner))
+    adapter = _key_adapter(key_type, owner)
     validated: set[Any] = set()
     for key in keys:
         try:
@@ -1078,6 +1112,18 @@ def _validated_keys(info: Any, keys: set[str], owner: Any = None) -> set[Any]:
         except pydantic.ValidationError:
             validated.add(key)
     return validated
+
+
+def _key_adapter(key_type: Any, owner: Any) -> pydantic.TypeAdapter[Any]:
+    """A validator for a mapping's keys, under the config of the model the mapping is on.
+
+    A key type with a config of its own (a model or a dataclass) keeps it: ``TypeAdapter``
+    takes no other config for one, and raised.
+    """
+    try:
+        return pydantic.TypeAdapter(key_type, config=_key_config(owner))
+    except pydantic.PydanticUserError:
+        return pydantic.TypeAdapter(key_type)
 
 
 def _key_config(owner: Any) -> pydantic.ConfigDict:
@@ -2196,32 +2242,38 @@ def _encrypted_children_cover_too_short(
     merges a child read from a variable (``host`` under the case-insensitive default)
     beside a JSON key ``HOST`` as two keys, but ``"1"`` and ``"+1"`` are one ``int``.
     """
-    if err.get("type") != "too_short":
+    short = _too_short_mapping(err)
+    if short is None:
         return False
-    err_input = err.get("input")
-    err_ctx = err.get("ctx")
-    if not isinstance(err_input, Mapping) or not isinstance(err_ctx, Mapping):
-        return False
-    min_len = err_ctx.get("min_length")
-    actual_len = err_ctx.get("actual_length", len(err_input))
-    if not isinstance(min_len, int) or not isinstance(actual_len, int):
-        return False
+    err_input, min_len, actual_len = short
     existing = {str(k) for k in err_input}
-    depth = len(norm_tail)
-    encrypted = {
-        rel_path[depth]
-        for f_name, rel_path, is_enc in ns.nested_var_order
-        if (
-            f_name == field_name
-            and is_enc
-            and len(rel_path) > depth
-            and rel_path[:depth] == norm_tail
-        )
-    }
+    encrypted = _encrypted_keys_under(ns, field_name, norm_tail)
     info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
     if info is None:  # a mapping the schema does not reach (in a list): its keys as written
         return actual_len + len(encrypted - existing) >= min_len
     return len(_validated_keys(info, existing | encrypted, owner)) >= min_len
+
+
+def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:
+    """The input, ``min_length`` and actual length of a mapping's ``too_short`` error."""
+    err_input, err_ctx = err.get("input"), err.get("ctx")
+    if err.get("type") != "too_short" or not isinstance(err_input, Mapping):
+        return None
+    lengths = err_ctx if isinstance(err_ctx, Mapping) else {}
+    min_len = lengths.get("min_length")
+    actual_len = lengths.get("actual_length", len(err_input))
+    if not isinstance(min_len, int) or not isinstance(actual_len, int):
+        return None
+    return err_input, min_len, actual_len
+
+
+def _encrypted_keys_under(
+    ns: _NestedConstraintState, field_name: str, parent: tuple[str, ...]
+) -> set[str]:
+    """The keys a field's encrypted nested variables put in the mapping at ``parent``."""
+    depth = len(parent)
+    paths = (path for name, path, is_enc in ns.nested_var_order if is_enc and name == field_name)
+    return {path[depth] for path in paths if len(path) > depth and path[:depth] == parent}
 
 
 def _is_suppressed_nested_loc(
@@ -2258,14 +2310,23 @@ def _suppress_for_encryption(
     if ns is not None:
         if len(loc) > 1:
             return _is_suppressed_nested_loc(err, field_name, loc, ns, ctx)
-        if (
-            len(loc) == 1
-            and field_name in ns.encrypted_nested_fields
-            and field_name in ns.seeded_dict_fields
-            and _encrypted_children_cover_too_short(err, field_name, (), ns, ctx.schema)
-        ):
+        if len(loc) == 1 and _seeded_mapping_covered(err, field_name, ns, ctx):
             return True
     return field_name in ctx.left_out
+
+
+def _seeded_mapping_covered(
+    err: Mapping[str, Any],
+    field_name: str,
+    ns: _NestedConstraintState,
+    ctx: _ConstraintErrorContext,
+) -> bool:
+    """Whether a field's own mapping, seeded for its encrypted keys, is short only of them."""
+    return (
+        field_name in ns.encrypted_nested_fields
+        and field_name in ns.seeded_dict_fields
+        and _encrypted_children_cover_too_short(err, field_name, (), ns, ctx.schema)
+    )
 
 
 def _missing_or_extra_message(
@@ -2592,7 +2653,7 @@ class Validator:
         )
         _record_nested_own_checks_errors(nested_state, result)
         _record_undeclared_encrypted_keys(schema, nested_state, result)
-        _record_encrypted_keys_over_max_length(schema, nested_state, result)
+        _record_encrypted_mapping_key_errors(schema, nested_state, result)
         model, stand_ins = _model_with_stand_ins(
             schema, model_class, ciphertext_fields, result, nested_state.no_stand_in
         )

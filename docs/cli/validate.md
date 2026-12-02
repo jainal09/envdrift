@@ -50,8 +50,9 @@ Type validation mirrors what the real app does at startup:
   required nested models without flagging the exploded names as extra variables and
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
-  declare, and a mapping's `max_length` and `min_length` count it as the mapping's key type
-  reads it under its model's config (`"1"` and `"+1"` are one `int` key; with
+  declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
+  `dict[int, str]`), and a mapping's `max_length` and `min_length` count it as the
+  mapping's key type reads it under its model's config (`"1"` and `"+1"` are one `int` key; with
   `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model gives
   under `nested_model_default_partial_update`. A nested input the model never reads is not
   checked. The field may be set directly to a value that is not a mapping

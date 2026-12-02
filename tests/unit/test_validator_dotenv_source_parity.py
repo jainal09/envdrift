@@ -577,6 +577,16 @@ class _IntKeysMinSettings(BaseSettings):
     db: _IntKeysMin
 
 
+class _FrozenKey(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    v: str = ""
+
+
+class _ModelKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_FrozenKey, str] = Field(default_factory=dict, max_length=1)
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -700,6 +710,10 @@ class _AppCase(NamedTuple):
         _AppCase(
             _IntKeysMinSettings, ['DB__OPTIONS={{"1":"x"}}', "DB__OPTIONS__2={secret}"], "y", True
         ),
+        # An encrypted key's name is plain text: the mapping's key type rejects ``abc``.
+        _AppCase(_IntKeysSettings, ["DB__ABC={secret}"], "y", False),
+        # A key type with a config of its own: its validator once crashed validate.
+        _AppCase(_ModelKeySettings, ["DB__X={secret}"], "y", False),
     ],
     ids=[
         "legacy",
@@ -740,6 +754,8 @@ class _AppCase(NamedTuple):
         "lower-min-enough",
         "int-keys-min-one",
         "int-keys-min-two",
+        "int-key-rejected",
+        "model-key-rejected",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -774,6 +790,8 @@ _APP_CASE_ENV = (
     "DB__OPTIONS__HOST",
     "DB__OPTIONS__+1",
     "DB__OPTIONS__2",
+    "DB__ABC",
+    "DB__X",
     "DB__+1",
     "DB__2",
     "DB__TYPO",
