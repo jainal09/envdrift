@@ -210,3 +210,27 @@ def test_union_of_models_with_an_encrypted_leaf_passes_when_one_member_does(
     assert result.valid is expected_valid, result.type_errors
     if expected_valid is False:
         assert "password" not in result.type_errors.get("database", "")
+
+
+class _NoPrefixTargetSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target=None)
+    port: int = Field(default=1, ge=1)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_valid"),
+    [
+        # An explicit None names no target: no name gets the prefix, and APP_PORT is extra.
+        ("PORT=5\n", True),
+        ("APP_PORT=5\n", False),
+        ("PORT=0\n", False),
+    ],
+)
+def test_env_prefix_target_none_applies_no_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str, expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "PORT", "APP_PORT")
+
+    assert _app_loads(_NoPrefixTargetSettings, tmp_path, text) is expected_valid
+    result = _validate(_NoPrefixTargetSettings, text)
+    assert result.valid is expected_valid, (result.extra_vars, result.type_errors)

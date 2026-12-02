@@ -49,12 +49,14 @@ def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
 
 
 def _prefix_for_target(binding_cfg: _EnvBindingConfig, targets: tuple[str, ...]) -> str:
-    """Return ``env_prefix`` when ``env_prefix_target`` names one of ``targets``."""
+    """Return ``env_prefix`` when ``env_prefix_target`` names one of ``targets``.
+
+    An explicit ``env_prefix_target=None`` names none, and pydantic-settings applies no
+    prefix at all: ``port`` reads ``PORT``, and ``APP_PORT`` is an extra.
+    """
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
-    raw_target = binding_cfg.env_prefix_target
-    target = "variable" if raw_target is None else raw_target
-    return env_prefix if target in targets else ""
+    return env_prefix if binding_cfg.env_prefix_target in targets else ""
 
 
 def _allows_field_name_binding(model_config: Any) -> tuple[bool, bool]:
@@ -773,7 +775,7 @@ def _extract_model_config(
     validate_by_alias, validate_by_name = _allows_field_name_binding(model_config)
     binding_cfg = _EnvBindingConfig(
         raw_env_prefix=_config_value(model_config, "env_prefix", ""),
-        env_prefix_target=_config_value(model_config, "env_prefix_target", None),
+        env_prefix_target=_config_value(model_config, "env_prefix_target", "variable"),
         case_sensitive=case_sensitive,
         validate_by_alias=validate_by_alias,
         validate_by_name=validate_by_name,
