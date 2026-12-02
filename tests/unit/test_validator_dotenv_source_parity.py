@@ -213,7 +213,11 @@ def test_union_of_models_with_an_encrypted_leaf_passes_when_one_member_does(
 
 
 class _NoPrefixTargetSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target=None)
+    # The typed dict allows only the three targets; pydantic-settings accepts None at runtime.
+    model_config = SettingsConfigDict(
+        env_prefix="APP_",
+        env_prefix_target=None,  # pyrefly: ignore[bad-argument-type]
+    )
     port: int = Field(default=1, ge=1)
 
 

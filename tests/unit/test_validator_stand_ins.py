@@ -626,13 +626,12 @@ class TestStandInTypeChecks:
         assert all(obs == (True, True, True, True) for obs in observations)
         assert builtins.type is real_type
 
-    @pytest.mark.xfail(
-        strict=False,
-        raises=AssertionError,
-        reason="C-dispatched map(type, ...) does not emit Python CALL with element (see #1138)",
-    )
     def test_c_dispatched_map_type_probe_fails_closed(self, tmp_path, monkeypatch):
-        """``next(map(type, (self.API_KEY,)))`` invokes ``type`` from C (tracked in #1138)."""
+        """``next(map(type, (self.API_KEY,)))`` invokes ``type`` from C (tracked in #1138).
+
+        Only the known gap, a valid verdict, is an expected failure. Any other verdict must
+        carry the diagnostic the direct ``type()`` probe gets, not just any model error.
+        """
 
         class Settings(BaseSettings):
             API_KEY: str = ""
@@ -649,7 +648,11 @@ class TestStandInTypeChecks:
         env_file.write_text(f"API_KEY={_dotenvx_ciphertext(11)}\nPORT=0\n")
         result = _validate(env_file, Settings)
 
-        assert result.valid is False
+        if result.valid:
+            pytest.xfail(
+                "C-dispatched map(type, ...) does not emit Python CALL with element (#1138)"
+            )
+        assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):
         """If ``_start_type_monitoring`` raises, active count and thread depth reset cleanly."""

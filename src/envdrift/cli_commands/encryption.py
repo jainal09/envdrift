@@ -479,9 +479,7 @@ def _analyze_encrypt_file(
     )
     # The parser drops a KEY: value line, which dotenvx loads and never encrypts (#1050)
     # and sops rejects as an invalid dotenv input line.
-    context.detector.add_colon_assignments(
-        report, text, context.schema_meta, context.backend.value
-    )
+    context.detector.add_colon_assignments(report, text, context.schema_meta, context.backend.value)
     detected_backend = context.detector.detect_backend_for_file(env_file)
     if detected_backend:
         report.detected_backend = detected_backend

@@ -871,8 +871,10 @@ class TestDecodeAndBindingOptionsParity:
             assert "DATABASE" in res_bad.type_errors
 
         # Exploded delimiter vars on a list[str] field produce a dict and fail list_type.
-        _, real_list = _validate(monkeypatch, tmp_path, ListSettings, "HOSTS__0=localhost\n")
+        res_list, real_list = _validate(monkeypatch, tmp_path, ListSettings, "HOSTS__0=localhost\n")
         assert real_list is False
+        assert res_list.valid is False
+        assert "HOSTS" in res_list.type_errors
         res_list_enc = Validator().validate(
             EnvParser().parse_string(f"HOSTS__0={cipher}\n"),
             SchemaLoader().extract_metadata(ListSettings),
