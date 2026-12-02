@@ -1621,6 +1621,8 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
         raise _ModelNotBuiltFromFileError
     file_source = _FileValuesSource(model, values)
     sources = (file_source, _pydantic_settings_sources.DefaultSettingsSource(model))
+    for source in sources:  # a name no source the app adds has (_built_from_these_alone)
+        vars(source)["__name__"] = f"envdrift {type(source).__name__} {id(source):#x}"
     try:
         built = model(_build_sources=(sources, {}))
     finally:
@@ -1632,9 +1634,12 @@ def _build_model(model: type[BaseSettings], values: dict[str, Any]) -> Any:
 def _built_from_these_alone(file_source: _FileValuesSource, sources: tuple[Any, ...]) -> bool:
     """Whether the build read the file's values and ran no source but ``sources``.
 
-    pydantic-settings records each source it runs, by name, in a dict all of a build's
-    sources share (``settings_sources_data``), so a source the model's own constructor
-    added shows up there.
+    pydantic-settings records each source it runs in a dict all of a build's sources share
+    (``settings_sources_data``), under its ``__name__``, else its class name, so a source the
+    model's own constructor added shows up there. Unless it has the name of one of
+    ``sources``: an ``EnvSettingsSource`` subclass named ``DefaultSettingsSource`` took the
+    default source's place there, and an exported ``TOKEN`` passed the file. So
+    ``_build_model`` names each of ``sources`` for itself.
     """
     if not file_source.read:
         return False

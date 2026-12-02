@@ -16,7 +16,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from pydantic import AliasChoices, BaseModel, Field, model_validator
@@ -308,12 +308,35 @@ class _RequiredArgInitSettings(BaseSettings):
 class _AddedSourceSettings(_FixedInitProdSettings):
     """Reads the file's source, and the process environment it appends to the sources."""
 
+    added_source: ClassVar[type[EnvSettingsSource]] = EnvSettingsSource
+
     def __init__(self, **kwargs: Any) -> None:
         build = kwargs.get("_build_sources")
         if build is not None:
             sources, init_kwargs = build
-            kwargs["_build_sources"] = ((*sources, EnvSettingsSource(type(self))), init_kwargs)
+            kwargs["_build_sources"] = ((*sources, self.added_source(type(self))), init_kwargs)
         BaseSettings.__init__(self, **kwargs)
+
+
+class _EnvAsDefaultSource(EnvSettingsSource):
+    """The process environment, under the class name of the default source envdrift passes."""
+
+
+class _EnvAsFileSource(EnvSettingsSource):
+    """The process environment, under the class name of envdrift's file source."""
+
+
+# pydantic-settings records each source it runs under its class name.
+_EnvAsDefaultSource.__name__ = "DefaultSettingsSource"
+_EnvAsFileSource.__name__ = "_FileValuesSource"
+
+
+class _AddedAsDefaultSourceSettings(_AddedSourceSettings):
+    added_source = _EnvAsDefaultSource
+
+
+class _AddedAsFileSourceSettings(_AddedSourceSettings):
+    added_source = _EnvAsFileSource
 
 
 @pytest.mark.parametrize(
@@ -330,6 +353,10 @@ class _AddedSourceSettings(_FixedInitProdSettings):
         (_RequiredArgInitSettings, "PORT=0\n"),
         # It reads the file's source, and the process environment, whose TOKEN passed it.
         (_AddedSourceSettings, "MODE=prod\n"),
+        # The source it adds has the name of one of envdrift's, and took that one's place in
+        # the record of the sources a build ran: the exported TOKEN passed the file.
+        (_AddedAsDefaultSourceSettings, "MODE=prod\n"),
+        (_AddedAsFileSourceSettings, "MODE=prod\n"),
     ],
 )
 def test_constructor_that_cannot_take_the_file_alone_fails_closed(
