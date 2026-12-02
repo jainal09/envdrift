@@ -1,5 +1,6 @@
 """Tests for Validator."""
 
+import os
 import re
 import sys
 
@@ -1441,6 +1442,24 @@ NEW_FEATURE_FLAG=enabled
 
         with pytest.raises(ValidationError, match="PORT must be positive"):
             Settings(_env_file=decrypted)
+
+    @pytest.mark.parametrize("name", ["DB__OPTIONS__DEBUG", "db__options__debug", "Db__Port"])
+    def test_a_control_is_kept_from_an_exported_nested_variable(self, monkeypatch, name):
+        """An exported variable nested under a listed name goes with it, by any case.
+
+        pydantic-settings merges ``DB__OPTIONS__DEBUG`` into the file's ``DB`` mapping, and
+        a strict nested model then rejected the key in the app control (#1129 review).
+        Variables that only share the name's text, or nest it lower, stay.
+        """
+        unrelated = {"DBX__PORT": "1", "OTHER__DB": "1", "DB_PORT": "1", "XDB__PORT": "1"}
+        monkeypatch.setenv(name, "1")
+        for key, value in unrelated.items():
+            monkeypatch.setenv(key, value)
+
+        _without_env(monkeypatch, "DB")
+
+        assert name not in os.environ
+        assert {key: os.environ.get(key) for key in unrelated} == unrelated
 
     def test_a_before_validator_that_reads_an_encrypted_value_does_not_pass(self, tmp_path):
         """It dropped ``API_KEY`` for want of an ``sk_`` prefix, which no ciphertext has.

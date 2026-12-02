@@ -879,6 +879,22 @@ def test_mapping_key_types_reads_each_union_member() -> None:
     assert _mapping_key_types(int) == ([], True)
 
 
+def test_an_exported_nested_variable_does_not_decide_an_app_control(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An exported ``DB__OPTIONS__DEBUG`` no longer reaches the app control (#1129 review).
+
+    pydantic-settings merged it into ``options``, where ``_StrictDb`` rejected ``debug``,
+    so the control for ``NIL`` after an encrypted child failed before validate ran.
+    """
+    monkeypatch.setenv("DB__OPTIONS__DEBUG", "1")
+    case = _AppCase(_NilKeptSettings, ["DB__OPTIONS__PORT={secret}", "DB__OPTIONS=NIL"], "1", True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is True, result.type_errors
+
+
 def _app_case_result(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
 ) -> ValidationResult:
