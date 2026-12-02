@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -1104,16 +1105,38 @@ class TestDecodeAndBindingOptionsParity:
         assert res_typo.valid is False
         assert "port" in res_typo.type_errors
 
-    def test_pep695_callable_generic_alias_and_distinct_coerced_union_types(self):
-        """``Callable[[T], int]`` PEP 695 alias works; ``1`` vs ``true`` on ``int | bool`` drifts."""
+    @pytest.mark.parametrize(
+        "alias_source",
+        [
+            "T = TypeVar('T')\nCb = TypeAliasType('Cb', Callable[[T], int], type_params=(T,))\n",
+            pytest.param(
+                "type Cb[T] = Callable[[T], int]\n",
+                marks=pytest.mark.skipif(
+                    sys.version_info < (3, 12), reason="the type statement needs Python 3.12"
+                ),
+            ),
+        ],
+        ids=["TypeAliasType", "type-statement"],
+    )
+    def test_generic_callable_alias_and_distinct_coerced_union_types(self, alias_source: str):
+        """A generic ``Callable[[T], int]`` alias works; ``1`` vs ``true`` on ``int | bool`` drifts.
+
+        The ``type`` statement is a ``SyntaxError`` before Python 3.12, so it is compiled only
+        there. ``TypeAliasType`` builds the same alias on every supported version.
+        """
         from collections.abc import Callable
+        from typing import TypeVar
 
         from envdrift.core.diff import DiffEngine
 
-        ns: dict[str, object] = {"Callable": Callable, "BaseSettings": BaseSettings}
+        ns: dict[str, object] = {
+            "Callable": Callable,
+            "BaseSettings": BaseSettings,
+            "TypeAliasType": TypeAliasType,
+            "TypeVar": TypeVar,
+        }
         exec(  # noqa: S102
-            "type Cb[T] = Callable[[T], int]\n"
-            "class CbSettings(BaseSettings):\n"
+            alias_source + "class CbSettings(BaseSettings):\n"
             "    cb: Cb[str] | None = None\n"
             "    flag: int | bool = 0\n",
             ns,
