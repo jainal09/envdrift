@@ -1388,23 +1388,31 @@ def _possible_key_counts(
     ``members`` are those that may read the mapping (``_union_reading``). pydantic picks
     among them by validating it, so validate has it pick among stand-ins that keep each
     member's key type and own limits, as the app's union does: ``"1"`` and ``"+1"`` are one
-    ``int`` key. The values stay encrypted. When the members take different value types,
-    any of them may be the one picked. Else ``union_mode="left_to_right"`` picks the first,
-    and smart mode the first that reads the keys exactly (``str`` keys) when the values read
-    exactly (``str`` values), or the first when they are coerced (``int`` values). Empty
-    when no member reads the keys.
+    ``int`` key (``_union_picks``). Empty when no member reads the keys.
     """
     if not members:
         return set()
     left_to_right = _reads_left_to_right(info)
-    if any(member.value_type != members[0].value_type for member in members):
-        picks = [([member], _EXACT_VALUES) for member in members]
-    elif left_to_right:
-        picks = [(members, _EXACT_VALUES)]
-    else:
-        picks = [(members, values) for values in _value_reads(members[0].value_type)]
+    picks = _union_picks(members, left_to_right)
     counts = (_stand_in_count(group, left_to_right, values, keys, owner) for group, values in picks)
     return {count for count in counts if count is not None}
+
+
+def _union_picks(
+    members: list[_MappingMember], left_to_right: bool
+) -> list[tuple[list[_MappingMember], _ValueRead]]:
+    """The members a union may pick from, each group with how its values may read.
+
+    The values stay encrypted. When the members take different value types, any of them may
+    be the one picked. Else ``union_mode="left_to_right"`` picks the first, and smart mode
+    the first that reads the keys exactly (``str`` keys) when the values read exactly
+    (``str`` values), or the first when they are coerced (``int`` values).
+    """
+    if any(member.value_type != members[0].value_type for member in members):
+        return [([member], _EXACT_VALUES) for member in members]
+    if left_to_right:
+        return [(members, _EXACT_VALUES)]
+    return [(members, values) for values in _value_reads(members[0].value_type)]
 
 
 class _MappingMember(NamedTuple):
@@ -2713,9 +2721,11 @@ def _union_key_counts(
     Judged on the file's plain entries, as given to the model (``_union_reading``); None
     when validate cannot judge them.
     """
-    info, owner = _mapping_field(schema, *at) if schema else (None, None)
-    plain = _plain_mapping(schema, state, at) if schema else None
-    if info is None or plain is None or schema is None:
+    if schema is None:
+        return None
+    info, owner = _mapping_field(schema, *at)
+    plain = _plain_mapping(schema, state, at)
+    if info is None or plain is None:
         return None
     reading = _union_reading(info, plain, keys, owner, schema.case_sensitive)
     return _reading_counts(info, reading, set(plain) | keys, owner)
