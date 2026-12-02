@@ -791,19 +791,11 @@ def _partition_nested_vars(
     ``nested_vars`` come in the order the app applies them (``_index_env_variables``): a
     repeated key takes the place of its first line, not its last, so a parent assigned
     before and after ``DB__OPTIONS__PORT=bad`` comes before it, and the app rejects
-    ``bad``. An ancestor assigned later replaces what was under it, so an encrypted
-    ``DB__OPTIONS__X`` before ``DB__OPTIONS={"y":"v"}`` never reaches the model, and is
-    left out.
+    ``bad``.
     """
-    entries = [
-        (ev, _encrypted_nested_path(ev.name, prefixes, schema), _is_ciphertext(ev.value))
-        for ev in nested_vars
-    ]
     enc_vars: list[EnvVar] = []
     plain_vars: list[EnvVar] = []
-    for index, (ev, rel_path, is_enc) in enumerate(entries):
-        if is_enc and _replaced_later(rel_path, entries[index + 1 :]):
-            continue
+    for ev, rel_path, is_enc in _applied_nested_vars(nested_vars, prefixes, schema):
         if is_enc:
             enc_vars.append(ev)
             state.encrypted_nested_fields.add(field_name)
@@ -814,6 +806,26 @@ def _partition_nested_vars(
         if rel_path:
             state.nested_var_order.append((field_name, rel_path, is_enc))
     return enc_vars, plain_vars
+
+
+def _applied_nested_vars(
+    nested_vars: list[EnvVar], prefixes: tuple[str, ...], schema: SchemaMetadata
+) -> list[tuple[EnvVar, tuple[str, ...], bool]]:
+    """Each nested variable the app applies, with its path and whether it is encrypted.
+
+    An ancestor assigned later replaces what was under it, so an encrypted
+    ``DB__OPTIONS__X`` before ``DB__OPTIONS={"y":"v"}`` never reaches the model, and is
+    left out.
+    """
+    entries = [
+        (ev, _encrypted_nested_path(ev.name, prefixes, schema), _is_ciphertext(ev.value))
+        for ev in nested_vars
+    ]
+    return [
+        (ev, rel_path, is_enc)
+        for index, (ev, rel_path, is_enc) in enumerate(entries)
+        if not (is_enc and _replaced_later(rel_path, entries[index + 1 :]))
+    ]
 
 
 def _replaced_later(
@@ -2503,10 +2515,9 @@ class Validator:
         except _ModelNotBuiltFromFileError:
             result.type_errors.setdefault(
                 MODEL_ERROR_KEY,
-                f"{model_class.__name__}.__init__ does not build the model from the "
-                "pydantic-settings sources envdrift gives it alone, so envdrift cannot build "
-                "it from this file alone, and the model's own validators could not judge "
-                "this file",
+                f"{model_class.__name__}.__init__ does not build the model from only the "
+                "pydantic-settings sources envdrift gives it, so the model's own validators "
+                "could not judge this file",
             )
         except _EncryptedValueReadError as exc:
             result.type_errors.setdefault(
