@@ -1,0 +1,160 @@
+"""validate reads the file the way the app's dotenv source does (#1129 review).
+
+Three false passes: a fallback fed a field a nested input another field consumes, a
+repeated key was ordered by its last line instead of its first, and two fields that
+write one input key were written in the wrong order.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from envdrift.core.parser import EnvParser
+from envdrift.core.schema import SchemaLoader
+from envdrift.core.validator import ValidationResult, Validator
+from tests.validator_helpers import _dotenvx_ciphertext, _without_env
+
+
+def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> bool:
+    env_file = tmp_path / ".env.app"
+    env_file.write_text(text, encoding="utf-8")
+    try:
+        settings_cls(_env_file=str(env_file))
+    except Exception:
+        return False
+    return True
+
+
+def _validate(settings_cls: type[BaseSettings], text: str) -> ValidationResult:
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    return Validator().validate(EnvParser().parse_string(text), schema, check_encryption=False)
+
+
+class _NestedFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int]
+    port: int = Field(alias="db__port")
+
+
+class _NoDelimiterFallbackSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
+    db: dict[str, int] = {}
+    port: int = Field(alias="db__port")
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # ``db`` consumes APP_DB__PORT, so nothing feeds ``port``.
+        (_NestedFallbackSettings, "APP_DB__PORT=42\n", False),
+        (_NestedFallbackSettings, "APP_DB__PORT=42\ndb__port=42\n", True),
+        # Without a delimiter ``db`` claims no prefixed name: the prefix-stripped
+        # fallback ``db__port`` feeds ``port``.
+        (_NoDelimiterFallbackSettings, "APP_DB__PORT=42\n", True),
+    ],
+)
+def test_nested_input_of_a_complex_field_feeds_no_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "APP_DB", "APP_DB__PORT", "DB__PORT", "DB")
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, (result.missing_required, result.type_errors)
+
+
+class _Opts(BaseModel):
+    host: str
+    port: int
+
+
+class _Parent(BaseModel):
+    options: _Opts
+
+
+class _NestedOrderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _Parent
+
+
+_PARENT_JSON = '{"host":"h","port":5432}'
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected_valid"),
+    [
+        # python-dotenv keeps a repeated key at its first line, with its last value:
+        # the parent comes first, so PORT=bad is applied over it.
+        (["DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}"], False),
+        # PORT=bad comes first, so the parent replaces it.
+        (["DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad"], True),
+        (["DB__OPTIONS__PORT=bad", "DB__OPTIONS={parent}"], True),
+        (["DB__OPTIONS={parent}", "DB__OPTIONS__PORT=bad"], False),
+    ],
+)
+def test_repeated_key_takes_the_place_of_its_first_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lines: list[str], expected_valid: bool
+) -> None:
+    _without_env(monkeypatch, "DB", "DB__OPTIONS", "DB__OPTIONS__PORT")
+    cipher = _dotenvx_ciphertext(24)
+    encrypted = "\n".join(lines).format(parent=cipher) + "\n"
+    decrypted = "\n".join(lines).format(parent=_PARENT_JSON) + "\n"
+
+    assert _app_loads(_NestedOrderSettings, tmp_path, decrypted) is expected_valid
+    result = _validate(_NestedOrderSettings, encrypted)
+    assert result.valid is expected_valid, result.type_errors
+
+
+def _no_zero_port(value: dict[str, int]) -> dict[str, int]:
+    if value.get("port") == 0:
+        raise ValueError("port 0 rejected")
+    return value
+
+
+class _NestedFirstSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    db: dict[str, int]
+    other: dict[str, int] = Field(alias="db")
+
+    _check_db = field_validator("db")(_no_zero_port)
+
+
+class _NestedLastSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    other: dict[str, int] = Field(alias="db")
+    db: dict[str, int]
+
+    _check_db = field_validator("db")(_no_zero_port)
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # Both fields write the input key ``db``; the field declared last writes last.
+        (_NestedFirstSettings, 'APP_DB__PORT=1\nDB={"port":0}\n', False),
+        (_NestedFirstSettings, 'APP_DB__PORT=1\nDB={"port":2}\n', True),
+        (_NestedFirstSettings, 'APP_DB__PORT=0\nDB={"port":2}\n', True),
+        (_NestedLastSettings, 'APP_DB__PORT=0\nDB={"port":1}\n', False),
+        (_NestedLastSettings, 'APP_DB__PORT=1\nDB={"port":0}\n', True),
+    ],
+)
+def test_fields_writing_one_input_key_write_in_declaration_order(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    _without_env(monkeypatch, "APP_DB", "APP_DB__PORT", "DB", "DB__PORT")
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, result.type_errors

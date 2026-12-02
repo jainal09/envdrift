@@ -15,7 +15,7 @@ from pydantic import AliasChoices, AliasPath
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
 
-from envdrift.core.env_semantics import _unwrap_annotation
+from envdrift.core.env_semantics import _unwrap_annotation, field_complexity
 
 # Environment variable to signal schema extraction mode
 ENVDRIFT_SCHEMA_EXTRACTION = "ENVDRIFT_SCHEMA_EXTRACTION"
@@ -132,8 +132,14 @@ def _dotenv_fallback_bindings(
     primary_bindings: tuple[str, ...],
     binding_cfg: _EnvBindingConfig,
     all_primary_bindings: Collection[str] = (),
+    claimed_prefixes: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str], ...]:
-    """Extra ``(env_name, input_key)`` pairs ``DotEnvSettingsSource.__call__`` passes through."""
+    """Extra ``(env_name, input_key)`` pairs ``DotEnvSettingsSource.__call__`` passes through.
+
+    A name a complex field reads as a nested input (``APP_DB__PORT`` for ``db``) is used,
+    and passes through as nothing: ``claimed_prefixes`` are those fields' names followed
+    by the nested delimiter.
+    """
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
     if not env_prefix:
@@ -152,7 +158,7 @@ def _dotenv_fallback_bindings(
             key, env_prefix, norm_prefix, extra_allowed, binding_cfg
         ):
             norm_cand = _read_as(cand, cs)
-            if norm_cand not in seen:
+            if norm_cand not in seen and not norm_cand.startswith(claimed_prefixes):
                 seen.add(norm_cand)
                 pairs.append((cand, input_key))
     return tuple(pairs)
@@ -325,6 +331,7 @@ def _extract_field_metadata(
     field_info: FieldInfo,
     binding_cfg: _EnvBindingConfig,
     all_primary_bindings: Collection[str] = (),
+    claimed_prefixes: tuple[str, ...] = (),
 ) -> tuple[FieldMetadata, bool]:
     """Build one field's metadata and report whether it needs constraint validation."""
     is_required = field_info.is_required()
@@ -333,7 +340,7 @@ def _extract_field_metadata(
         field_name, field_info, binding_cfg
     )
     fallback_bindings = _dotenv_fallback_bindings(
-        field_name, field_info, binding_names, binding_cfg, all_primary_bindings
+        field_name, field_info, binding_names, binding_cfg, all_primary_bindings, claimed_prefixes
     )
     nested_names = _nested_binding_names(field_name, field_info, binding_cfg)
     type_metadata = _field_type_metadata(field_info)
@@ -795,16 +802,24 @@ def _extract_fields(
     settings_cls: type[BaseSettings], binding_cfg: _EnvBindingConfig
 ) -> tuple[dict[str, FieldMetadata], bool]:
     """Extract ``FieldMetadata`` for every declared field on ``settings_cls``."""
+    cs = binding_cfg.case_sensitive
+    delimiter = _non_empty_str(_config_value(settings_cls.model_config, "env_nested_delimiter"))
     all_primary_bindings: set[str] = set()
+    claimed: list[str] = []
     for field_name, field_info in settings_cls.model_fields.items():
         _, binding_names, _ = _effective_env_binding(field_name, field_info, binding_cfg)
         for name in binding_names:
-            all_primary_bindings.add(_read_as(name, binding_cfg.case_sensitive))
+            all_primary_bindings.add(_read_as(name, cs))
+        if (
+            delimiter
+            and field_complexity(field_info.annotation, _field_type_metadata(field_info))[0]
+        ):
+            claimed.extend(_read_as(f"{name}{delimiter}", cs) for name in binding_names)
     fields: dict[str, FieldMetadata] = {}
     any_constraints = False
     for field_name, field_info in settings_cls.model_fields.items():
         field_metadata, field_has_constraints = _extract_field_metadata(
-            field_name, field_info, binding_cfg, all_primary_bindings
+            field_name, field_info, binding_cfg, all_primary_bindings, tuple(claimed)
         )
         fields[field_name] = field_metadata
         any_constraints = any_constraints or field_has_constraints

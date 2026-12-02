@@ -479,7 +479,12 @@ def _index_env_variables(
     env_names: set[str] = set()
     env_by_name: dict[str, EnvVar] = {}
     env_groups: dict[str, list[str]] = {}
-    for name, env_var in env_file.variables.items():
+    # In python-dotenv's order: a key keeps the place it first appeared in, bare or not.
+    ordered = sorted(
+        env_file.variables.items(),
+        key=lambda item: env_file.first_lines.get(item[0], item[1].line_number),
+    )
+    for name, env_var in ordered:
         lookup_name = _normalize_env_name(name, case_sensitive)
         env_names.add(lookup_name)
         env_by_name[lookup_name] = env_var  # last-wins, mirroring Pydantic Settings
@@ -768,10 +773,16 @@ def _partition_nested_vars(
     schema: SchemaMetadata,
     state: _NestedConstraintState,
 ) -> tuple[list[EnvVar], list[EnvVar]]:
-    """Split ``nested_vars`` into encrypted and plaintext lists and record their paths."""
+    """Split ``nested_vars`` into encrypted and plaintext lists and record their paths.
+
+    ``nested_vars`` come in the order the app applies them (``_index_env_variables``): a
+    repeated key takes the place of its first line, not its last, so a parent assigned
+    before and after ``DB__OPTIONS__PORT=bad`` comes before it, and the app rejects
+    ``bad``.
+    """
     enc_vars: list[EnvVar] = []
     plain_vars: list[EnvVar] = []
-    for ev in sorted(nested_vars, key=lambda item: item.line_number):
+    for ev in nested_vars:
         rel_path = _encrypted_nested_path(ev.name, prefixes, schema)
         is_enc = _is_ciphertext(ev.value)
         if is_enc:
@@ -866,8 +877,13 @@ def _store_nested_field_value(
     case_sensitive: bool,
     values: dict[str, Any],
     key_owners: dict[str, set[str]],
+    written_later: bool = False,
 ) -> None:
-    """Store resolved nested input, seeding ancestor containers for encrypted leaves (#953)."""
+    """Store resolved nested input, seeding ancestor containers for encrypted leaves (#953).
+
+    Nothing is stored when ``written_later``: a field declared after this one writes the
+    same input key, and the model reads that field's value there (``_key_written_later``).
+    """
     had_parent_input = any(
         field_name in key_owners.get(stale_key, ()) for stale_key in _field_input_keys(field_meta)
     )
@@ -877,6 +893,8 @@ def _store_nested_field_value(
             owners.discard(field_name)
             if not owners:
                 values.pop(stale_key, None)
+    if written_later:
+        return
     if found:
         if has_enc_vars and isinstance(prepared, dict):
             prepared = _seed_encrypted_nested_containers(
@@ -891,6 +909,26 @@ def _store_nested_field_value(
         )
         state.seeded_dict_fields.add(field_name)
         key_owners.setdefault(field_key, set()).add(field_name)
+
+
+def _key_written_later(
+    field_key: str,
+    later_fields: Collection[str],
+    key_owners: Mapping[str, set[str]],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Whether a field declared after this one writes ``field_key`` as well, and so last.
+
+    pydantic-settings writes each field's input under its key in declaration order. With
+    ``db`` holding ``APP_DB__PORT=1`` and a later ``other`` (alias ``db``) holding
+    ``DB={"port":0}``, the model reads ``{"port": 0}`` at ``db``: storing the nested value
+    of ``db`` over it passed a file the app rejects.
+    """
+    if key_owners.get(field_key, set()).intersection(later_fields):
+        return True
+    return any(
+        key == field_key and name in later_fields for name, (key, _) in ciphertext_fields.items()
+    )
 
 
 def _apply_ciphertext_parent_overrides(
@@ -931,7 +969,8 @@ def _collect_nested_constraint_values(
     owners = key_owners if key_owners is not None else {k: set() for k in values}
 
     dotenv_source: _ParsedDotEnvSource | None = None
-    for field_name, field_meta in schema.fields.items():
+    declared = list(schema.fields)
+    for index, (field_name, field_meta) in enumerate(schema.fields.items()):
         if field_name in result.type_errors:
             continue
         nested_vars = _nested_env_vars_for_field(field_meta, env_by_name, schema)
@@ -968,6 +1007,7 @@ def _collect_nested_constraint_values(
                 schema.case_sensitive,
                 values,
                 owners,
+                _key_written_later(field_key, declared[index + 1 :], owners, ciphertext_fields),
             )
 
     return state
