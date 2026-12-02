@@ -703,6 +703,22 @@ class TestSplitAndContinuationAssignments:
         assert "API_KEY" in normalized
         assert "DB_PASSWORD" in normalized
 
+    def test_cli_encrypt_check_sops_colon_warning_names_sops(self, tmp_path, monkeypatch):
+        """The ``KEY: value`` warning says what sops does with the line, not dotenvx."""
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text("OTHER=1\nDB_PASSWORD: hunter2#note\n", encoding="utf-8")
+
+        result = CliRunner().invoke(app, ["encrypt", "--check", "--backend", "sops", str(env_file)])
+        normalized = " ".join(result.output.split())
+
+        assert result.exit_code == 1
+        # sops refuses the whole file ("invalid dotenv input line") and keeps a `#` in a
+        # value, so neither dotenvx's behaviour nor its `#` advice applies.
+        assert "sops rejects" in normalized
+        assert "dotenvx" not in normalized
+        assert "in quotes" not in normalized
+
     @pytest.mark.parametrize(
         ("content", "owner_name", "secret_name"),
         [

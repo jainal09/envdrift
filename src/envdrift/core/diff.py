@@ -49,8 +49,10 @@ def _compare_with_schema(
     """Compare ``value1`` and ``value2`` through ``field_meta``'s Pydantic type.
 
     Returns ``(verdict, typed_coercion_failed)`` where ``verdict`` is ``True``
-    when both coerce to equal values, ``False`` when only one side fails
-    coercion, and ``None`` when comparison should fall back to universal rules.
+    when both coerce to equal values of one type, ``False`` when both coerce but
+    to values of different types (``1`` and ``true`` on ``int | bool``, which
+    Python calls equal) or when only one side fails coercion, and ``None`` when
+    comparison should fall back to universal rules.
     """
     if field_meta is None:
         return None, False

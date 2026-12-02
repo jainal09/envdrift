@@ -88,8 +88,17 @@ def _is_whole_ciphertext(value: str, cut: bool) -> bool:
     return not cut and _PARSER._detect_encryption_status(value)[0] is EncryptionStatus.ENCRYPTED
 
 
-def _colon_warning(name: str, cut: bool) -> str:
-    """How to write the ``KEY: value`` line of ``name`` so that dotenvx encrypts all of it."""
+def _colon_warning(name: str, cut: bool, backend: str = "dotenvx") -> str:
+    """How to write the ``KEY: value`` line of ``name`` so that ``backend`` encrypts all of it.
+
+    sops refuses the whole file on such a line ("invalid dotenv input line") and keeps a
+    ``#`` in a value, so dotenvx's behaviour and its ``#`` advice say nothing about it.
+    """
+    if backend == "sops":
+        return (
+            f"'{name}' is written as `{name}: value`, which sops rejects as an invalid "
+            f"dotenv line, so it encrypts nothing in this file: write it as {name}=value"
+        )
     warning = (
         f"'{name}' is written as `{name}: value`, which dotenvx loads but never "
         f"encrypts: write it as {name}=value"
@@ -476,7 +485,11 @@ class EncryptionDetector:
                 self._flag_plaintext_secret(report, var_name, env_var.value, schema_sensitive)
 
     def add_colon_assignments(
-        self, report: EncryptionReport, text: str, schema: SchemaMetadata | None = None
+        self,
+        report: EncryptionReport,
+        text: str,
+        schema: SchemaMetadata | None = None,
+        backend: str = "dotenvx",
     ) -> None:
         """Count each ``KEY: value`` line of ``text`` that dotenvx loads into ``report`` (#1050).
 
@@ -494,7 +507,7 @@ class EncryptionDetector:
                 report.encrypted_vars.add(name)
                 continue
             report.plaintext_vars.add(name)
-            report.warnings.append(_colon_warning(name, cut))
+            report.warnings.append(_colon_warning(name, cut, backend))
             if self._is_secret(name, value, schema_sensitive):
                 report.plaintext_secrets.add(name)
         # As ``analyze`` decides it, now over every value: a file whose only values are
