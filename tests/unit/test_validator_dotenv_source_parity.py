@@ -8,13 +8,14 @@ write one input key were written in the wrong order.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, TypeVar
+from typing import Annotated, Any, Literal, NamedTuple, TypeVar, Union
 
 import pytest
 from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     Json,
@@ -587,6 +588,44 @@ class _ModelKeySettings(BaseSettings):
     db: dict[_FrozenKey, str] = Field(default_factory=dict, max_length=1)
 
 
+class _UnionKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict)
+
+
+class _UnionKeysMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(default_factory=dict, max_length=1)
+
+
+class _UnionKeysMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | dict[str, str] = Field(min_length=2)
+
+
+class _AbcField(BaseModel):
+    abc: str = ""
+
+
+class _KeysOrModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _AbcField = Field(default_factory=dict)
+
+
+class _KeysOrTextSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | str = Field(default_factory=dict)
+
+
+class _NullableOptions(BaseModel):
+    options: dict[int, str] | None = None
+
+
+class _NullableOptionsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _NullableOptions
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -714,6 +753,20 @@ class _AppCase(NamedTuple):
         _AppCase(_IntKeysSettings, ["DB__ABC={secret}"], "y", False),
         # A key type with a config of its own: its validator once crashed validate.
         _AppCase(_ModelKeySettings, ["DB__X={secret}"], "y", False),
+        # A union reads a key by any of its members: ``abc`` is a ``str`` key, or a field.
+        _AppCase(_UnionKeysSettings, ["DB__ABC={secret}"], "y", True),
+        _AppCase(_KeysOrModelSettings, ["DB__ABC={secret}"], "y", True),
+        _AppCase(_KeysOrTextSettings, ["DB__ABC={secret}"], "y", False),
+        # Its ``str`` keys keep ``"1"`` and ``"+1"`` apart, as the app's smart union reads them.
+        _AppCase(_UnionKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
+        _AppCase(_UnionKeysMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
+        # A parent read as null gets none of its keys; an empty one gets them all.
+        _AppCase(
+            _NullableOptionsSettings, ["DB__OPTIONS=null", "DB__OPTIONS__ABC={secret}"], "y", True
+        ),
+        _AppCase(
+            _NullableOptionsSettings, ["DB__OPTIONS={{}}", "DB__OPTIONS__ABC={secret}"], "y", False
+        ),
     ],
     ids=[
         "legacy",
@@ -756,6 +809,13 @@ class _AppCase(NamedTuple):
         "int-keys-min-two",
         "int-key-rejected",
         "model-key-rejected",
+        "union-str-key",
+        "union-model-key",
+        "union-text-key-rejected",
+        "union-max-over",
+        "union-min-enough",
+        "null-parent-gets-no-key",
+        "empty-parent-gets-key",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -767,42 +827,63 @@ def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
     assert result.valid is case.app_loads, result.type_errors
 
 
-_APP_CASE_ENV = (
-    "DB",
-    "DB__P",
-    "DB__LEGACY",
-    "DB__HOST",
-    "DB__PASSWORD",
-    "DB__C",
-    "DB__PORT",
-    "DB__A",
-    "APP_DB",
-    "APP_DB__PORT",
-    "APP_DB__TYPO",
-    "APP_DB__X",
-    "APP_DB__Y",
-    "DB__",
-    "DB__OPTIONS",
-    "DB__OPTIONS__X",
-    "DB__OPTIONS__TYPO",
-    "DB__OPTIONS__PORT",
-    "DB__OPTIONS__PASSWORD",
-    "DB__OPTIONS__HOST",
-    "DB__OPTIONS__+1",
-    "DB__OPTIONS__2",
-    "DB__ABC",
-    "DB__X",
-    "DB__+1",
-    "DB__2",
-    "DB__TYPO",
-)
+def _no_key_named_boom(key: str) -> str:
+    if key == "boom":
+        raise TypeError("no key may be named boom")
+    return key
+
+
+_BoomCheckedKey = Annotated[str, BeforeValidator(_no_key_named_boom)]
+
+
+class _RaisingKeySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_BoomCheckedKey, str] = Field(default_factory=dict)
+
+
+class _RaisingKeyMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[_BoomCheckedKey, str] = Field(min_length=2)
+
+
+@pytest.mark.parametrize("settings_cls", [_RaisingKeySettings, _RaisingKeyMinSettings])
+def test_key_validator_that_raises_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """A key validator that raises ``TypeError`` fails the file; it once crashed validate.
+
+    The app does not start on the key ``boom``. Validate's probe of the encrypted key's name
+    raised the same ``TypeError`` out of ``Validator.validate`` instead of failing the file.
+    """
+    _without_env(monkeypatch, "DB")
+    lines = "DB__BOOM={secret}\nDB__X={secret}\n"
+    with pytest.raises(TypeError, match="no key may be named boom"):
+        _app_loads(settings_cls, tmp_path, lines.format(secret="y"))
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is False
+    assert "db" in result.type_errors
+
+
+def test_mapping_key_types_reads_each_union_member() -> None:
+    """A union's mappings give their key types; a model, ``Any`` or a validator reads keys too."""
+    from envdrift.core.validator import _mapping_key_types
+
+    assert _mapping_key_types(dict[int, str] | None) == ([int], True)
+    assert _mapping_key_types(dict[int, str] | dict) == ([int, Any], True)
+    assert _mapping_key_types(dict[int, str] | str) == ([int], True)
+    assert _mapping_key_types(dict[int, str] | _AbcField) == ([int], False)
+    assert _mapping_key_types(Union[dict[int, str], Any]) == ([int], False)  # noqa: UP007
+    assert _mapping_key_types(dict[int, str] | _BoomCheckedKey) == ([int], False)
+    assert _mapping_key_types(int) == ([], True)
 
 
 def _app_case_result(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
 ) -> ValidationResult:
     """Check the app's verdict on the decrypted file, and validate the encrypted one."""
-    _without_env(monkeypatch, *_APP_CASE_ENV)
+    _without_env(monkeypatch, "DB", "APP_DB")  # and every nested variable under them
     lines = "\n".join(case.lines) + "\n"
 
     assert (

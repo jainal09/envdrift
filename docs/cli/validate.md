@@ -51,16 +51,20 @@ Type validation mirrors what the real app does at startup:
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
   declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
-  `dict[int, str]`), and a mapping's `max_length` and `min_length` count it as the
-  mapping's key type reads it under its model's config (`"1"` and `"+1"` are one `int` key; with
-  `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model gives
-  under `nested_model_default_partial_update`. A nested input the model never reads is not
-  checked. The field may be set directly to a value that is not a mapping
-  (`DATABASE=null`), or a variable after it may assign its parent whole
-  (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not `env_parse_none_str`, which
-  the source writes only over a missing or empty parent). Or a field declared later writes
-  the same input key: the model then reads that later field's value, so the earlier field's
-  nested input is not checked.
+  `dict[int, str]`; under a union, one that none of its mappings reads, unless a member is
+  a model, which may read it as a field), and a mapping's `max_length` and `min_length`
+  count it as the mapping's key type reads it under its model's config (`"1"` and `"+1"`
+  are one `int` key; with `str_to_lower`, `HOST` and `host` are one key; a union counts by
+  the mapping that keeps the most keys apart, as `dict[str, str]` does in
+  `dict[int, str] | dict[str, str]`), beside the keys a default model gives under
+  `nested_model_default_partial_update`. A key validator that raises fails the file. A
+  nested input the model never reads is not checked. The field, or a parent within it, may
+  be set directly to a value that is not a mapping (`DATABASE=null`,
+  `DATABASE__OPTIONS=null`), which gets none of the keys under it, or a variable after it
+  may assign its parent whole (`DATABASE__OPTIONS={...}` after `DATABASE__OPTIONS__X`; not
+  `env_parse_none_str`, which the source writes only over a missing or empty parent). Or a
+  field declared later writes the same input key: the model then reads that later field's
+  value, so the earlier field's nested input is not checked.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.
@@ -76,10 +80,12 @@ Type validation mirrors what the real app does at startup:
   of its own to the ones it is passed, such as an `EnvSettingsSource`, also gets that
   source's values beside the file's, and one that runs the sources it is passed a second
   time may have built the model from others. When such a class has checks to run,
-  validation fails and says its validators could not judge the file. A field whose type is
-  itself a settings class (a `BaseSettings` subclass, not a `BaseModel`) is built by that
-  class's own `__init__`, which reads the process environment and its own `env_file` too,
-  so the checks on it can follow the shell
+  validation fails and says its validators could not judge the file. One that runs them
+  once and then builds the model from fresh sources is not caught yet, so its checks can
+  follow the shell ([#1146](https://github.com/jainal09/envdrift/issues/1146)). A field
+  whose type is itself a settings class (a `BaseSettings` subclass, not a `BaseModel`) is
+  built by that class's own `__init__`, which reads the process environment and its own
+  `env_file` too, so the checks on it can follow the shell
   ([#1145](https://github.com/jainal09/envdrift/issues/1145)). Declare nested models as
   `BaseModel`s to have them judged on the file alone.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps

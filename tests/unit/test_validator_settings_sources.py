@@ -433,6 +433,46 @@ def test_constructor_that_cannot_take_the_file_alone_fails_closed(
     assert "could not judge this file" in result.type_errors[MODEL_ERROR_KEY]
 
 
+class _PreviewSettings(BaseSettings):
+    mode: str = "dev"
+    token: str = ""
+
+    def __init__(self, **values: Any) -> None:
+        build = values.pop("_build_sources", None)
+        if build is None:
+            super().__init__(**values)
+            return
+        sources, init_kwargs = build
+        preview = type(self)._settings_build_values(tuple(sources), init_kwargs)
+        super().__init__(**preview)  # fresh sources: the process environment too
+
+    @model_validator(mode="after")
+    def _token_in_prod(self) -> _PreviewSettings:
+        if self.mode == "prod" and not self.token:
+            raise ValueError("token is required in prod")
+        return self
+
+
+def test_constructor_that_builds_from_fresh_sources_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A constructor that runs the sources it is given, then builds from fresh ones, fails.
+
+    The fresh build reads the process environment, so an exported ``TOKEN`` passed a file
+    without one (#1146). Only that false pass is expected to fail.
+    """
+    _without_env(monkeypatch, "MODE", "TOKEN")
+    without_token = _validate(_PreviewSettings, "MODE=prod\n")
+    assert without_token.valid is False
+    monkeypatch.setenv("TOKEN", "from-the-shell")
+
+    with_token = _validate(_PreviewSettings, "MODE=prod\n")
+
+    if with_token.valid and not with_token.type_errors:
+        pytest.xfail("a constructor that builds from fresh sources passes the audit (#1146)")
+    assert with_token.valid is False
+
+
 class _NestedDbSettings(BaseSettings):
     port: int = 1
     token: str = ""
@@ -449,20 +489,23 @@ class _HoldsNestedSettings(BaseSettings):
     db: _NestedDbSettings
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="a nested settings class builds itself from the process environment (see #1145)",
-)
 @pytest.mark.parametrize("text", ["DB__PORT=0\n", 'DB={"port":0}\n'])
 def test_nested_settings_class_reads_only_the_file(
     monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
-    """An exported ``TOKEN`` does not decide the verdict on a nested settings class."""
-    _without_env(monkeypatch, "PORT", "TOKEN", "DB", "DB__PORT")
+    """An exported ``TOKEN`` does not decide the verdict on a nested settings class.
+
+    Only the known false pass is expected to fail (#1145): the run without ``TOKEN`` must
+    report the model's own error, and any other verdict with it must be that rejection.
+    """
+    _without_env(monkeypatch, "PORT", "TOKEN", "DB")
     without_token = _validate(_HoldsNestedSettings, text)
+    assert without_token.valid is False
+    assert without_token.type_errors == {"db": "Value error, port 0 needs a token"}
     monkeypatch.setenv("TOKEN", "from-the-shell")
 
     with_token = _validate(_HoldsNestedSettings, text)
 
-    assert without_token.valid is False
-    assert with_token.valid is False
+    if with_token.valid and not with_token.type_errors:
+        pytest.xfail("a nested settings class builds itself from the process environment (#1145)")
+    assert with_token.type_errors == without_token.type_errors

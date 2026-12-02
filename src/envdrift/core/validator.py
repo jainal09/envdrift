@@ -11,9 +11,19 @@ import re
 import sys
 import threading
 from collections.abc import Collection, Generator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from types import UnionType
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Union, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    NoReturn,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    is_typeddict,
+)
 
 import pydantic
 import pydantic_settings
@@ -968,6 +978,9 @@ def _record_encrypted_mapping_key_errors(
     written counts once.
     """
     for at, keys in sorted(_encrypted_keys_by_mapping(state).items()):
+        given = _over_partial_default(schema, state, at[0])
+        if _mapping_at(given, at[1], schema.case_sensitive) is None:
+            continue  # a parent read as null (``DB__OPTIONS=null``) gets none of its keys
         message = _rejected_key_message(schema, at, keys) or _over_max_length_message(
             schema, state, at, keys
         )
@@ -978,18 +991,38 @@ def _record_encrypted_mapping_key_errors(
 def _rejected_key_message(
     schema: SchemaMetadata, at: tuple[str, tuple[str, ...]], keys: set[str]
 ) -> str | None:
-    """Why the mapping ``at`` rejects the name of one of the encrypted ``keys``, if it does."""
+    """Why the mapping ``at`` rejects the name of one of the encrypted ``keys``, if it does.
+
+    The app reads a key by each mapping its field's union holds: ``DB__ABC`` under
+    ``dict[int, str] | dict[str, str]`` is a ``str`` key, so only a key that no member
+    reads is rejected. A member that is no mapping (a model) may read the key as a field.
+    """
     field_name, parent = at
     info, owner = _mapping_field(schema, field_name, parent)
-    key_type = _mapping_key_type(info.annotation) if info is not None else None
-    if key_type in (None, Any):
+    key_types, only_mappings = _mapping_key_types(info.annotation if info is not None else None)
+    if not (key_types and only_mappings):
         return None
-    adapter = _key_adapter(key_type, owner)
+    adapters = [_key_adapter(key_type, owner) for key_type in key_types]
     for key in sorted(keys):
+        where = ".".join((*parent, key))
         try:
-            adapter.validate_python(key)
-        except pydantic.ValidationError as exc:
-            return f"{'.'.join((*parent, key))}: {exc.errors()[0]['msg']}"
+            errors = [_key_error(adapter, key) for adapter in adapters]
+        except Exception as exc:  # a key validator is user code, and may raise anything
+            return (
+                f"{where}: the key's validator raised {type(exc).__name__} and did not "
+                "finish, so it did not check this key"
+            )
+        if all(errors):
+            return f"{where}: {errors[0]}"
+    return None
+
+
+def _key_error(adapter: pydantic.TypeAdapter[Any], key: str) -> str | None:
+    """Why ``adapter`` rejects the key ``key``, if it does."""
+    try:
+        adapter.validate_python(key)
+    except pydantic.ValidationError as exc:
+        return str(exc.errors()[0]["msg"])
     return None
 
 
@@ -1037,7 +1070,7 @@ def _key_count_over_max_length(
     mapping = _mapping_at(given, parent, schema.case_sensitive)
     if max_len is None or mapping is None:
         return None
-    count = len(_validated_keys(info, set(mapping) | keys, owner))
+    count = _key_count(info, set(mapping) | keys, owner)
     return (max_len, count) if count > max_len else None
 
 
@@ -1095,23 +1128,29 @@ def _max_length_of(info: Any | None) -> int | None:
     return next((limit for limit in limits if isinstance(limit, int)), None)
 
 
-def _validated_keys(info: Any, keys: set[str], owner: Any = None) -> set[Any]:
-    """``keys`` as the mapping's key type reads them, under the config of the model it is on.
+def _key_count(info: Any, keys: set[str], owner: Any = None) -> int:
+    """How many keys ``keys`` make in the mapping, as its key type reads them.
 
     ``"1"`` and ``"+1"`` are one ``int``; with ``str_to_lower``, ``HOST`` and ``host`` are
-    one ``str``. A key its type rejects stays as written; the app rejects the key itself.
+    one ``str``. Of a union's mappings, the one that keeps the most keys apart counts: a
+    ``str`` key reads a variable's name as it is, which pydantic's smart union prefers, so
+    ``dict[int, str] | dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys. A mapping
+    that rejects one of the keys does not count; with none left, the keys count as written.
     """
-    key_type = _mapping_key_type(info.annotation)
-    if key_type in (None, Any):
-        return set(keys)
-    adapter = _key_adapter(key_type, owner)
-    validated: set[Any] = set()
+    key_types, _ = _mapping_key_types(info.annotation)
+    readings = (_keys_read_as(_key_adapter(key_type, owner), keys) for key_type in key_types)
+    return max((len(read) for read in readings if read is not None), default=len(keys))
+
+
+def _keys_read_as(adapter: pydantic.TypeAdapter[Any], keys: set[str]) -> set[Any] | None:
+    """``keys`` as ``adapter`` reads them; None if it rejects one (or its validator raises)."""
+    read: set[Any] = set()
     for key in keys:
         try:
-            validated.add(adapter.validate_python(key))
-        except pydantic.ValidationError:
-            validated.add(key)
-    return validated
+            read.add(adapter.validate_python(key))
+        except Exception:  # a key validator is user code: any exception rejects the key
+            return None
+    return read
 
 
 def _key_adapter(key_type: Any, owner: Any) -> pydantic.TypeAdapter[Any]:
@@ -1133,14 +1172,40 @@ def _key_config(owner: Any) -> pydantic.ConfigDict:
     return cast(pydantic.ConfigDict, {k: v for k, v in config.items() if k in known})
 
 
-def _mapping_key_type(annotation: Any) -> Any | None:
-    """The key type of the mapping an annotation holds, through ``Optional``; None if none."""
+def _mapping_key_types(annotation: Any) -> tuple[list[Any], bool]:
+    """The key types of the mappings an annotation may hold, and whether only they read keys.
+
+    Each member of a union is a way the app may read the value. A mapping that names no key
+    type reads any key, as ``Any``; None (``Optional``), a scalar and a list take no
+    mapping, but a model may read its keys as fields.
+    """
     tp, _ = _unwrap_annotation(annotation)
+    key_types: list[Any] = []
+    only_mappings = True
     for member in get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,):
-        inner, _ = _unwrap_annotation(member)
-        if get_origin(inner) in (dict, Mapping) and get_args(inner):
-            return get_args(inner)[0]
-    return None
+        inner, metadata = _unwrap_annotation(member)
+        if get_origin(inner) in (dict, Mapping) or inner in (dict, Mapping):
+            key_types.append(next(iter(get_args(inner)), Any))
+        elif _may_read_keys_as_fields(inner, metadata):
+            only_mappings = False
+    return key_types, only_mappings
+
+
+# The validators a union member may carry, which may turn a mapping into its type.
+_MEMBER_VALIDATORS = (pydantic.BeforeValidator, pydantic.PlainValidator, pydantic.WrapValidator)
+
+
+def _may_read_keys_as_fields(tp: Any, metadata: tuple[Any, ...]) -> bool:
+    """Whether a union member that is no mapping may still take one, as a model takes fields.
+
+    A model, a dataclass, a ``TypedDict`` and ``Any`` may, and so may a member with a
+    validator of its own, which may turn a mapping into its type.
+    """
+    if tp in (Any, object) or any(isinstance(m, _MEMBER_VALIDATORS) for m in metadata):
+        return True
+    return isinstance(tp, type) and (
+        issubclass(tp, pydantic.BaseModel) or is_dataclass(tp) or is_typeddict(tp)
+    )
 
 
 def _mapping_at(
@@ -2238,7 +2303,7 @@ def _encrypted_children_cover_too_short(
 ) -> bool:
     """Whether omitted encrypted child keys can satisfy a mapping's ``too_short`` check.
 
-    The mapping's keys count as its key type reads them (``_validated_keys``): the source
+    The mapping's keys count as its key type reads them (``_key_count``): the source
     merges a child read from a variable (``host`` under the case-insensitive default)
     beside a JSON key ``HOST`` as two keys, but ``"1"`` and ``"+1"`` are one ``int``.
     """
@@ -2251,7 +2316,7 @@ def _encrypted_children_cover_too_short(
     info, owner = _mapping_field(schema, field_name, norm_tail) if schema else (None, None)
     if info is None:  # a mapping the schema does not reach (in a list): its keys as written
         return actual_len + len(encrypted - existing) >= min_len
-    return len(_validated_keys(info, existing | encrypted, owner)) >= min_len
+    return _key_count(info, existing | encrypted, owner) >= min_len
 
 
 def _too_short_mapping(err: Mapping[str, Any]) -> tuple[Mapping[Any, Any], int, int] | None:
