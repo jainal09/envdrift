@@ -304,9 +304,11 @@ def test_renovate_pr_body_copy_matches_automerge_reality() -> None:
 _SECRET_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.DOTALL)
 
 # A compose interpolation of the caller's environment: ``$VAR`` or ``${VAR...}``.
-# ``$$`` is compose's escaped, literal dollar sign.
+# ``$$`` is compose's escaped, literal dollar sign. The operator text stops at a
+# nested ``$``, so every interpolation is matched on its own, nested ones
+# included: ``${A:-${B:?...}}`` yields A and B.
 _INTERPOLATION = re.compile(
-    r"(?<!\$)\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>[^}]*)\}|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
+    r"(?<!\$)\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>[^}$]*)|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
 )
 # The only interpolation the stack may use: a non-empty default, ``${VAR:-value}``
 # or ``${VAR-value}``, which starts the stack identically when VAR is unset.
@@ -342,12 +344,23 @@ def _secret_references(node: object, path: str) -> list[str]:
     ]
 
 
+def _has_safe_default(value: str, match: re.Match[str]) -> bool:
+    """Whether an interpolation falls back to a non-empty default when unset.
+
+    The default may itself be an interpolation (``${A:-${B:?...}}``); that nested
+    read is matched, and judged, on its own.
+    """
+    op = match.group("op") or ""
+    nested_default = op in (":-", "-") and value.startswith("$", match.end())
+    return nested_default or bool(_SAFE_DEFAULT.fullmatch(op))
+
+
 def _interpolated_names(value: str) -> list[str]:
     """Variables a compose string reads from the caller's environment with no default."""
     return [
         match.group("braced") or match.group("bare")
         for match in _INTERPOLATION.finditer(value)
-        if not _SAFE_DEFAULT.fullmatch(match.group("op") or "")
+        if not _has_safe_default(value, match)
     ]
 
 
@@ -437,6 +450,8 @@ def test_caller_environment_matcher_actually_matches() -> None:
                     "REQUIRED=${TOKEN_C:?set it}",
                     "EMPTY_DEFAULT=${TOKEN_D:-}",
                     "TOKEN_E",
+                    "NESTED=${PORT:-${TOKEN_G:?set TOKEN_G}}",
+                    "CHAINED=${FIRST:-${SECOND:-${TOKEN_H}}}",
                     "DEFAULTED=${PORT:-4566}",
                     "ESCAPED=$$NOT_A_VARIABLE",
                     "PLAIN=value",
@@ -457,11 +472,13 @@ def test_caller_environment_matcher_actually_matches() -> None:
         "TOKEN_C",
         "TOKEN_D",
         "TOKEN_E",
+        "TOKEN_G",
+        "TOKEN_H",
         "env_file",
         "passed through",
     ):
         assert name in reads, f"{name} not caught: {reads!r}"
-    for name in ("PORT", "NOT_A_VARIABLE", "value", "SET"):
+    for name in ("PORT", "FIRST", "SECOND", "NOT_A_VARIABLE", "value", "SET"):
         assert name not in reads, f"{name} wrongly flagged: {reads!r}"
 
 
