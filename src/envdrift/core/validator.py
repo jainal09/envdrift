@@ -47,7 +47,7 @@ from envdrift.core.parser import (
     EnvVar,
     strip_backtick_quotes,
 )
-from envdrift.core.schema import FieldMetadata, SchemaMetadata
+from envdrift.core.schema import FieldMetadata, SchemaMetadata, _has_pre_type_model_validator
 
 SettingsError: type[Exception] = getattr(
     pydantic_settings,
@@ -993,17 +993,19 @@ def _rejected_key_message(
 ) -> str | None:
     """Why the mapping ``at`` rejects the name of one of the encrypted ``keys``, if it does.
 
-    The app reads a key by each mapping its field's union holds: ``DB__ABC`` under
-    ``dict[int, str] | dict[str, str]`` is a ``str`` key, so only a key that no member
-    reads is rejected. A member that is no mapping (a model) may read the key as a field.
+    The app reads a key by each member of its field's union: ``DB__ABC`` under
+    ``dict[int, str] | dict[str, str]`` is a ``str`` key, and a model member takes it as a
+    field, or as an extra unless it forbids them. Only a key no member takes is rejected.
     """
     field_name, parent = at
     info, owner = _mapping_field(schema, field_name, parent)
-    key_types, only_mappings = _mapping_key_types(info.annotation if info is not None else None)
-    if not (key_types and only_mappings):
+    readers = _key_readers(info.annotation if info is not None else None)
+    if readers.unknown or not readers.key_types:
         return None
-    adapters = [_key_adapter(key_type, owner) for key_type in key_types]
+    adapters = [_key_adapter(key_type, owner) for key_type in readers.key_types]
     for key in sorted(keys):
+        if any(_model_takes_key(model, key, schema.case_sensitive) for model in readers.models):
+            continue
         where = ".".join((*parent, key))
         try:
             errors = [_key_error(adapter, key) for adapter in adapters]
@@ -1137,7 +1139,7 @@ def _key_count(info: Any, keys: set[str], owner: Any = None) -> int:
     ``dict[int, str] | dict[str, str]`` keeps ``"1"`` and ``"+1"`` as two keys. A mapping
     that rejects one of the keys does not count; with none left, the keys count as written.
     """
-    key_types, _ = _mapping_key_types(info.annotation)
+    key_types = _key_readers(info.annotation).key_types
     readings = (_keys_read_as(_key_adapter(key_type, owner), keys) for key_type in key_types)
     return max((len(read) for read in readings if read is not None), default=len(keys))
 
@@ -1172,40 +1174,63 @@ def _key_config(owner: Any) -> pydantic.ConfigDict:
     return cast(pydantic.ConfigDict, {k: v for k, v in config.items() if k in known})
 
 
-def _mapping_key_types(annotation: Any) -> tuple[list[Any], bool]:
-    """The key types of the mappings an annotation may hold, and whether only they read keys.
+class _KeyReaders(NamedTuple):
+    """How the members of a field's union read a nested key."""
 
-    Each member of a union is a way the app may read the value. A mapping that names no key
-    type reads any key, as ``Any``; None (``Optional``), a scalar and a list take no
-    mapping, but a model may read its keys as fields.
+    key_types: list[Any]  # each mapping's key type; ``Any`` for one that names none
+    models: list[type[pydantic.BaseModel]]  # each model, which takes a key as a field
+    unknown: bool  # a member that may take a mapping in a way not judged here
+
+
+def _key_readers(annotation: Any) -> _KeyReaders:
+    """How each member of an annotation's union may read a nested key.
+
+    Each member is a way the app may read the value. None (``Optional``), a scalar and a
+    list take no mapping, and a model takes its keys as fields (``_model_takes_key``).
     """
     tp, _ = _unwrap_annotation(annotation)
     key_types: list[Any] = []
-    only_mappings = True
+    models: list[type[pydantic.BaseModel]] = []
+    unknown = False
     for member in get_args(tp) if get_origin(tp) in (Union, UnionType) else (tp,):
         inner, metadata = _unwrap_annotation(member)
         if get_origin(inner) in (dict, Mapping) or inner in (dict, Mapping):
             key_types.append(next(iter(get_args(inner)), Any))
-        elif _may_read_keys_as_fields(inner, metadata):
-            only_mappings = False
-    return key_types, only_mappings
+        elif _takes_mapping_unjudged(inner, metadata):
+            unknown = True
+        elif isinstance(inner, type) and issubclass(inner, pydantic.BaseModel):
+            models.append(inner)
+    return _KeyReaders(key_types, models, unknown)
 
 
 # The validators a union member may carry, which may turn a mapping into its type.
 _MEMBER_VALIDATORS = (pydantic.BeforeValidator, pydantic.PlainValidator, pydantic.WrapValidator)
 
 
-def _may_read_keys_as_fields(tp: Any, metadata: tuple[Any, ...]) -> bool:
-    """Whether a union member that is no mapping may still take one, as a model takes fields.
+def _takes_mapping_unjudged(tp: Any, metadata: tuple[Any, ...]) -> bool:
+    """Whether a union member may take a mapping in a way validate does not judge.
 
-    A model, a dataclass, a ``TypedDict`` and ``Any`` may, and so may a member with a
-    validator of its own, which may turn a mapping into its type.
+    ``Any``, a dataclass and a ``TypedDict`` may, as may a member with a validator of its own
+    or a model with a ``mode="before"`` or ``"wrap"`` validator, which reads the raw input.
     """
     if tp in (Any, object) or any(isinstance(m, _MEMBER_VALIDATORS) for m in metadata):
         return True
-    return isinstance(tp, type) and (
-        issubclass(tp, pydantic.BaseModel) or is_dataclass(tp) or is_typeddict(tp)
-    )
+    if not isinstance(tp, type):
+        return False
+    if issubclass(tp, pydantic.BaseModel):
+        return _has_pre_type_model_validator(tp)
+    return is_dataclass(tp) or is_typeddict(tp)
+
+
+def _model_takes_key(model: type[pydantic.BaseModel], key: str, case_sensitive: bool) -> bool:
+    """Whether ``model`` takes the nested key ``key``: as a field, or as an extra it allows.
+
+    With ``extra="forbid"``, ``DB__ABC`` under ``dict[int, str] | Db`` is rejected by both
+    members unless ``Db`` declares ``abc``.
+    """
+    if model.model_config.get("extra") != "forbid":
+        return True
+    return _model_field_for_key(model, key, case_sensitive) is not None
 
 
 def _mapping_at(

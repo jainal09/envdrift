@@ -7,6 +7,7 @@ write one input key were written in the wrong order.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, TypeVar, Union
 
@@ -617,6 +618,11 @@ class _KeysOrTextSettings(BaseSettings):
     db: dict[int, str] | str = Field(default_factory=dict)
 
 
+class _KeysOrStrictModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] | _StrictY = Field(default_factory=dict)
+
+
 class _NullableOptions(BaseModel):
     options: dict[int, str] | None = None
 
@@ -757,6 +763,9 @@ class _AppCase(NamedTuple):
         _AppCase(_UnionKeysSettings, ["DB__ABC={secret}"], "y", True),
         _AppCase(_KeysOrModelSettings, ["DB__ABC={secret}"], "y", True),
         _AppCase(_KeysOrTextSettings, ["DB__ABC={secret}"], "y", False),
+        # A model that forbids extras takes only a key it declares.
+        _AppCase(_KeysOrStrictModelSettings, ["DB__ABC={secret}"], "y", False),
+        _AppCase(_KeysOrStrictModelSettings, ["DB__Y={secret}"], "y", True),
         # Its ``str`` keys keep ``"1"`` and ``"+1"`` apart, as the app's smart union reads them.
         _AppCase(_UnionKeysMaxSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", False),
         _AppCase(_UnionKeysMinSettings, ["DB__1={secret}", "DB__+1={secret}"], "y", True),
@@ -812,6 +821,8 @@ class _AppCase(NamedTuple):
         "union-str-key",
         "union-model-key",
         "union-text-key-rejected",
+        "union-strict-model-key-rejected",
+        "union-strict-model-field",
         "union-max-over",
         "union-min-enough",
         "null-parent-gets-no-key",
@@ -866,17 +877,37 @@ def test_key_validator_that_raises_fails_the_file(
     assert "db" in result.type_errors
 
 
-def test_mapping_key_types_reads_each_union_member() -> None:
-    """A union's mappings give their key types; a model, ``Any`` or a validator reads keys too."""
-    from envdrift.core.validator import _mapping_key_types
+@dataclass
+class _PlainRecord:
+    abc: str = ""
 
-    assert _mapping_key_types(dict[int, str] | None) == ([int], True)
-    assert _mapping_key_types(dict[int, str] | dict) == ([int, Any], True)
-    assert _mapping_key_types(dict[int, str] | str) == ([int], True)
-    assert _mapping_key_types(dict[int, str] | _AbcField) == ([int], False)
-    assert _mapping_key_types(Union[dict[int, str], Any]) == ([int], False)  # noqa: UP007
-    assert _mapping_key_types(dict[int, str] | _BoomCheckedKey) == ([int], False)
-    assert _mapping_key_types(int) == ([], True)
+
+class _RawInputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _keep_known(cls, data: Any) -> Any:
+        return data
+
+
+def test_key_readers_reads_each_union_member() -> None:
+    """A union's mappings give their key types and its models take keys as fields.
+
+    A member whose reading validate does not judge (``Any``, a validator of its own, a
+    dataclass, a model that reads its raw input) leaves every key unjudged.
+    """
+    from envdrift.core.validator import _key_readers
+
+    assert _key_readers(dict[int, str] | None) == ([int], [], False)
+    assert _key_readers(dict[int, str] | dict) == ([int, Any], [], False)
+    assert _key_readers(dict[int, str] | str) == ([int], [], False)
+    assert _key_readers(dict[int, str] | _AbcField) == ([int], [_AbcField], False)
+    assert _key_readers(Union[dict[int, str], Any]) == ([int], [], True)  # noqa: UP007
+    assert _key_readers(dict[int, str] | _BoomCheckedKey) == ([int], [], True)
+    assert _key_readers(dict[int, str] | _PlainRecord) == ([int], [], True)
+    assert _key_readers(dict[int, str] | _RawInputModel) == ([int], [], True)
+    assert _key_readers(int) == ([], [], False)
 
 
 def test_an_exported_nested_variable_does_not_decide_an_app_control(

@@ -453,24 +453,42 @@ class _PreviewSettings(BaseSettings):
         return self
 
 
-def test_constructor_that_builds_from_fresh_sources_fails_closed(
+def test_constructor_that_builds_from_fresh_sources_fails_without_a_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A constructor that runs the sources it is given, then builds from fresh ones, fails.
 
-    The fresh build reads the process environment, so an exported ``TOKEN`` passed a file
-    without one (#1146). Only that false pass is expected to fail.
+    Without ``TOKEN`` in the shell, the model's own check rejects the file either way.
     """
     _without_env(monkeypatch, "MODE", "TOKEN")
-    without_token = _validate(_PreviewSettings, "MODE=prod\n")
-    assert without_token.valid is False
+
+    result = _validate(_PreviewSettings, "MODE=prod\n")
+
+    assert result.valid is False
+    assert set(result.type_errors) == {MODEL_ERROR_KEY}
+
+
+@pytest.mark.xfail(
+    strict=False,
+    raises=AssertionError,
+    reason="a constructor that builds from fresh sources passes the audit (see #1146)",
+)
+def test_constructor_that_builds_from_fresh_sources_ignores_an_exported_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exported ``TOKEN`` does not pass a file without one through a fresh build.
+
+    The fresh build reads the process environment (#1146). Only that false pass fails an
+    assertion; any other verdict, or an exception, fails the test outright.
+    """
+    _without_env(monkeypatch, "MODE", "TOKEN")
     monkeypatch.setenv("TOKEN", "from-the-shell")
 
-    with_token = _validate(_PreviewSettings, "MODE=prod\n")
+    result = _validate(_PreviewSettings, "MODE=prod\n")
 
-    if with_token.valid and not with_token.type_errors:
-        pytest.xfail("a constructor that builds from fresh sources passes the audit (#1146)")
-    assert with_token.valid is False
+    if set(result.type_errors) - {MODEL_ERROR_KEY}:
+        pytest.fail(f"an unexpected verdict, not #1146: {result.type_errors}")
+    assert result.valid is False
 
 
 class _NestedDbSettings(BaseSettings):
@@ -489,23 +507,41 @@ class _HoldsNestedSettings(BaseSettings):
     db: _NestedDbSettings
 
 
+_NEEDS_TOKEN = {"db": "Value error, port 0 needs a token"}
+
+
 @pytest.mark.parametrize("text", ["DB__PORT=0\n", 'DB={"port":0}\n'])
-def test_nested_settings_class_reads_only_the_file(
+def test_nested_settings_class_fails_without_a_token(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """Without ``TOKEN`` in the shell, the nested settings class's own check rejects the file."""
+    _without_env(monkeypatch, "PORT", "TOKEN", "DB")
+
+    result = _validate(_HoldsNestedSettings, text)
+
+    assert result.valid is False
+    assert result.type_errors == _NEEDS_TOKEN
+
+
+@pytest.mark.xfail(
+    strict=False,
+    raises=AssertionError,
+    reason="a nested settings class builds itself from the process environment (see #1145)",
+)
+@pytest.mark.parametrize("text", ["DB__PORT=0\n", 'DB={"port":0}\n'])
+def test_nested_settings_class_ignores_an_exported_token(
     monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
     """An exported ``TOKEN`` does not decide the verdict on a nested settings class.
 
-    Only the known false pass is expected to fail (#1145): the run without ``TOKEN`` must
-    report the model's own error, and any other verdict with it must be that rejection.
+    Only the known false pass (#1145) fails an assertion; any other verdict, or an
+    exception, fails the test outright.
     """
     _without_env(monkeypatch, "PORT", "TOKEN", "DB")
-    without_token = _validate(_HoldsNestedSettings, text)
-    assert without_token.valid is False
-    assert without_token.type_errors == {"db": "Value error, port 0 needs a token"}
     monkeypatch.setenv("TOKEN", "from-the-shell")
 
-    with_token = _validate(_HoldsNestedSettings, text)
+    result = _validate(_HoldsNestedSettings, text)
 
-    if with_token.valid and not with_token.type_errors:
-        pytest.xfail("a nested settings class builds itself from the process environment (#1145)")
-    assert with_token.type_errors == without_token.type_errors
+    if result.type_errors and result.type_errors != _NEEDS_TOKEN:
+        pytest.fail(f"an unexpected verdict, not #1145: {result.type_errors}")
+    assert result.type_errors == _NEEDS_TOKEN

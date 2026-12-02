@@ -51,9 +51,9 @@ Type validation mirrors what the real app does at startup:
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
   declare, a mapping rejects one its key type cannot read (`DATABASE__ABC` under a
-  `dict[int, str]`; under a union, one that none of its mappings reads, unless a member is
-  a model, which may read it as a field), and a mapping's `max_length` and `min_length`
-  count it as the mapping's key type reads it under its model's config (`"1"` and `"+1"`
+  `dict[int, str]`; under a union, one that none of its members takes, where a model takes
+  a key it declares, or any key unless it forbids extras), and a mapping's `max_length` and
+  `min_length` count it as the mapping's key type reads it under its model's config (`"1"` and `"+1"`
   are one `int` key; with `str_to_lower`, `HOST` and `host` are one key; a union counts by
   the mapping that keeps the most keys apart, as `dict[str, str]` does in
   `dict[int, str] | dict[str, str]`), beside the keys a default model gives under
