@@ -656,9 +656,12 @@ class TestStandInTypeChecks:
                 return self
 
         _without_env(monkeypatch, "API_KEY", "PORT")
-        # The decrypted file: the probe sees a str, so the check runs and rejects PORT=0.
+        # The decrypted file: the probe sees a str, so the check runs and the app rejects
+        # PORT=0, and so does validate.
         control = tmp_path / ".env.decrypted"
         control.write_text("API_KEY=decrypted-key\nPORT=0\n")
+        with pytest.raises(ValidationError, match="PORT must be positive"):
+            Settings(_env_file=str(control))
         control_result = _validate(control, Settings)
         assert "PORT must be positive" in control_result.type_errors[MODEL_ERROR_KEY]
 

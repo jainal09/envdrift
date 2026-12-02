@@ -50,10 +50,12 @@ Type validation mirrors what the real app does at startup:
   required nested models without flagging the exploded names as extra variables and
   validating nested field types and constraints. An encrypted nested key still counts as a
   key, whatever it holds: a nested model with `extra="forbid"` rejects one it does not
-  declare, and a mapping's `max_length` counts it. A nested input the model never reads is
-  not checked: the field is set directly to a value that is not a mapping
-  (`DATABASE=null`), or a field declared later writes the same input key, and its value is
-  the one the model reads.
+  declare, and a mapping's `max_length` counts it as the mapping's key type reads it (`"1"`
+  and `"+1"` are one `int` key). A nested input the model never reads is not checked. The
+  field may be set directly to a value that is not a mapping (`DATABASE=null`), or a
+  variable after it may assign its parent whole (`DATABASE__OPTIONS={...}` after
+  `DATABASE__OPTIONS__X`). Or a field declared later writes the same input key: the model
+  then reads that later field's value, so the earlier field's nested input is not checked.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.

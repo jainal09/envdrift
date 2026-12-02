@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 from pydantic import AliasChoices, BaseModel, Field, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
@@ -305,6 +305,17 @@ class _RequiredArgInitSettings(BaseSettings):
         super().__init__(port=port, **kwargs)
 
 
+class _AddedSourceSettings(_FixedInitProdSettings):
+    """Reads the file's source, and the process environment it appends to the sources."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        build = kwargs.get("_build_sources")
+        if build is not None:
+            sources, init_kwargs = build
+            kwargs["_build_sources"] = ((*sources, EnvSettingsSource(type(self))), init_kwargs)
+        BaseSettings.__init__(self, **kwargs)
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "text"),
     [
@@ -317,6 +328,8 @@ class _RequiredArgInitSettings(BaseSettings):
         # It takes **kwargs but needs port as an argument, so it raised TypeError before any
         # check ran: validate passed PORT=0 with only a warning.
         (_RequiredArgInitSettings, "PORT=0\n"),
+        # It reads the file's source, and the process environment, whose TOKEN passed it.
+        (_AddedSourceSettings, "MODE=prod\n"),
     ],
 )
 def test_constructor_that_cannot_take_the_file_alone_fails_closed(

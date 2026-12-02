@@ -44,8 +44,10 @@ def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> b
 
 
 def _validate(settings_cls: type[BaseSettings], text: str) -> ValidationResult:
+    """Validate ``text`` parsed as ``envdrift validate`` parses a file: keys like ``DB__+1`` too."""
     schema = SchemaLoader().extract_metadata(settings_cls)
-    return Validator().validate(EnvParser().parse_string(text), schema, check_encryption=False)
+    env = EnvParser().parse_string(text, lenient=True)
+    return Validator().validate(env, schema, check_encryption=False)
 
 
 class _NestedFallbackSettings(BaseSettings):
@@ -480,6 +482,62 @@ class _AliasFirstSettings(BaseSettings):
     db: dict[str, str] = Field(default_factory=dict)
 
 
+class _ByAliasOnlyDb(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, validate_by_name=False)
+    port: int = Field(alias="p")
+
+
+class _ByAliasOnlySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", case_sensitive=True)
+    db: _ByAliasOnlyDb
+
+
+class _OptionsMax(BaseModel):
+    options: dict[str, str] = Field(max_length=1)
+
+
+class _OptionsMaxSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OptionsMax
+
+
+class _OptionsMin(BaseModel):
+    options: dict[str, str] = Field(min_length=2)
+
+
+class _OptionsMinSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OptionsMin
+
+
+class _StrictY(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    y: str = ""
+
+
+class _StrictOptions(BaseModel):
+    options: _StrictY
+
+
+class _StrictOptionsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictOptions
+
+
+class _IntKeysSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[int, str] = Field(max_length=1)
+
+
+class _NilCheckedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", env_parse_none_str="NIL")
+    db: _StrictDb | None = None
+
+    @model_validator(mode="after")
+    def _checked(self) -> _NilCheckedSettings:
+        return self
+
+
 class _AppCase(NamedTuple):
     settings_cls: type[BaseSettings]
     lines: list[str]
@@ -532,6 +590,54 @@ class _AppCase(NamedTuple):
         # ``DB__PORT`` of ``other`` never reaches it, and once hid the missing ``port``.
         _AppCase(_AliasFirstSettings, ["DB__PORT={secret}", "APP_DB={{}}"], "5433", False),
         _AppCase(_AliasFirstSettings, ["DB__PORT={secret}"], "5433", True),
+        # ``DB__`` is the empty key under ``db``, which the strict model does not declare.
+        _AppCase(_StrictNestedSettings, ["DB__PORT=1", "DB__={secret}"], "5", False),
+        # An explicit ``validate_by_name=False`` wins over ``populate_by_name=True``.
+        _AppCase(_ByAliasOnlySettings, ["db__p=1", "db__port={secret}"], "2", False),
+        _AppCase(_ByAliasOnlySettings, ["db__p={secret}"], "2", True),
+        # A parent assigned after an encrypted child replaces it; one assigned before keeps it.
+        _AppCase(
+            _OptionsMaxSettings,
+            ["DB__OPTIONS__X={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _OptionsMaxSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__X={secret}"],
+            "x",
+            False,
+        ),
+        _AppCase(
+            _OptionsMinSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__X={secret}"],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _OptionsMinSettings,
+            ["DB__OPTIONS__X={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            False,
+        ),
+        _AppCase(
+            _StrictOptionsSettings,
+            ["DB__OPTIONS__TYPO={secret}", 'DB__OPTIONS={{"y":"v"}}'],
+            "x",
+            True,
+        ),
+        _AppCase(
+            _StrictOptionsSettings,
+            ['DB__OPTIONS={{"y":"v"}}', "DB__OPTIONS__TYPO={secret}"],
+            "x",
+            False,
+        ),
+        # The model reads ``"1"`` and ``"+1"`` as one ``int`` key, and ``"2"`` as a second.
+        _AppCase(_IntKeysSettings, ['DB={{"1":"x"}}', "DB__+1={secret}"], "y", True),
+        _AppCase(_IntKeysSettings, ['DB={{"1":"x"}}', "DB__2={secret}"], "y", False),
+        # ``DB=NIL`` takes no nested input, so nothing encrypted stops the model's checks.
+        _AppCase(_NilCheckedSettings, ["DB=NIL", "DB__TYPO={secret}"], "5", True),
+        _AppCase(_NilCheckedSettings, ["DB__PORT=1", "DB__TYPO={secret}"], "5", False),
     ],
     ids=[
         "legacy",
@@ -549,6 +655,19 @@ class _AppCase(NamedTuple):
         "max-written-over",
         "port-hidden",
         "port-read",
+        "empty-key",
+        "by-alias-only",
+        "by-alias-only-p",
+        "max-replaced",
+        "max-kept",
+        "min-kept",
+        "min-replaced",
+        "typo-replaced",
+        "typo-kept",
+        "int-keys-one",
+        "int-keys-two",
+        "nil-checks-run",
+        "nil-checks-blocked",
     ],
 )
 def test_encrypted_nested_keys_are_counted_as_the_app_counts_them(
@@ -574,6 +693,13 @@ _APP_CASE_ENV = (
     "APP_DB__TYPO",
     "APP_DB__X",
     "APP_DB__Y",
+    "DB__",
+    "DB__OPTIONS",
+    "DB__OPTIONS__X",
+    "DB__OPTIONS__TYPO",
+    "DB__+1",
+    "DB__2",
+    "DB__TYPO",
 )
 
 
@@ -603,24 +729,37 @@ class _NamedFirstMinSettings(BaseSettings):
 
 
 @pytest.mark.parametrize(
-    "case",
+    ("case", "known_error"),
     [
-        _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
-        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
+        (
+            _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
+            "port: Field required",
+        ),
+        (
+            _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
+            "Dictionary should have at least 2 items after validation, not 1",
+        ),
+        # ``other`` reads the ``db`` the later ``db`` writes, encrypted ``port`` and all.
+        (
+            _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
+            "port: Field required",
+        ),
     ],
-    ids=["required", "min-length"],
+    ids=["required", "min-length", "earlier-reader"],
 )
 def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase, known_error: str
 ) -> None:
-    """The model reports ``db``'s error at the key ``other`` reads by alias too (#1143).
+    """An error at the key ``db`` that both fields read is judged against ``other``'s inputs.
 
-    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate puts it on ``other``.
+    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate checks the error against
+    ``other``, which reads the same key by alias (#1143).
     """
     result = _app_case_result(monkeypatch, tmp_path, case)
 
-    if not result.valid and set(result.type_errors) == {"other"}:
-        pytest.xfail("an error in db's value is put on other, by its alias (#1143)")
+    clean = not (result.missing_required or result.extra_vars)
+    if clean and result.type_errors == {"other": known_error}:
+        pytest.xfail("an error at db is judged against other's inputs, by its alias (#1143)")
     assert result.valid is case.app_loads, result.type_errors
 
 
