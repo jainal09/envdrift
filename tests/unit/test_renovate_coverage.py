@@ -754,7 +754,7 @@ def test_integration_spec_image_pins_are_renovate_visible() -> None:
     spec = (_REPO_ROOT / "docs" / "specs" / "integration-tests-spec.md").read_text(encoding="utf-8")
     compose = (_REPO_ROOT / "tests" / "docker-compose.test.yml").read_text(encoding="utf-8")
 
-    for image in ("localstack/localstack", "hashicorp/vault", "nagyesta/lowkey-vault"):
+    for image in ("motoserver/moto", "hashicorp/vault", "nagyesta/lowkey-vault"):
         pattern = rf"image:\s*{re.escape(image)}:([^\s#]+)"
         spec_pin = re.search(pattern, spec)
         compose_pin = re.search(pattern, compose)
@@ -781,6 +781,6 @@ def test_integration_spec_image_pins_are_renovate_visible() -> None:
                 "- Renovate would report up-to-date forever (the Infisical mode)"
             )
             seen.update(m.group("depName") for m in found)
-    assert seen == {"localstack/localstack", "hashicorp/vault", "nagyesta/lowkey-vault"}, (
+    assert seen == {"motoserver/moto", "hashicorp/vault", "nagyesta/lowkey-vault"}, (
         f"the spec manager no longer covers every stack image (matched: {sorted(seen)})"
     )

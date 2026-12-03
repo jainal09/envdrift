@@ -35,7 +35,7 @@ These are the conventions we actually enforce — follow them on every change.
 ## Testing
 
 - **Real tests, not mocks of the behavior under test.** Integration tests drive
-  real backends: the container stack (LocalStack `:4566` / HashiCorp Vault `:8200`
+  real backends: the container stack (moto `:4566` / HashiCorp Vault `:8200`
   / Lowkey-Vault `:8443` via `tests/docker-compose.test.yml`), real binaries
   (`dotenvx`, `sops`, the secret scanners), or the real `envdrift` CLI as a
   subprocess. `unittest.mock`/`monkeypatch` is fine for env vars / cwd, not for

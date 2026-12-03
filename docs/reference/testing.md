@@ -22,17 +22,18 @@ make test-integration
 
 ### Integration Tests with Docker
 
-Some integration tests require Docker containers (LocalStack, HashiCorp Vault, Azure emulator):
+Some integration tests require Docker containers (moto for AWS, HashiCorp Vault, Azure emulator):
 
 ```bash
-# Start test containers
-docker-compose -f tests/docker-compose.test.yml up -d
+# Start test containers (waits until healthy; --remove-orphans clears containers of services
+# the compose file no longer defines, such as a pre-moto `localstack` holding port 4566)
+make test-integration-up
 
 # Run integration tests
 uv run pytest tests/integration/ -v
 
-# Stop containers when done
-docker-compose -f tests/docker-compose.test.yml down
+# Stop containers when done (removes their volumes and any orphans too)
+make test-integration-down
 ```
 
 ## Test Categories
@@ -72,7 +73,7 @@ Tests that exercise real components, potentially with external services.
 
 | File | Provider | Tests |
 |------|----------|-------|
-| `test_aws_integration.py` | AWS Secrets Manager (LocalStack) | Sync, push, list, error handling |
+| `test_aws_integration.py` | AWS Secrets Manager (moto server) | Sync, push, list, error handling |
 | `test_hashicorp_integration.py` | HashiCorp Vault | KV v2 operations, token auth |
 | `test_azure_integration.py` | Azure Key Vault (Lowkey Vault) | Secret operations |
 
@@ -114,7 +115,7 @@ Available markers:
 | Marker | Description |
 |--------|-------------|
 | `integration` | Requires external tools (dotenvx, sops) |
-| `aws` | Requires LocalStack container |
+| `aws` | Requires the moto server container |
 | `vault` | Requires HashiCorp Vault container |
 | `azure` | Requires Lowkey Vault container |
 | `gcp` | Requires GCP credentials (skipped by default) |
@@ -155,7 +156,7 @@ Runs on every PR:
 Runs on every PR with full Docker support:
 
 - Python 3.11, 3.12, 3.13, 3.14 matrix
-- Service containers: LocalStack, HashiCorp Vault, Lowkey Vault
+- Service containers: moto server, HashiCorp Vault, Lowkey Vault (no repository secrets, so fork PRs run them too)
 - Full integration test suite
 - Coverage reporting to Codecov
 
@@ -205,11 +206,11 @@ class TestMyFeature:
     @pytest.mark.aws
     def test_with_aws(
         self,
-        localstack_endpoint: str,
+        aws_endpoint: str,
         aws_test_env: dict[str, str],
     ) -> None:
-        """Test requiring AWS (LocalStack)."""
-        # Skips automatically if LocalStack not available
+        """Test requiring AWS (moto server)."""
+        # Skips automatically if the moto server is not available
         pass
 ```
 
@@ -220,7 +221,7 @@ class TestMyFeature:
 | `work_dir` | function | Clean temporary directory |
 | `git_repo` | function | Initialized git repository |
 | `integration_pythonpath` | session | PYTHONPATH for imports |
-| `localstack_endpoint` | session | LocalStack URL (skips if unavailable) |
+| `aws_endpoint` | session | moto server URL (skips if unavailable) |
 | `aws_test_env` | session | Environment variables for AWS |
 | `aws_secrets_client` | session | boto3 Secrets Manager client |
 | `vault_endpoint` | session | HashiCorp Vault URL |
@@ -239,7 +240,7 @@ The `tests/docker-compose.test.yml` provides:
 
 | Service | Port | Purpose |
 |---------|------|---------|
-| LocalStack | 4566 | AWS Secrets Manager emulator |
+| moto | 4566 | AWS Secrets Manager and STS emulator |
 | Vault | 8200 | HashiCorp Vault (dev mode) |
 | Lowkey Vault | 8443 | Azure Key Vault emulator (HTTPS, self-signed cert) |
 | Lowkey Vault | 8080 | Managed-identity token stub used by `DefaultAzureCredential` (HTTP) |

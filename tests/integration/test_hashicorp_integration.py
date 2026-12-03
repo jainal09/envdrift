@@ -1,7 +1,7 @@
 """HashiCorp Vault integration tests.
 
 Tests the HashiCorpVaultClient against a real Vault container (dev mode).
-Requires: docker-compose -f tests/docker-compose.test.yml up -d
+Requires: make test-integration-up
 
 Test categories:
 - Direct client operations (get/set/list secrets, auth)

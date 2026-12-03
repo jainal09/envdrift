@@ -1,7 +1,7 @@
 """Shared fixtures for integration tests.
 
 This module provides session-scoped fixtures for:
-- LocalStack (AWS Secrets Manager)
+- moto server (AWS Secrets Manager and STS)
 - HashiCorp Vault (dev mode)
 - Lowkey Vault (Azure Key Vault emulator)
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 # Test infrastructure ports
-LOCALSTACK_PORT = 4566
+AWS_EMULATOR_PORT = 4566  # moto server (MOTO_PORT in tests/docker-compose.test.yml)
 VAULT_PORT = 8200
 LOWKEY_VAULT_PORT = 8443
 # Lowkey Vault's built-in managed-identity token stub (plain HTTP). It mimics
@@ -80,7 +80,7 @@ def _wait_for_port(host: str, port: int, timeout: float = 30.0, interval: float 
 def _is_compose_running() -> bool:
     """Check if docker-compose services are running."""
     return (
-        _is_port_open("localhost", LOCALSTACK_PORT)
+        _is_port_open("localhost", AWS_EMULATOR_PORT)
         and _is_port_open("localhost", VAULT_PORT)
         and _is_port_open("localhost", LOWKEY_VAULT_PORT)
     )
@@ -91,7 +91,9 @@ def _is_compose_running() -> bool:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register custom markers."""
-    config.addinivalue_line("markers", "aws: Tests requiring LocalStack (AWS Secrets Manager)")
+    config.addinivalue_line(
+        "markers", "aws: Tests requiring the moto server (AWS Secrets Manager emulator)"
+    )
     config.addinivalue_line("markers", "vault: Tests requiring HashiCorp Vault container")
     config.addinivalue_line("markers", "azure: Tests requiring Lowkey Vault (Azure Key Vault)")
     config.addinivalue_line("markers", "slow: Tests that take >10 seconds")
@@ -210,42 +212,40 @@ def _utf8_subprocess_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "Popen", PatchedPopen)
 
 
-# --- LocalStack (AWS) Fixtures ---
+# --- moto server (AWS) Fixtures ---
 
 
 @pytest.fixture(scope="session")
-def localstack_available() -> bool:
-    """Check if LocalStack is available."""
-    return _is_port_open("localhost", LOCALSTACK_PORT)
+def aws_emulator_available() -> bool:
+    """Check if the moto server (AWS emulator) is available."""
+    return _is_port_open("localhost", AWS_EMULATOR_PORT)
 
 
 @pytest.fixture(scope="session")
-def localstack_endpoint(localstack_available: bool) -> Generator[str, None, None]:
-    """Provide LocalStack endpoint URL.
+def aws_endpoint(aws_emulator_available: bool) -> Generator[str, None, None]:
+    """Provide the moto server endpoint URL.
 
-    Skips test if LocalStack is not available.
+    Skips test if the moto server is not available.
     """
-    if not localstack_available:
-        pytest.skip(
-            "LocalStack not available (run: docker-compose -f tests/docker-compose.test.yml up -d)"
-        )
+    if not aws_emulator_available:
+        pytest.skip("moto server not available (run: make test-integration-up)")
 
-    endpoint = f"http://localhost:{LOCALSTACK_PORT}"
+    endpoint = f"http://localhost:{AWS_EMULATOR_PORT}"
 
     # Wait for service to be ready
-    if not _wait_for_port("localhost", LOCALSTACK_PORT, timeout=30):
-        pytest.skip("LocalStack not ready after 30s")
+    if not _wait_for_port("localhost", AWS_EMULATOR_PORT, timeout=30):
+        pytest.skip("moto server not ready after 30s")
 
     yield endpoint
 
 
 @pytest.fixture(scope="session")
-def aws_test_env(localstack_endpoint: str) -> Generator[dict[str, str], None, None]:
-    """Configure environment for AWS tests with LocalStack."""
+def aws_test_env(aws_endpoint: str) -> Generator[dict[str, str], None, None]:
+    """Configure environment for AWS tests against the moto server."""
     env = _deterministic_child_env()
     env.update(
         {
-            "AWS_ENDPOINT_URL": localstack_endpoint,
+            "AWS_ENDPOINT_URL": aws_endpoint,
             "AWS_ACCESS_KEY_ID": AWS_TEST_ACCESS_KEY,
             "AWS_SECRET_ACCESS_KEY": AWS_TEST_SECRET_KEY,
             "AWS_DEFAULT_REGION": AWS_TEST_REGION,
@@ -257,13 +257,13 @@ def aws_test_env(localstack_endpoint: str) -> Generator[dict[str, str], None, No
 
 
 @pytest.fixture(scope="session")
-def aws_secrets_client(localstack_endpoint: str):
-    """Provide a boto3 Secrets Manager client for LocalStack."""
+def aws_secrets_client(aws_endpoint: str):
+    """Provide a boto3 Secrets Manager client for the moto server."""
     boto3 = pytest.importorskip("boto3")
 
     client = boto3.client(
         "secretsmanager",
-        endpoint_url=localstack_endpoint,
+        endpoint_url=aws_endpoint,
         region_name=AWS_TEST_REGION,
         aws_access_key_id=AWS_TEST_ACCESS_KEY,
         aws_secret_access_key=AWS_TEST_SECRET_KEY,
@@ -287,9 +287,7 @@ def vault_endpoint(vault_available: bool) -> Generator[str, None, None]:
     Skips test if Vault is not available.
     """
     if not vault_available:
-        pytest.skip(
-            "Vault not available (run: docker-compose -f tests/docker-compose.test.yml up -d)"
-        )
+        pytest.skip("Vault not available (run: make test-integration-up)")
 
     endpoint = f"http://localhost:{VAULT_PORT}"
 
@@ -348,9 +346,7 @@ def lowkey_vault_endpoint(lowkey_vault_available: bool) -> Generator[str, None, 
     Skips test if Lowkey Vault is not available.
     """
     if not lowkey_vault_available:
-        pytest.skip(
-            "Lowkey Vault not available (run: docker-compose -f tests/docker-compose.test.yml up -d)"
-        )
+        pytest.skip("Lowkey Vault not available (run: make test-integration-up)")
 
     endpoint = f"https://localhost:{LOWKEY_VAULT_PORT}"
 

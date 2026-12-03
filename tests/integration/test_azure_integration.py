@@ -1,7 +1,7 @@
 """Azure Key Vault integration tests.
 
 Drives the real envdrift CLI and the Lowkey Vault emulator end to end.
-Requires: docker compose -f tests/docker-compose.test.yml up -d
+Requires: make test-integration-up
 
 Regression #484: this lane previously skipped every test that touched the real
 backend (the seeding fixture sent no Authorization bearer, so Lowkey 401'd

@@ -1,6 +1,6 @@
 """Smoke tests to verify integration test infrastructure is working.
 
-These tests verify that the Docker containers (LocalStack, Vault, Lowkey Vault)
+These tests verify that the Docker containers (moto, Vault, Lowkey Vault)
 are accessible and functioning correctly.
 """
 
@@ -11,15 +11,15 @@ import pytest
 
 @pytest.mark.integration
 @pytest.mark.aws
-class TestLocalStackInfrastructure:
-    """Verify LocalStack (AWS Secrets Manager) is working."""
+class TestAwsEmulatorInfrastructure:
+    """Verify the moto server (AWS Secrets Manager) is working."""
 
-    def test_localstack_accessible(self, localstack_endpoint: str) -> None:
-        """Verify LocalStack endpoint is accessible."""
-        assert localstack_endpoint == "http://localhost:4566"
+    def test_aws_emulator_accessible(self, aws_endpoint: str) -> None:
+        """Verify the moto server endpoint is accessible."""
+        assert aws_endpoint == "http://localhost:4566"
 
-    def test_localstack_secretsmanager_works(self, aws_secrets_client) -> None:
-        """Verify we can create and retrieve secrets from LocalStack."""
+    def test_aws_emulator_secretsmanager_works(self, aws_secrets_client) -> None:
+        """Verify we can create and retrieve secrets from the moto server."""
         secret_name = "test/infrastructure/smoke-test"
         secret_value = "smoke-test-value"
 

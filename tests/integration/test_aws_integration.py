@@ -1,6 +1,6 @@
-"""AWS Secrets Manager integration tests using LocalStack.
+"""AWS Secrets Manager integration tests using the moto server.
 
-These tests require LocalStack to be running:
+These tests require the moto server to be running:
     make test-integration-up
 
 Tests cover:
@@ -29,7 +29,7 @@ import importlib.util
 
 BOTO3_AVAILABLE = importlib.util.find_spec("boto3") is not None
 
-# Mark all tests in this module as requiring AWS (LocalStack)
+# Mark all tests in this module as requiring AWS (moto server)
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.aws,
@@ -44,7 +44,7 @@ pytestmark = [
 
 @pytest.fixture
 def populated_secrets(aws_secrets_client) -> Generator[dict[str, str], None, None]:
-    """Pre-populate LocalStack with test secrets and clean up after."""
+    """Pre-populate the moto server with test secrets and clean up after."""
     secrets = {
         "envdrift-test/single-key": "ec1234567890abcdef",
         "envdrift-test/service-a-key": "key-for-service-a-abc123",
@@ -70,10 +70,10 @@ def populated_secrets(aws_secrets_client) -> Generator[dict[str, str], None, Non
 
 
 @pytest.fixture
-def aws_client_configured(localstack_endpoint: str, monkeypatch):
-    """Return a configured AWSSecretsManagerClient for LocalStack."""
+def aws_client_configured(aws_endpoint: str, monkeypatch):
+    """Return a configured AWSSecretsManagerClient for the moto server."""
     # Set environment for the client (monkeypatch auto-restores after test)
-    monkeypatch.setenv("AWS_ENDPOINT_URL", localstack_endpoint)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", aws_endpoint)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
@@ -89,7 +89,7 @@ def aws_client_configured(localstack_endpoint: str, monkeypatch):
 
 
 class TestAWSClientDirect:
-    """Test AWSSecretsManagerClient directly against LocalStack."""
+    """Test AWSSecretsManagerClient directly against the moto server."""
 
     def test_get_secret_single(
         self, aws_client_configured, populated_secrets: dict[str, str]
@@ -380,7 +380,7 @@ environment = "staging"
 
             assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
 
-            # Verify secret was pushed to LocalStack
+            # Verify secret was pushed to the moto server
             # vault-push stores the full .env.keys content, not just the value
             response = aws_secrets_client.get_secret_value(SecretId=secret_name)
             assert key_value in response["SecretString"]
@@ -519,11 +519,11 @@ class TestAWSRegionHandling:
         assert secret.value == "ec1234567890abcdef"
 
     def test_client_with_different_region(
-        self, localstack_endpoint: str, populated_secrets: dict[str, str], monkeypatch
+        self, aws_endpoint: str, populated_secrets: dict[str, str], monkeypatch
     ) -> None:
         """A client pinned to another region sees only that region's secrets.
 
-        Secrets Manager namespaces secrets per region (LocalStack mirrors real
+        Secrets Manager namespaces secrets per region (moto mirrors real
         AWS), so the old version of this test — create in us-east-1, read from
         eu-west-1 — could never pass and sat behind an unconditional skip
         labelled "flaky in CI" (#497). The deterministic contract: a secret
@@ -531,7 +531,7 @@ class TestAWSRegionHandling:
         us-east-1 fixture secrets are NOT visible from eu-west-1.
         """
         boto3 = pytest.importorskip("boto3")
-        monkeypatch.setenv("AWS_ENDPOINT_URL", localstack_endpoint)
+        monkeypatch.setenv("AWS_ENDPOINT_URL", aws_endpoint)
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
 
@@ -541,7 +541,7 @@ class TestAWSRegionHandling:
         secret_name = "envdrift-test/eu-west-1-region-key"
         eu_boto_client = boto3.client(
             "secretsmanager",
-            endpoint_url=localstack_endpoint,
+            endpoint_url=aws_endpoint,
             region_name="eu-west-1",
             aws_access_key_id="test",
             aws_secret_access_key="test",
@@ -573,7 +573,7 @@ class TestAWSRegionHandling:
 # ---------------------------------------------------------------------------
 # Additional real-backend coverage (package: test_aws_integration.py)
 #
-# Every test below drives a REAL backend: the LocalStack AWS Secrets Manager
+# Every test below drives a REAL backend: the moto server's AWS Secrets Manager
 # container on :4566, the real envdrift CLI as a subprocess, the real dotenvx
 # binary, and/or the SyncEngine driven directly against a live boto3 client.
 # Secret names are prefixed with the test name so concurrent/repeat runs never
@@ -591,7 +591,7 @@ def _create_secret(aws_secrets_client, **kwargs):
     """Create a secret, force-deleting any leftover of the same name first.
 
     Makes every create rerun-safe: a secret left behind by a previously crashed
-    run (or a shared LocalStack instance) would otherwise raise
+    run (or a shared moto server) would otherwise raise
     ``ResourceExistsException`` before the test's own ``finally`` cleanup runs.
     """
     _force_delete(aws_secrets_client, kwargs["Name"])
@@ -642,11 +642,11 @@ def _make_encrypted_project(folder: Path, environment: str) -> str:
     return key_value
 
 
-# --- Category B: CLI vault-push / vault-pull against LocalStack (P0) ---
+# --- Category B: CLI vault-push / vault-pull against the moto server (P0) ---
 
 
 class TestAWSVaultPushPullCLIRealBackend:
-    """End-to-end CLI vault-push / vault-pull flows against LocalStack."""
+    """End-to-end CLI vault-push / vault-pull flows against the moto server."""
 
     def test_vault_push_single_service_stores_key_value_in_vault(
         self,
@@ -1294,7 +1294,7 @@ environment = "production"
 
 
 class TestAWSClientValueDecoding:
-    """get_secret / set_secret value decoding against LocalStack."""
+    """get_secret / set_secret value decoding against the moto server."""
 
     def test_set_secret_dict_stores_json_string(
         self, aws_client_configured, aws_secrets_client
@@ -1361,11 +1361,11 @@ class TestAWSClientValueDecoding:
             _force_delete(aws_secrets_client, name)
 
 
-# --- Category B: SyncEngine driven directly against LocalStack (P1) ---
+# --- Category B: SyncEngine driven directly against the moto server (P1) ---
 
 
 class TestAWSSyncEngineRealBackend:
-    """Drive the SyncEngine directly against a live LocalStack vault client."""
+    """Drive the SyncEngine directly against a live moto server vault client."""
 
     @staticmethod
     def _build_engine(work_dir: Path, aws_client_configured, secret_name: str, mode):
@@ -1510,7 +1510,7 @@ class TestAWSSyncEngineRealBackend:
 
 
 class TestAWSKeyMaterialNormalization:
-    """Regression tests for #480 against a live LocalStack Secrets Manager."""
+    """Regression tests for #480 against a live moto Secrets Manager."""
 
     def test_vault_pull_json_secretstring_extracts_key_field(
         self,
