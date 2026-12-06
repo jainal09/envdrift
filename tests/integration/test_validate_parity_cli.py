@@ -166,6 +166,70 @@ class TestValidateCiParity:
         assert "by zero" not in out, out
 
     @pytest.mark.parametrize(
+        ("field", "exported", "expected_exit"),
+        [
+            ("TOKEN: str = Field(default_factory=make_token)", {}, 1),
+            ("TOKEN: str = Field(default_factory=lambda: os.environ['ED1098_SOURCE'])", {}, 1),
+            (
+                "TOKEN: str = Field(default_factory=lambda: os.environ['ED1098_SOURCE'])",
+                {"ED1098_SOURCE": "set"},
+                0,
+            ),
+            ("PORT: int = Field(default_factory=lambda: 'eighty')", {}, 1),
+            ("API_URL: str = None", {}, 1),
+            ("TOKEN: str = Field(default_factory=lambda: 'made')", {}, 0),
+        ],
+        ids=[
+            "factory-raises",
+            "factory-reads-an-unset-variable",
+            "factory-reads-a-set-variable",
+            "factory-makes-a-value-its-type-rejects",
+            "default-its-type-rejects",
+            "factory-makes-a-valid-value",
+        ],
+    )
+    def test_a_default_made_or_checked_at_startup_fails_like_app_startup(
+        self, tmp_path, integration_env, field, exported, expected_exit
+    ):
+        """#1098 review: the app makes a factory's default, and checks each default, at startup.
+
+        A plain scalar field with no other check left the model unbuilt, so a factory that
+        raised, read an unset variable or made a value its type rejects passed a file the app
+        cannot load, as did a default its type rejects (``validate_default`` is on in
+        ``BaseSettings``). Each runs in the same environment as the app.
+        """
+        _write_schema(
+            tmp_path,
+            f"""
+            import os
+
+            from pydantic import Field
+            from pydantic_settings import BaseSettings
+
+
+            def make_token():
+                raise RuntimeError("no token source")
+
+
+            class Settings(BaseSettings):
+                {field}
+            """,
+        )
+        (tmp_path / ".env").write_text("", encoding="utf-8")
+        names = ("ED1098_", "TOKEN", "PORT", "API_URL")
+        child_env = {k: v for k, v in integration_env.items() if not k.upper().startswith(names)}
+        child_env.update(exported)
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert "no token source" not in out, out
+
+    @pytest.mark.parametrize(
         ("field", "expected_exit"), [("port", 0), ("PORT", 1)], ids=["field-name", "other-name"]
     )
     def test_an_unprefixed_field_name_is_no_extra_like_app_startup(

@@ -196,6 +196,49 @@ def test_plain_strings_without_model_limits_keep_the_type_only_path():
     assert SchemaLoader().extract_metadata(Settings).has_constraints is False
 
 
+def _made_token() -> str:
+    return "made"
+
+
+@pytest.mark.parametrize(
+    ("field", "config", "builds"),
+    [
+        (Field(default_factory=_made_token), SettingsConfigDict(), True),
+        (Field(default=None), SettingsConfigDict(), True),
+        (Field(default=None), SettingsConfigDict(validate_default=False), False),
+        (
+            Field(default=None, validate_default=True),
+            SettingsConfigDict(validate_default=False),
+            True,
+        ),
+        (Field(default="dflt"), SettingsConfigDict(), False),
+    ],
+    ids=[
+        "factory",
+        "default-its-type-rejects",
+        "default-not-validated",
+        "field-validates-its-default",
+        "default-of-its-type",
+    ],
+)
+def test_a_default_the_app_makes_or_checks_at_startup_needs_the_model_built(
+    field: object, config: SettingsConfigDict, builds: bool
+):
+    """#1098 review: the app makes a ``default_factory``'s default, and checks defaults.
+
+    A factory runs when the file leaves its field unset, and under ``validate_default`` (on
+    in ``BaseSettings``) a default is validated. For a plain ``str`` field neither made the
+    model get built, so a factory that raised, or a ``None`` default, passed a file the app
+    cannot load. A default of exactly its field's type still needs only the type check.
+    """
+
+    class Settings(BaseSettings):
+        model_config = config
+        TOKEN: str = field  # type: ignore[assignment]
+
+    assert SchemaLoader().extract_metadata(Settings).has_constraints is builds
+
+
 def _settings_with(check: str) -> type[BaseSettings]:
     """A Settings class whose only model-level check is ``check``."""
     if check == "after":

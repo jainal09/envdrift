@@ -185,13 +185,21 @@ Type validation mirrors what the real app does at startup:
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
   of a false pass.
+- A field the file leaves unset is checked with the default the app gives it at startup,
+  even when the schema has no other check: a `default_factory` runs, and its value is
+  validated, and under `validate_default` (on in `BaseSettings`) so is a plain default. A
+  factory that raises, reads an unset variable or makes a value the field's type rejects
+  fails the file, as does a default its type rejects (`API_URL: str = None`). A default of
+  exactly its field's plain type needs no model build. An encrypted field's factory never
+  runs: the app reads the decrypted value instead, so its ciphertext takes the factory's
+  place in the build, unjudged.
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
   crash-safe and fails the file with a `Model validation` error that names only the
-  exception type: the app raises the same exception when it builds the settings, and does
-  not start. The exception message is omitted because it may contain setting values; re-run
-  the model directly to see it.
+  exception type: that code runs when the app builds its settings from the file. The
+  exception message is omitted because it may contain setting values; re-run the model
+  directly to see it.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an
   `extra="forbid"` schema.

@@ -43,6 +43,8 @@ class _EnvBindingConfig:
     # the ``<name><delimiter>`` prefixes of the names complex fields read nested inputs at.
     all_primary_bindings: frozenset[str] = frozenset()
     claimed_prefixes: tuple[str, ...] = ()
+    # Mirrors SettingsConfigDict(validate_default=...), which ``BaseSettings`` turns on.
+    validate_default: bool = False
 
 
 def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
@@ -334,6 +336,26 @@ def _field_needs_validation(
     return annotation not in _PLAIN_SCALARS
 
 
+def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_default: bool) -> bool:
+    """Whether the app runs model code on the field's default that only a model build runs.
+
+    A ``default_factory`` runs when the file leaves its field unset, and what it makes is
+    validated. Under ``validate_default`` (on in ``BaseSettings``) a plain default is
+    validated too. Without a build, a factory that raised, read an unset variable or made a
+    value its type rejects, and a default its type rejects (``url: str = None``), passed a
+    file the app cannot load (#1098 review). A default of exactly its field's plain type
+    passes that unchanged. The build is the only place envdrift calls a factory.
+    """
+    if field_info.default_factory is not None:
+        return True
+    if field_info.is_required():
+        return False
+    validates = field_info.validate_default
+    if validates is None:
+        validates = validate_default
+    return bool(validates) and type(field_info.default) is not annotation
+
+
 def _extract_field_metadata(
     field_name: str,
     field_info: FieldInfo,
@@ -352,7 +374,7 @@ def _extract_field_metadata(
     type_metadata = _field_type_metadata(field_info)
     has_constraints = _field_needs_validation(
         annotation, type_metadata, nested_names, fallback_bindings
-    )
+    ) or _default_needs_build(field_info, annotation, binding_cfg.validate_default)
     default_factory = field_info.default_factory
     return (
         FieldMetadata(
@@ -793,6 +815,7 @@ def _extract_model_config(
         parse_none_str=parse_none_str,
         extra_policy=extra_policy,
         field_names=frozenset(settings_cls.model_fields),
+        validate_default=bool(_config_value(model_config, "validate_default", False)),
     )
     schema = SchemaMetadata(
         class_name=settings_cls.__name__,

@@ -2417,6 +2417,27 @@ def _add_stand_ins(
     return {name for names in free.values() for name in names}
 
 
+def _add_factory_ciphertexts(
+    schema: SchemaMetadata,
+    values: dict[str, Any],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    stand_ins: Collection[str],
+) -> None:
+    """Put its ciphertext under the key of each encrypted field a ``default_factory`` serves.
+
+    Only for a field with no stand-in. Left out, the field took its default in the build, so
+    its factory ran where the app, which reads the decrypted value, never calls it: a factory
+    that raised failed a file the app loads (#1098 review). The ciphertext keeps the factory
+    from running. What the field makes of it is dropped with the field's other errors, as it
+    stays left out. A key that holds a value already keeps it.
+    """
+    for field_name, (input_key, ciphertext) in ciphertext_fields.items():
+        field_meta = schema.fields.get(field_name)
+        if field_name in stand_ins or field_meta is None or field_meta.default_factory is None:
+            continue
+        values.setdefault(input_key, ciphertext)
+
+
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:
     """Fail each field of ``placed`` that the model did not end with its stand-in in.
 
@@ -2597,10 +2618,12 @@ def _record_unfinished_checks(
     (#1034). Likewise, when ``_check_base_types`` deferred post-decode type checking to a
     pre-type validator or nested delimiter resolution (``deferred_fields``), an unfinished
     validator run must fail closed rather than turn a crashed check into a PASS. With
-    neither, the app raises ``exc`` too when it builds the settings from the file, and does
-    not start: a warning passed the file, and ``--ci`` with it (#1098). A validator, a
-    ``default_factory`` or a model pydantic cannot build yet can raise it. Each error names
-    only the exception's type, since its message may hold setting values.
+    neither, ``exc`` came from the model's own code run on the file's values: a validator,
+    ``model_post_init``, the ``default_factory`` of a field the file leaves unset (never an
+    encrypted field's, ``_add_factory_ciphertexts``), or a model pydantic cannot build yet.
+    The app runs that code when it builds its settings from the file, so a warning passed a
+    file it may not start with, and ``--ci`` with it (#1098). Each error names only the
+    exception's type, since its message may hold setting values.
     """
     if placed:
         result.type_errors.setdefault(
@@ -3349,6 +3372,7 @@ class Validator:
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
         _report_own_checks_with_info(schema, placed, result)
         left_out = (ciphertext_fields.keys() - stand_ins) | nested_state.left_out
+        _add_factory_ciphertexts(schema, values, ciphertext_fields, stand_ins)
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
             with _guard_stand_in_type(bool(placed)):
