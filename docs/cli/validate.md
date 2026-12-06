@@ -54,7 +54,14 @@ Type validation mirrors what the real app does at startup:
   `dict[int, str]`), and a mapping's `max_length` and `min_length` count it as the
   mapping's key type reads it under its model's config (`"1"` and `"+1"` are one `int`
   key; with `str_to_lower`, `HOST` and `host` are one key), beside the keys a default model
-  gives under `nested_model_default_partial_update`. Under a union, one member must take
+  gives under `nested_model_default_partial_update`. A nested model reads an encrypted key
+  by any of a field's alias choices, and through an `AliasPath`: `AliasPath("conn", "port")`
+  reads an encrypted `DATABASE__CONN__PORT`, so `conn` is no extra input, and an encrypted
+  `DATABASE__CONN` gives `AliasChoices("p", AliasPath("conn", "port"))` its value when `p` is
+  not set. A key off the path excuses nothing, nor does a path the field does not read
+  because an earlier choice is set, and a path reads its keys after the first as written, so
+  an index (`AliasPath("ports", 0)`) or a capitalized key never reads a variable's key.
+  Under a union, one member must take
   the whole mapping at once: every key name, plain or encrypted, the plain values beside
   them, and the member's own length limits (a model takes a key it declares, or any key
   unless it forbids extras). The union's own limits count the keys by the member it picks:

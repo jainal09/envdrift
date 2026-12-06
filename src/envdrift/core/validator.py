@@ -1022,6 +1022,82 @@ def _model_field_for_key(
     return found
 
 
+def _choice_paths(name: str, info: Any, config: Mapping[str, Any]) -> list[tuple[Any, ...]]:
+    """Each path pydantic reads a model field by, in the order it tries them.
+
+    Its alias choices come first, a string as a path of one key and an ``AliasPath`` as its
+    keys, then its name when the model validates by name. pydantic reports the field
+    missing at the first of them.
+    """
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    if alias is None or config.get("validate_by_alias") is False:
+        return [(name,)]
+    choices = alias.choices if isinstance(alias, pydantic.AliasChoices) else [alias]
+    paths = [(choice,) if isinstance(choice, str) else tuple(choice.path) for choice in choices]
+    return [*paths, (name,)] if _validates_by_name(config) else paths
+
+
+def _model_at(
+    tp: Any, parent: tuple[Any, ...], case_sensitive: bool
+) -> type[pydantic.BaseModel] | None:
+    """The nested model whose fields the keys at ``parent``, under a field of type ``tp``, set."""
+    for key in parent:
+        model = _nested_model_class(tp)
+        info = _model_field_for_key(model, str(key), case_sensitive) if model else None
+        if info is None or info is _PATH_HEAD:
+            return None
+        tp = info.annotation
+    return _nested_model_class(tp)
+
+
+def _variable_keys(tp: Any, tail: tuple[Any, ...], case_sensitive: bool) -> tuple[Any, ...]:
+    """A nested location's keys, under a field of type ``tp``, as nested variables give them.
+
+    A model's keys match in any case unless the schema is case-sensitive, but the keys an
+    ``AliasPath`` reads after its first are matched as written: it reads ``0`` as an index
+    and ``Port`` as itself, which no variable's key (``0``, ``port``) is (#1141).
+    """
+    keys: list[Any] = []
+    for depth, part in enumerate(tail):
+        keys.append(_normalize_env_name(str(part), case_sensitive))
+        model = _nested_model_class(tp)
+        info = _model_field_for_key(model, str(part), case_sensitive) if model else None
+        if info is _PATH_HEAD:
+            return (*keys, *tail[depth + 1 :])
+        tp = getattr(info, "annotation", None)
+    return tuple(keys)
+
+
+def _on_path(
+    rel_path: tuple[str, ...], parent: tuple[str, ...], path: tuple[Any, ...], case_sensitive: bool
+) -> bool:
+    """Whether a nested variable at ``rel_path`` gives what a model at ``parent`` reads by ``path``.
+
+    It does at the path's end, or at a key on the way there, whose JSON value holds the rest.
+    The path's first key is matched as a model's key, the others as written (``_variable_keys``).
+    """
+    rest = rel_path[len(parent) :]
+    if rel_path[: len(parent)] != parent or not rest or len(rest) > len(path):
+        return False
+    return (
+        rest[0] == _normalize_env_name(str(path[0]), case_sensitive)
+        and rest[1:] == path[1 : len(rest)]
+    )
+
+
+def _path_finds(value: Any, path: tuple[Any, ...]) -> bool:
+    """Whether pydantic finds a value at ``path`` in ``value``: by key, or by index into a list."""
+    for key in path:
+        by_key = isinstance(value, Mapping) and key in value
+        by_index = (
+            isinstance(key, int) and isinstance(value, list) and -len(value) <= key < len(value)
+        )
+        if not (by_key or by_index):
+            return False
+        value = value[key]
+    return True
+
+
 def _undeclared_nested_key(
     tp: Any, rel_path: tuple[str, ...], case_sensitive: bool
 ) -> tuple[str, ...]:
@@ -3052,10 +3128,14 @@ def _is_suppressed_nested_loc(
     """Whether a nested ``loc`` (``len(loc) > 1``) is covered by an encrypted input.
 
     A path field's keys are matched as written: an ``AliasPath`` reads ``0`` as an index, and
-    ``Token`` as itself, which the variable's key ``token`` never is (#1133).
+    ``Token`` as itself, which the variable's key ``token`` never is (#1133). So are the keys
+    a nested model's ``AliasPath`` reads after its first (``_variable_keys``, #1141).
     """
     norm_tail = tuple(_normalize_env_name(str(part), ctx.case_sensitive) for part in loc[1:])
-    keys = tuple(loc[1:]) if field_name in ns.path_fields else norm_tail
+    if field_name in ns.path_fields:
+        keys = tuple(loc[1:])
+    else:
+        keys = _variable_keys(_field_type(ctx.schema, field_name), loc[1:], ctx.case_sensitive)
     covering = [
         is_enc
         for f_name, rel_path, is_enc in ns.nested_var_order
@@ -3065,9 +3145,98 @@ def _is_suppressed_nested_loc(
         return True
     if not covering and field_name in ctx.left_out:
         return True
+    if _read_by_another_choice(err, field_name, loc, ns, ctx):
+        return True
     # A mapping assigned whole (``DB__OPTIONS={"y":"v"}``) still gains the encrypted keys
     # assigned after it, which ``_partition_nested_vars`` keeps.
     return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.schema)
+
+
+def _field_type(schema: SchemaMetadata | None, field_name: str) -> Any:
+    """The type of the schema's field ``field_name``, or None."""
+    fm = schema.fields.get(field_name) if schema is not None else None
+    return fm.field_type if fm is not None else None
+
+
+def _read_by_another_choice(
+    err: Mapping[str, Any],
+    field_name: str,
+    loc: tuple[Any, ...],
+    ns: _NestedConstraintState,
+    ctx: _ConstraintErrorContext,
+) -> bool:
+    """Whether a nested model reads an omitted encrypted key where pydantic reports ``err``.
+
+    pydantic reports a field missing at its first alias choice, and an ``AliasPath``'s first
+    key as an extra input while the path finds nothing. So ``AliasChoices("p",
+    AliasPath("conn", "port"))`` was missing at ``p`` though the app reads ``port`` from an
+    encrypted ``DB__CONN``, and ``AliasPath("conn", "port")`` left ``conn`` unread though the
+    app reads the encrypted ``DB__CONN__PORT`` (#1141). A key off the path, or a path the
+    field does not read because an earlier choice is set, excuses nothing.
+    """
+    kind = err.get("type")
+    if kind not in ("missing", "extra_forbidden"):
+        return False
+    encrypted = [rel for name, rel, is_enc in ns.nested_var_order if is_enc and name == field_name]
+    tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
+    if not encrypted or tp is None:
+        return False
+    if kind == "missing":
+        return _missing_field_reads_encrypted(tp, tail, encrypted, ctx.case_sensitive)
+    given = ns.field_inputs.get(field_name)
+    return _extra_key_read_by_path(tp, tail, encrypted, given, ctx.case_sensitive)
+
+
+def _missing_field_reads_encrypted(
+    tp: Any, tail: tuple[Any, ...], encrypted: Collection[tuple[str, ...]], case_sensitive: bool
+) -> bool:
+    """Whether the model field missing at ``tail`` reads an ``encrypted`` key by a choice."""
+    for depth in range(len(tail)):
+        model = _model_at(tp, tail[:depth], case_sensitive)
+        if model is None:
+            continue
+        parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:depth])
+        for name, info in model.model_fields.items():
+            paths = _choice_paths(name, info, model.model_config)
+            if paths[0] == tail[depth:] and any(
+                _on_path(rel, parent, path, case_sensitive) for rel in encrypted for path in paths
+            ):
+                return True
+    return False
+
+
+def _extra_key_read_by_path(
+    tp: Any,
+    tail: tuple[Any, ...],
+    encrypted: Collection[tuple[str, ...]],
+    given: Any,
+    case_sensitive: bool,
+) -> bool:
+    """Whether a path through the extra key ``tail[-1]`` reaches an ``encrypted`` key.
+
+    Only a path its field reads counts: none set in ``given``, the field's nested input, nor
+    encrypted, comes before it among the field's choices.
+    """
+    model = _model_at(tp, tail[:-1], case_sensitive)
+    parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:-1])
+    at = _mapping_at(given, parent, case_sensitive)
+    if model is None or at is None:
+        return False
+    key = _normalize_env_name(str(tail[-1]), case_sensitive)
+    for name, info in model.model_fields.items():
+        paths = _choice_paths(name, info, model.model_config)
+        for index, path in enumerate(paths):
+            if len(path) < 2 or _normalize_env_name(str(path[0]), case_sensitive) != key:
+                continue
+            if any(
+                _path_finds(at, earlier)
+                or any(_on_path(rel, parent, earlier, case_sensitive) for rel in encrypted)
+                for earlier in paths[:index]
+            ):
+                break  # the field reads an earlier choice, so not this path
+            if any(_on_path(rel, parent, path, case_sensitive) for rel in encrypted):
+                return True
+    return False
 
 
 def _suppress_for_encryption(

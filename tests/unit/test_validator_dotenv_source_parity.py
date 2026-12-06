@@ -403,6 +403,34 @@ class _ChoiceOrPathSettings(BaseSettings):
     db: _ChoiceOrPathDb
 
 
+class _ConnPathDefaultDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(default=1, validation_alias=AliasPath("conn", "port"))
+
+
+class _ConnPathDefaultSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDefaultDb
+
+
+class _LaxPortListDb(BaseModel):
+    port: int = Field(validation_alias=AliasPath("ports", 0))
+
+
+class _LaxPortListSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxPortListDb
+
+
+class _LaxCasedPathDb(BaseModel):
+    port: int = Field(validation_alias=AliasPath("conn", "Port"))
+
+
+class _LaxCasedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxCasedPathDb
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "lines", "expected_valid"),
     [
@@ -1756,20 +1784,55 @@ def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
     assert _mapping_at({}, ("missing",), case_sensitive=False) == {}
 
 
+def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
+    """A path's keys after its first are read as written: an index, or a key in its case.
+
+    pydantic tries a field's alias choices, then its name; a variable's key is a string in
+    the variable's case (#1141).
+    """
+    from envdrift.core.validator import (
+        _choice_paths,
+        _extra_key_read_by_path,
+        _model_at,
+        _on_path,
+        _path_finds,
+        _variable_keys,
+    )
+
+    info = _ChoiceOrPathDb.model_fields["port"]
+    assert _choice_paths("port", info, {}) == [("p",), ("conn", "port")]
+    assert _choice_paths("port", info, {"populate_by_name": True})[-1] == ("port",)
+    assert _choice_paths("port", info, {"validate_by_alias": False}) == [("port",)]
+    assert _path_finds({"ports": [5]}, ("ports", 0))
+    assert _path_finds({"ports": [5]}, ("ports", -1))
+    assert not _path_finds({"ports": [5]}, ("ports", 1))
+    assert not _path_finds({"ports": {"0": 5}}, ("ports", 0))
+    assert _on_path(("conn",), (), ("conn", "port"), case_sensitive=False)
+    assert not _on_path(("conn", "port", "x"), (), ("conn", "port"), case_sensitive=False)
+    assert not _on_path(("ports", "0"), (), ("ports", 0), case_sensitive=False)
+    assert not _on_path(("conn", "port"), (), ("conn", "Port"), case_sensitive=False)
+    assert _variable_keys(_LaxPortListDb, ("ports", 0), case_sensitive=False) == ("ports", 0)
+    assert _variable_keys(_ConnPathDb, ("CONN", "Port"), case_sensitive=False) == ("conn", "Port")
+    assert _model_at(_ConnPathDb, ("conn",), case_sensitive=False) is None
+    # Without the nested input it would read, an extra key is left as pydantic reports it.
+    encrypted = [("conn", "port")]
+    assert not _extra_key_read_by_path(_ConnPathDb, ("conn",), encrypted, None, False)
+
+
 # Each line with its decrypted value; the app loads every one of them. The model reads into
 # the key's value by path, so it does not forbid the key.
 _ALIAS_PATH_CASES: list[tuple[type[BaseSettings], str, str]] = [
     (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
     (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
     (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
+    # The path reads the encrypted key, and so uses ``conn`` (#1141).
     (_ConnPathSettings, "DB__CONN__PORT={secret}", "5433"),
+    (_ConnPathSettings, "DB__CONN__HOST=x\nDB__CONN__PORT={secret}", "5433"),
+    (_ConnPathDefaultSettings, "DB__CONN__PORT={secret}", "5433"),
+    # ``port`` is missing by its first choice, ``p``, and read by its path (#1141).
     (_ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+    (_ChoiceOrPathSettings, "DB__CONN__PORT={secret}", "5433"),
 ]
-# Lines validate still fails (#1141), each with the error the omitted ciphertext causes.
-_ALIAS_PATH_GAPS: dict[tuple[type[BaseSettings], str], str] = {
-    (_ConnPathSettings, "DB__CONN__PORT={secret}"): "conn: Extra inputs are not permitted",
-    (_ChoiceOrPathSettings, "DB__CONN={secret}"): "p: Field required",
-}
 _ALIAS_PATH_ENV = ("DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
 
 
@@ -1796,16 +1859,57 @@ def test_encrypted_nested_key_an_alias_path_reads_passes(
     """An encrypted key that heads a model's ``AliasPath`` is declared, as the app reads it.
 
     ``DB__CONN=encrypted:...`` failed as ``conn: Extra inputs are not permitted`` under a
-    model that reads ``conn.port``, a file the app loads. A known gap xfails only on its own
-    error, so any other verdict or exception still fails the test.
+    model that reads ``conn.port``, a file the app loads. So did ``DB__CONN__PORT``, which
+    the path reads, and ``DB__CONN`` failed as ``p: Field required``, the first of the
+    field's choices, though the field reads it by its path (#1141).
     """
     _without_env(monkeypatch, *_ALIAS_PATH_ENV)
 
     result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
-    known_gap = _ALIAS_PATH_GAPS.get((settings_cls, line))
-    if known_gap is not None and result.type_errors == {"db": known_gap}:
-        pytest.xfail(f"{known_gap}: the omitted ciphertext causes it (#1141)")
+
     assert result.valid is True, result.type_errors
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "line", "plain"),
+    [
+        # ``host`` is not on the path, which finds nothing, so ``conn`` stays an extra.
+        (_ConnPathDefaultSettings, "DB__CONN__HOST={secret}", "x"),
+        (_ChoiceOrPathSettings, "DB__CONN__OTHER={secret}", "x"),
+        # The field reads ``p``, its first choice, so the path through ``conn`` is unused.
+        (_ChoiceOrPathSettings, "DB__P=abc\nDB__CONN={secret}", '{"port": 5433}'),
+        (_ChoiceOrPathSettings, "DB__P=1\nDB__CONN__PORT={secret}", "5433"),
+        # A path reads ``0`` as an index and ``Port`` as written, which a variable's string
+        # key ``0`` or ``port`` never is; the lax models once passed.
+        (_PortListSettings, "DB__PORTS__0={secret}", "5433"),
+        (_LaxPortListSettings, "DB__PORTS__0={secret}", "5433"),
+        (_LaxCasedPathSettings, "DB__CONN__PORT={secret}", "5433"),
+    ],
+    ids=[
+        "off-path-default",
+        "off-path-missing",
+        "first-choice-plain-bad",
+        "first-choice-plain-extra",
+        "index-strict",
+        "index-lax",
+        "cased-lax",
+    ],
+)
+def test_encrypted_nested_key_an_alias_path_cannot_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    line: str,
+    plain: str,
+) -> None:
+    """An encrypted key the model's path would not read excuses nothing (#1141)."""
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
+
+    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is False
+    result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
+
+    assert result.valid is False, result.type_errors
+    assert "db" in result.type_errors
 
 
 # Fields the settings model itself reads from inside a JSON value, by a multi-part AliasPath.
