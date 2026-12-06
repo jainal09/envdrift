@@ -177,15 +177,18 @@ Type validation mirrors what the real app does at startup:
   fails validation, saying the model's validators could not run: its default, even a valid
   one, is not the value the app reads. With a stand-in in place, `validate` never reports
   `PASSED` for checks that did not run; with none, a validator that raises anything but a
-  validation error gives a warning instead (below).
+  validation error fails the file too (below).
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
   of a false pass.
-- If custom validation raises an unexpected non-validation exception, and no stand-in was
-  in place (one made for a name whose value is another field's plaintext never reaches the
-  model), validation stays crash-safe and reports only the exception type as a warning;
-  the exception message is omitted because it may contain setting values.
+- If building the model raises an unexpected non-validation exception (from a validator,
+  `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
+  name whose value is another field's plaintext never reaches the model), validation stays
+  crash-safe and fails the file with a `Model validation` error that names only the
+  exception type: the app raises the same exception when it builds the settings, and does
+  not start. The exception message is omitted because it may contain setting values; re-run
+  the model directly to see it.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an
   `extra="forbid"` schema.
@@ -504,7 +507,7 @@ else:
 | Missing required vars              | Error         | Fields without defaults must exist                   |
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
-| Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
+| Unexpected validator exception     | Error         | Type is reported without echoing its potentially sensitive message |
 | Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |

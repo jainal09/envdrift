@@ -2588,7 +2588,11 @@ def _record_unfinished_checks(
     ciphertext text here), and either way the checks did not finish, which is no PASS
     (#1034). Likewise, when ``_check_base_types`` deferred post-decode type checking to a
     pre-type validator or nested delimiter resolution (``deferred_fields``), an unfinished
-    validator run must fail closed rather than turn a crashed check into a PASS.
+    validator run must fail closed rather than turn a crashed check into a PASS. With
+    neither, the app raises ``exc`` too when it builds the settings from the file, and does
+    not start: a warning passed the file, and ``--ci`` with it (#1098). A validator, a
+    ``default_factory`` or a model pydantic cannot build yet can raise it. Each error names
+    only the exception's type, since its message may hold setting values.
     """
     if placed:
         result.type_errors.setdefault(
@@ -2603,9 +2607,10 @@ def _record_unfinished_checks(
             "finish before deferred field checks completed",
         )
     else:
-        result.warnings.append(
-            f"Model-level validation raised {type(exc).__name__}; "
-            "re-run the model directly for details"
+        result.type_errors.setdefault(
+            MODEL_ERROR_KEY,
+            f"building the model from this file raised {type(exc).__name__} and did not "
+            "finish (re-run the model directly for details)",
         )
 
 

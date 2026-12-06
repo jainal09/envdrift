@@ -167,12 +167,13 @@ class TestStandIns:
         assert result.valid is True, result.type_errors
         assert result.type_errors == {}
 
-    def test_a_check_that_fails_without_a_placed_stand_in_is_a_warning(self, tmp_path):
+    def test_a_check_that_fails_without_a_placed_stand_in_blames_none(self, tmp_path):
         """A stand-in for ``payload`` was made, but the plaintext ``payload=relaxed`` is what it reads.
 
         ``label`` reads the same key and is declared last, so no stand-in reached the model.
         A ``RuntimeError`` of the model's then failed the file, saying envdrift stood in for
-        ``payload``; with no stand-in in place, it is a warning, as it was before.
+        ``payload``. With no stand-in in place the app raises it too and does not start, so
+        the file fails, saying nothing of a stand-in (#1098).
         """
 
         class Settings(BaseSettings):
@@ -190,8 +191,11 @@ class TestStandIns:
 
         result = _validate(env_file, Settings)
 
-        assert MODEL_ERROR_KEY not in result.type_errors, result.type_errors
-        assert any("RuntimeError" in warning for warning in result.warnings), result.warnings
+        assert result.valid is False
+        assert result.type_errors == {
+            MODEL_ERROR_KEY: "building the model from this file raised RuntimeError and did "
+            "not finish (re-run the model directly for details)"
+        }
 
     def test_a_read_of_another_stand_in_that_python_itself_refuses_does_not_pass(
         self, tmp_path, monkeypatch

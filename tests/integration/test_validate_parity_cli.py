@@ -57,6 +57,20 @@ def _validate_ci(tmp_path: Path, integration_env: dict[str, str], env_name: str 
     )
 
 
+def _start_app(tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Build the schema's settings from ``.env`` as the app does when it starts."""
+    return subprocess.run(
+        [sys.executable, "-c", "from sc import Settings; Settings(_env_file='.env')"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+
 class TestValidateCiParity:
     """validate --ci exit codes must match whether the real app starts."""
 
@@ -105,6 +119,51 @@ class TestValidateCiParity:
         out = " ".join((result.stdout + result.stderr).split())
         assert result.returncode == expected_exit, out
         assert ("Validation PASSED" in out) is (expected_exit == 0)
+
+    @pytest.mark.parametrize(
+        ("workers", "expected_exit"), [("0", 1), ("8", 0)], ids=["crashes", "loads"]
+    )
+    def test_a_model_validator_crash_fails_like_app_startup(
+        self, tmp_path, integration_env, workers, expected_exit
+    ):
+        """#1098: a model validator that raises no validation error stops the app.
+
+        validate recorded only a warning, so ``--ci`` exited 0 for a file the app cannot
+        load. The error names the exception's type alone: its message may hold values.
+        """
+        _write_schema(
+            tmp_path,
+            """
+            from pydantic import model_validator
+            from pydantic_settings import BaseSettings
+
+            class Settings(BaseSettings):
+                ENVDRIFT_TEST_1098_WORKERS: int = 4
+
+                @model_validator(mode="after")
+                def per_core(self):
+                    if 64 % self.ENVDRIFT_TEST_1098_WORKERS:
+                        raise RuntimeError("WORKERS must divide 64")
+                    return self
+            """,
+        )
+        (tmp_path / ".env").write_text(f"ENVDRIFT_TEST_1098_WORKERS={workers}\n", encoding="utf-8")
+        child_env = integration_env.copy()
+        child_env.pop("ENVDRIFT_TEST_1098_WORKERS", None)
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+        assert ("ZeroDivisionError" in application.stderr) is (expected_exit == 1)
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert (
+            "Model validation: building the model from this file raised ZeroDivisionError and "
+            "did not finish (re-run the model directly for details)" in out
+        ) is (expected_exit == 1), out
+        assert "by zero" not in out, out
 
     @pytest.mark.parametrize(
         ("config", "field"),

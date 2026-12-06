@@ -1137,12 +1137,16 @@ class TestDecodeAndBindingOptionsParity:
             "TypeAliasType": TypeAliasType,
             "TypeVar": TypeVar,
         }
-        exec(  # noqa: S102
+        source = (
             alias_source + "class CbSettings(BaseSettings):\n"
             "    cb: Cb[str] | None = None\n"
-            "    flag: int | bool = 0\n",
-            ns,
+            "    flag: int | bool = 0\n"
         )
+        # Not under this module's ``from __future__ import annotations``, which ``exec``
+        # inherits: ``cb`` stayed an unresolved forward reference, and neither the app nor
+        # validate could build the model, which validate passed with a warning (#1098).
+        exec(compile(source, "<settings>", "exec", dont_inherit=True), ns)  # noqa: S102
+        assert ns["CbSettings"].__pydantic_complete__  # type: ignore[attr-defined]
         schema = SchemaLoader().extract_metadata(ns["CbSettings"])  # type: ignore[arg-type]
         assert Validator().validate(EnvParser().parse_string(""), schema, False).valid is True
 
