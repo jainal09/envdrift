@@ -3,6 +3,7 @@ for the path's own repository (#915, #919)."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess  # nosec B404
@@ -79,15 +80,48 @@ class TestHookGitVariables:
         assert "GIT_OBJECT_DIRECTORY" in listed, listed
         assert set(kept) == configuration & set(listed)
 
-    @pytest.mark.xfail(
-        strict=False,
-        reason="without_git_location keeps GIT_INTERNAL_SUPER_PREFIX (see #1124)",
-    )
     def test_without_git_location_drops_git_internal_super_prefix(self):
         """Git < 2.40 counts GIT_INTERNAL_SUPER_PREFIX among --local-env-vars (#1124)."""
         assert without_git_location({"GIT_INTERNAL_SUPER_PREFIX": "sub/", "PATH": "/bin"}) == {
             "PATH": "/bin"
         }
+
+    @_needs_git
+    @pytest.mark.parametrize(
+        "lookup",
+        [
+            get_git_root,
+            is_git_repo,
+            has_git_head,
+            lambda path: is_file_tracked(path / "app.txt", env=without_git_location()),
+        ],
+        ids=["get_git_root", "is_git_repo", "has_git_head", "is_file_tracked"],
+    )
+    def test_git_internal_super_prefix_does_not_reach_the_lookups_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup
+    ):
+        """git < 2.40 refuses GIT_INTERNAL_SUPER_PREFIX in rev-parse and ls-files ("doesn't
+        support --super-prefix"), so with it inherited the lookups failed, and get_git_root
+        said there was no repository (#1124). git 2.40 and later ignore the variable, so each
+        git the lookup runs says what reached it: trace2 logs the variables it is told to."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        (repo / "app.txt").write_text("hello\n")
+        _git(repo, "add", "app.txt")
+        _git(repo, "commit", "-qm", "init")
+        events = tmp_path / "trace2.json"
+        monkeypatch.setenv("GIT_INTERNAL_SUPER_PREFIX", "sub/")
+        monkeypatch.setenv("ENVDRIFT_TEST_PROBE", "kept")
+        monkeypatch.setenv("GIT_TRACE2_EVENT", str(events))
+        monkeypatch.setenv("GIT_TRACE2_ENV_VARS", "GIT_INTERNAL_SUPER_PREFIX,ENVDRIFT_TEST_PROBE")
+
+        assert lookup(repo)
+
+        logged = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+        received = [(e["param"], e["value"]) for e in logged if e["event"] == "def_param"]
+        assert ("ENVDRIFT_TEST_PROBE", "kept") in received, logged  # trace2 saw the git
+        assert not [name for name, _ in received if name == "GIT_INTERNAL_SUPER_PREFIX"]
 
     @_needs_git
     def test_lookups_answer_for_another_repository_from_a_push_hook(
