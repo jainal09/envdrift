@@ -26,6 +26,11 @@ one dotenvx wrote for the file), that file is reported as not decrypted and neit
 key that decrypts the file (`dotenvx decrypt --stdout -f <file> -fk <copy> > /dev/null` succeeds while the copy holds only that key) and
 delete the other line.
 
+The sync step makes git ignore each keys file it writes, as [`sync`](sync.md#the-keys-file-stays-out-of-git)
+does, even when the sync fails or stops part way. When git would still stage one (it tracks it, or a `!` rule
+re-includes it) or `.gitignore` cannot be written, `pull` names the file and the fix, and exits 1 before it
+decrypts anything.
+
 Just run `envdrift pull` and all encrypted environment files are ready to use.
 With dotenvx, a file counts as encrypted when a value holds dotenvx ciphertext, bare or in
 the quotes dotenvx keeps around it (`"`, `'` or backticks), as dotenvx reads its values: a
@@ -305,6 +310,7 @@ The effective environment is resolved in this priority order:
 | 1    | A mapping's `folder_path` does not exist (broken sync config, reported per row) |
 | 1    | A mapped env file cannot be read (e.g. not valid UTF-8) — clean per-file error  |
 | 1    | The keys file holds two different keys for a custom filename (not decrypted)    |
+| 1    | git would stage a keys file the sync wrote (nothing is decrypted)               |
 
 ## Prerequisites
 
