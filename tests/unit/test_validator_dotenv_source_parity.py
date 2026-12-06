@@ -1827,6 +1827,7 @@ def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
     assert _variable_keys(_LaxPortListDb, ("ports", 0), case_sensitive=False) == ("ports", 0)
     assert _variable_keys(_ConnPathDb, ("CONN", "Port"), case_sensitive=False) == ("conn", "Port")
     assert _model_at(_ConnPathDb, ("conn",), case_sensitive=False) is None
+    assert _model_at(_StrictOptions, ("OPTIONS",), case_sensitive=False) is _StrictY
     # Without the nested input it would read, an extra key is left as pydantic reports it.
     encrypted = [("conn", "port")]
     assert not _extra_key_read_by_path(_ConnPathDb, ("conn",), encrypted, None, False)
@@ -2100,6 +2101,19 @@ def test_alias_path_value_is_decoded_and_merged_as_the_app_reads_it(
     result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
 
     assert result.valid is case.app_loads, (result.missing_required, result.type_errors)
+
+
+def test_only_a_model_says_how_it_reads_a_field_the_file_does_not_set() -> None:
+    """Without the model class, validate cannot tell the field's last name: it merges nothing."""
+    from dataclasses import replace
+
+    from envdrift.core.validator import _reads_unset_field_by_path
+
+    schema = SchemaLoader().extract_metadata(_NestedPathTokenSettings)
+    field_meta = schema.fields["token"]
+
+    assert _reads_unset_field_by_path(field_meta, schema) is True
+    assert _reads_unset_field_by_path(field_meta, replace(schema, model_class=None)) is False
 
 
 def test_alias_path_value_that_is_not_json_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
