@@ -108,6 +108,13 @@ byte is printed as its escape, `caf\udce9/.env`, and the command still reports i
 result and exit code; the C and C.UTF-8 locales write the byte back as it is. A suggested
 command that names such a path shows the escape too, so type that name yourself.
 
+dotenvx cannot open such a file at all: it reads its arguments and its working directory
+as UTF-8, so the byte becomes another character and dotenvx opens a path that does not
+exist, from inside the folder too. The commands that run dotenvx (`encrypt`, `decrypt`,
+`lock`, `pull`, `push`, `sync --check-decryption`) refuse a file whose full path holds
+such a byte before dotenvx runs, say so (`the path holds a byte that is not UTF-8`), and
+change nothing. Give the folder a UTF-8 name to encrypt or decrypt the file.
+
 ## Quick Examples
 
 ```bash

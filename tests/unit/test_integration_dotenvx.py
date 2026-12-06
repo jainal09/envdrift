@@ -249,6 +249,68 @@ def test_decrypt_passes_dash_proof_path_to_dotenvx(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# A path dotenvx would read as another file (#1102)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def latin1_folder(tmp_path: Path) -> Path:
+    """``tmp_path/café``, its name written in Latin-1: a byte that is not UTF-8."""
+    if os.name == "nt":
+        pytest.skip("a Windows file name is Unicode, never undecodable")
+    folder = tmp_path / os.fsdecode(b"caf\xe9")
+    try:
+        folder.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("this file system refuses a file name that is not UTF-8")
+    return folder
+
+
+def test_dotenvx_path_refuses_a_full_path_dotenvx_reads_as_another(
+    latin1_folder: Path, tmp_path: Path, monkeypatch
+):
+    """dotenvx resolves a path against its working directory, both read as UTF-8."""
+    from envdrift.integrations.dotenvx import DotenvxError, _dotenvx_path
+
+    name = latin1_folder.name
+    with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+        _dotenvx_path(latin1_folder / ".env", None)
+    with pytest.raises(DotenvxError, match="Nothing was changed"):
+        _dotenvx_path(Path(name) / ".env", tmp_path)
+    with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+        _dotenvx_path(".env", latin1_folder)  # a name alone, run in the folder
+    monkeypatch.chdir(latin1_folder)
+    with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+        _dotenvx_path(".env", None)
+    # A path dotenvx reads as it is passes, wherever dotenvx runs.
+    assert _dotenvx_path(tmp_path / ".env", None) == str(tmp_path / ".env")
+    assert _dotenvx_path(Path(name) / ".." / ".env", tmp_path) == str(Path(name) / ".." / ".env")
+
+
+def test_encrypt_and_decrypt_refuse_such_a_path_before_dotenvx_runs(latin1_folder: Path):
+    """Nothing is written: no staged text, no keys file, no decrypted value."""
+    from envdrift.integrations.dotenvx import DotenvxError
+
+    env_file = latin1_folder / ".env.production"
+    env_file.write_text("API_KEY=plain\n", encoding="utf-8")
+    wrapper = DotenvxWrapper(auto_install=False)
+    with (
+        patch.object(wrapper, "_run", side_effect=AssertionError("dotenvx ran")),
+        patch.object(wrapper, "_run_raw", side_effect=AssertionError("dotenvx ran")),
+    ):
+        with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+            wrapper.encrypt(env_file)
+        assert env_file.read_text(encoding="utf-8") == "API_KEY=plain\n"
+        env_file.write_text("API_KEY=encrypted:abc\n", encoding="utf-8")
+        with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+            wrapper.decrypt(env_file)
+        with pytest.raises(DotenvxError, match="holds a byte that is not UTF-8"):
+            wrapper.check_decryption(env_file)
+    assert env_file.read_text(encoding="utf-8") == "API_KEY=encrypted:abc\n"
+    assert [path.name for path in latin1_folder.iterdir()] == [".env.production"]
+
+
+# ---------------------------------------------------------------------------
 # normalize_dotenvx_metadata
 # ---------------------------------------------------------------------------
 

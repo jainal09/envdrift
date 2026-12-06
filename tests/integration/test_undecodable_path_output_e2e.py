@@ -110,3 +110,74 @@ def test_diff_compares_the_files(folder: Path) -> None:
     assert code == 0, output
     assert f"Comparing: {_SHOWN}/.env.a vs {_SHOWN}/.env.b" in output
     assert "Drift detected between environments" in output
+
+
+# --- #1102: dotenvx cannot open such a path -------------------------------------------
+
+needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
+_CAUSE = "holds a byte that is not UTF-8"
+
+
+def _in(folder: Path, inside: bool, name: str) -> tuple[Path, str]:
+    """Where to run envdrift, and how to name ``folder/name`` from there."""
+    return (folder, name) if inside else (folder.parent, f"{_FOLDER}/{name}")
+
+
+@needs_dotenvx
+@pytest.mark.parametrize("inside", [False, True], ids=["from-its-parent", "from-the-folder"])
+def test_encrypt_refuses_a_path_dotenvx_would_read_as_another_file(
+    folder: Path, inside: bool
+) -> None:
+    """dotenvx reads paths as UTF-8, so it opened another file and failed with ENOENT.
+
+    It resolves a relative path against its working directory, which it reads the same
+    way, so it fails from inside the folder too, and no argument reaches the file.
+    envdrift refuses before dotenvx runs, names the cause, and changes nothing.
+    """
+    env_file = folder / ".env.production"
+    _write_secret(env_file)
+    before = env_file.read_bytes()
+    cwd, target = _in(folder, inside, ".env.production")
+
+    code, output = _envdrift(cwd, "encrypt", target)
+
+    flat = " ".join(output.split())
+    assert code == 1, output
+    assert _CAUSE in flat
+    assert "ENOENT" not in flat
+    assert env_file.read_bytes() == before
+    assert [path.name for path in folder.iterdir()] == [".env.production"]
+
+
+@needs_dotenvx
+@pytest.mark.parametrize("inside", [False, True], ids=["from-its-parent", "from-the-folder"])
+def test_decrypt_refuses_a_path_dotenvx_would_read_as_another_file(
+    folder: Path, tmp_path: Path, inside: bool
+) -> None:
+    """dotenvx could not read the keys file beside such a file, and said so as ENOENT."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    _write_secret(clean / ".env.production")
+    encrypted = subprocess.run(  # nosec B603
+        [shutil.which("dotenvx") or "dotenvx", "encrypt", "-f", ".env.production"],
+        cwd=clean,
+        capture_output=True,
+        timeout=60,
+    )
+    assert encrypted.returncode == 0, encrypted.stderr
+    for name in (".env.production", ".env.keys"):
+        (clean / name).rename(folder / name)
+    env_file = folder / ".env.production"
+    before = env_file.read_bytes()
+    assert b"API_KEY=encrypted:" in before
+    cwd, target = _in(folder, inside, ".env.production")
+
+    code, output = _envdrift(cwd, "decrypt", target)
+
+    flat = " ".join(output.split())
+    assert code == 1, output
+    assert _CAUSE in flat
+    assert "ENOENT" not in flat
+    assert env_file.read_bytes() == before

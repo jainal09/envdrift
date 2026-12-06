@@ -226,6 +226,35 @@ def _dash_safe_path(path: Path | str) -> str:
     return text
 
 
+def _dotenvx_path(path: Path | str, cwd: Path | str | None) -> str:
+    """Return ``path`` as the argument dotenvx, run in ``cwd``, opens as that very file.
+
+    dotenvx runs on Node.js, which reads its arguments and its working directory as
+    UTF-8 and turns a byte that is not UTF-8 into U+FFFD. It resolves a relative path
+    against that directory, so a path whose full form holds such a byte (a folder
+    named in Latin-1, say) is another path to it, from inside that folder too: it
+    failed with ENOENT on a file that does not exist, and a decrypt blamed the key
+    (#1102). No argument reaches such a file, so it is refused before dotenvx runs.
+
+    Raises:
+        DotenvxError: If dotenvx would read the path as another file.
+    """
+    resolved = Path(path)
+    if not resolved.is_absolute():
+        resolved = Path(cwd or os.curdir).resolve() / resolved
+    full = os.path.normpath(resolved)  # as Node's path.resolve does
+    try:
+        full.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DotenvxError(
+            f"dotenvx cannot open {full}: the path holds a byte that is not UTF-8 (a folder "
+            "named in another encoding, such as Latin-1), and dotenvx reads paths as UTF-8, "
+            "so it would open another file. Rename the folder or file whose name holds it. "
+            "Nothing was changed."
+        ) from None
+    return _dash_safe_path(path)
+
+
 def _sibling_env_keys_file(env_file: Path, env_keys_file: Path | str | None) -> Path | str:
     """Return the ``.env.keys`` path to hand dotenvx as ``-fk``.
 
@@ -1562,15 +1591,16 @@ class DotenvxWrapper:
         # subfolder file's private key away from it (#566).
         keys_file = Path(_sibling_env_keys_file(env_file, env_keys_file))
 
+        # Paths dotenvx opens as these very files: a leading dash is ./-prefixed, or
+        # its commander CLI misparses it as flags and fabricates a different file
+        # (#474), and a path it would read as another file is refused (#1102).
+        args = ["encrypt", "-f", _dotenvx_path(env_file, cwd)]
+        args.extend(["-fk", _dotenvx_path(keys_file, cwd)])
+
         # Snapshot both files before anything changes, so every refusal or
         # failure below restores the exact original bytes (CRLF included).
         snapshot = _EncryptSnapshot.take(env_file, keys_file)
         plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd, held_key)
-
-        # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
-        # misparses them as flags and fabricates a different file (#474).
-        args = ["encrypt", "-f", _dash_safe_path(env_file)]
-        args.extend(["-fk", _dash_safe_path(keys_file)])
 
         try:
             self._stage(env_file, plan.env_text.encode("utf-8"), snapshot)
@@ -1776,14 +1806,16 @@ class DotenvxWrapper:
         lines = [f'{name}="{key}"' for name, key in _public_key_assignments(text)]
         lines += [f"{stand_in}{index}='{value.ciphertext}'" for index, value in enumerate(values)]
         lines.append(f"# {stand_in}END")
+        # Paths dotenvx opens as these very files: a leading dash is ./-prefixed, or its
+        # commander CLI misparses it as flags (#474), and a path it would read as another
+        # file is refused (#1102).
+        keys_arg = _dotenvx_path(keys_file, cwd)
         try:
             with tempfile.TemporaryDirectory(prefix="envdrift-decrypt-") as folder:
                 copy = Path(folder) / env_file.name
                 # Bytes, so that Windows does not write the line breaks as \r\n (#946).
                 copy.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-                # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
-                # misparses them as flags (#474).
-                args = ["decrypt", "-f", _dash_safe_path(copy), "-fk", _dash_safe_path(keys_file)]
+                args = ["decrypt", "-f", _dotenvx_path(copy, cwd), "-fk", keys_arg]
                 result = self._run_raw([*args, "--stdout"], env=env, cwd=cwd)
         except OSError as exc:  # the copy could not be made, run or removed
             raise DotenvxError(f"Cannot decrypt {env_file}: {exc}. Nothing was changed.") from None
