@@ -256,6 +256,10 @@ class FieldMetadata:
     # 2.14 types it as ``TypeForm[Any]``, which ``type`` rejects.
     field_type: Any
     annotation: str
+    # The ``default_factory`` that makes the field's default when the model is built.
+    # ``default`` is None then: pydantic holds ``PydanticUndefined`` there, which ``-v``
+    # and the ``--fix`` template showed as the default (#1099).
+    default_factory: Callable[..., Any] | None = None
     # The effective Pydantic validation alias used as the input key for
     # ``model_validate``. ``validation_alias`` takes precedence over ``alias``.
     alias: str | None = None
@@ -349,15 +353,17 @@ def _extract_field_metadata(
     has_constraints = _field_needs_validation(
         annotation, type_metadata, nested_names, fallback_bindings
     )
+    default_factory = field_info.default_factory
     return (
         FieldMetadata(
             name=field_name,
             required=is_required,
             sensitive=_is_field_sensitive(field_info),
-            default=None if is_required else field_info.default,
+            default=None if is_required or default_factory is not None else field_info.default,
             description=field_info.description,
             field_type=annotation or type(None),
             annotation=_annotation_display_name(annotation),
+            default_factory=default_factory,
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,

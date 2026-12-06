@@ -143,6 +143,8 @@ def print_validation_result(
             field_meta = schema.fields.get(var)
             if field_meta is not None and field_meta.default is not None:
                 default = f" (default: {field_meta.default})"
+            elif field_meta is not None and field_meta.default_factory is not None:
+                default = " (default: from default_factory)"  # named, not called (#1099)
             else:
                 default = ""
             console.print(styled_text("  [dim]*[/dim] {}", var + default))

@@ -3461,7 +3461,8 @@ class Validator:
             python-dotenv reads it; a field no name of which a .env line can bind gets a
             comment saying so instead of a line that binds nothing (#951 review). Each line of
             a description or a default is a comment: a default spanning lines left its later
-            lines live (#1010).
+            lines live (#1010). A default a `default_factory` makes is named in a comment of
+            its own, never called (#1099).
         """
         lines = []
 
@@ -3493,6 +3494,9 @@ class Validator:
                 elif default is not None:
                     lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
+                    if field_meta and field_meta.default_factory is not None:
+                        # Named, not called: the factory is the app's code (#1099).
+                        lines.append("# default: from default_factory")
                     # A quoted key can span lines: each of them stays a comment.
                     lines.extend(_comment_lines(f"{env_key}="))
                 lines.append("")

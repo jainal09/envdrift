@@ -337,6 +337,10 @@ NEW_API_KEY="encrypted:YOUR_VALUE_HERE"
 DATABASE_URL=
 ```
 
+A missing optional variable is written commented out, with its default (`# WORKERS=4`).
+A default that a `default_factory` makes is not shown, since making it would run the
+app's code: the line is `# TAGS=`, under a `# default: from default_factory` comment.
+
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
 `env_prefix="MYAPP_"`, and the alias for an aliased field (prefixed when
@@ -480,6 +484,9 @@ MISSING OPTIONAL VARIABLES (have defaults):
   * LOG_LEVEL (default: INFO)
   * WORKERS (default: 4)
 ```
+
+A default that a `default_factory` makes is shown as `(default: from default_factory)`:
+validate does not call the factory, which is the app's code.
 
 ## Schema Requirements
 
