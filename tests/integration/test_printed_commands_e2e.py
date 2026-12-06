@@ -174,29 +174,16 @@ def test_guard_advice_runs_on_the_files_it_names(project: Path, shell_env: dict[
     assert (project / "my svc" / ".env.keys").exists()
 
 
-class _PathThroughTheLinkedFolderError(AssertionError):
-    """#1122: guard's command names the key file through the linked folder, and git fails."""
-
-
 @needs_git
-@pytest.mark.parametrize(
-    "through",
-    [
-        "link",
-        pytest.param(
-            "linked folder",
-            marks=pytest.mark.xfail(
-                raises=_PathThroughTheLinkedFolderError,
-                strict=False,
-                reason="names the path through the link (see #1122)",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("through", ["link", "linked folder"])
 def test_guard_untrack_advice_runs_through_a_symlink(
     project: Path, shell_env: dict[str, str], through: str
 ) -> None:
-    """Through a symlink, the command named a path git does not track, and matched no file."""
+    """Through a symlink, the command named a path git does not track, and matched no file.
+
+    Below a symlinked scan path, guard renamed the path in the command to the one it shows,
+    through the link (#1122): the command runs git in the key file's own folder instead.
+    """
     _git(project, "init", "-q")
     keys = project / "my svc" / ".env.keys"
     keys.parent.mkdir()
@@ -214,8 +201,70 @@ def test_guard_untrack_advice_runs_through_a_symlink(
     untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
     untracked = _paste(untrack, shell_env, project)
 
-    if through == "linked folder" and untracked.returncode != 0:  # only this fails as expected
-        raise _PathThroughTheLinkedFolderError(untracked.stdout + untracked.stderr)
+    assert untracked.returncode == 0, untracked.stdout + untracked.stderr
+    assert _git(project, "ls-files").stdout == ""
+    assert keys.exists()
+
+
+@needs_git
+def test_guard_untrack_advice_runs_in_a_submodule(
+    project: Path, shell_env: dict[str, str], tmp_path: Path
+) -> None:
+    """#1122: git refused ``git rm --cached 'my sub/.env.keys'`` from the superproject."""
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q")
+    (upstream / ".env.keys").write_text(
+        "DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8"
+    )
+    _git(upstream, "add", "--force", ".env.keys")
+    _git(upstream, "commit", "-q", "-m", "keys")
+    _git(project, "init", "-q")
+    # git refuses to clone a local submodule otherwise.
+    _git(
+        project,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(upstream),
+        "my sub",
+    )
+
+    scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "my sub")
+    assert scan.returncode == 1, scan.stdout + scan.stderr
+    findings = {f["rule_id"]: f["description"] for f in json.loads(scan.stdout)["findings"]}
+    untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
+    untracked = _paste(untrack, shell_env, project)
+
+    assert untracked.returncode == 0, untracked.stdout + untracked.stderr
+    assert _git(project / "my sub", "ls-files").stdout == ""
+    assert (project / "my sub" / ".env.keys").exists()
+
+
+@needs_git
+@pytest.mark.parametrize("folder", ["my svc", "."], ids=["in-a-folder", "at-the-root"])
+def test_guard_staged_untrack_advice_runs_on_the_staged_file(
+    project: Path, shell_env: dict[str, str], folder: str
+) -> None:
+    """``guard --staged`` scans a copy of the staged key file in a temporary folder.
+
+    That folder is deleted after the scan, so the command runs git in the staged file's
+    folder, never in the copy's (#1122).
+    """
+    _git(project, "init", "-q")
+    keys = project / folder / ".env.keys"
+    keys.parent.mkdir(exist_ok=True)
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    _git(project, "add", "--force", "--", (Path(folder) / ".env.keys").as_posix())
+
+    scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "--staged")
+    assert scan.returncode == 1, scan.stdout + scan.stderr
+    findings = {f["rule_id"]: f["description"] for f in json.loads(scan.stdout)["findings"]}
+    untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
+    untracked = _paste(untrack, shell_env, project)
+
     assert untracked.returncode == 0, untracked.stdout + untracked.stderr
     assert _git(project, "ls-files").stdout == ""
     assert keys.exists()
