@@ -147,7 +147,11 @@ exit code (dotenvx can exit `0` without encrypting):
   name dotenvx gives the file (`DOTENV_PRIVATE_KEY_<ENV>` for `.env.<env>`,
   `DOTENV_PRIVATE_KEY` for `.env`, `DOTENV_PRIVATE_KEY_PROD_EU` for `.env.prod.eu.west`),
   and writes that key's public key into the header, exactly as dotenvx itself would.
-  A header for another key is corrected while the file holds no encrypted value yet.
+  A header for another key is corrected while the file holds no encrypted value yet,
+  unless correcting it would drop a line python-dotenv reads as a variable of its own:
+  dotenvx reads a backtick-quoted header value across lines, python-dotenv takes no
+  backtick as a quote, so the line after it can be a variable the app loads. Then the
+  command refuses (`could not rewrite it safely`) and changes nothing.
   The command refuses, with both files left as they were, when that name holds more
   than one different key, when the value is not a key dotenvx can use (`is not a valid
   dotenvx key`), when the file is already encrypted under another public key, or when it

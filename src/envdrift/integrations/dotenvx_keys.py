@@ -694,6 +694,13 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     public key, so it stays as it is. A public key whose assignment or quoted
     value spans lines is replaced whole on its starting line: its continuation
     lines go with it.
+
+    Unless python-dotenv, which the app loads the file with, reads one of those
+    lines as a variable of its own. It takes no backtick as a quote, so when a
+    header's backtick-quoted value goes on to a second line that reads
+    ``API_KEY=b``, that line is ``API_KEY`` to it, and dropping the line lost it
+    (#1135). ``text`` is then returned as it is, and the caller refuses the
+    header it still holds.
     """
     flat = text.replace("\r\n", "\n")
     breaks = _all_line_breaks(flat)
@@ -709,11 +716,30 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
         start_line, end_line, line_text = plan
         replacements[start_line] = line_text + endings[end_line]
         dropped.update(range(start_line + 1, end_line + 1))
-    return "".join(
+    rewritten = "".join(
         replacements[index] if index in replacements else line + endings[index]
         for index, line in enumerate(lines)
         if index not in dropped
     )
+    if dropped and _loaded_variables(rewritten) != _loaded_variables(text):
+        return text
+    return rewritten
+
+
+def _loaded_variables(text: str) -> dict[str, str]:
+    """The variables python-dotenv loads from ``text``, its public keys left out.
+
+    ``EnvParser`` reads the file as python-dotenv does; a name without a value
+    loads nothing.
+    """
+    from envdrift.core.parser import EnvParser  # envdrift.core imports this module
+
+    parsed = EnvParser().parse_string(text, lenient=True, interpolate=False)
+    return {
+        name: variable.value
+        for name, variable in parsed.variables.items()
+        if not name.startswith(PUBLIC_KEY_PREFIX)
+    }
 
 
 @dataclass(frozen=True)

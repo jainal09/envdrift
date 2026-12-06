@@ -387,6 +387,30 @@ def test_encrypt_refuses_a_file_already_encrypted_under_another_key(cli: Cli, tm
     assert _snapshot(env_file, cli.cwd / ".env.keys") == before
 
 
+def test_encrypt_refuses_a_header_rewrite_that_drops_a_line_python_dotenv_reads(
+    cli: Cli, tmp_path: Path
+):
+    """#1135: dotenvx reads the backtick header over two lines, python-dotenv reads API_KEY.
+
+    Rewriting the header for the held key dropped the second line with it: encrypt
+    printed [OK], and the app no longer loaded API_KEY. Both files are left as they were.
+    """
+    k1 = _mint_key(cli, tmp_path / "k1")
+    keys_file = cli.cwd / ".env.keys"
+    keys_file.write_text(f"{PRODUCTION}={k1}\n", encoding="utf-8")
+    env_file = cli.cwd / ".env.production"
+    env_file.write_text(
+        "DOTENV_PUBLIC_KEY_PRODUCTION=`02aaaa\nAPI_KEY=value`\nOTHER=1\n", encoding="utf-8"
+    )
+    before = _snapshot(env_file, keys_file)
+
+    code, out = cli.run("encrypt", ".env.production")
+
+    assert code == 1, out
+    assert "could not rewrite it safely" in out
+    assert _snapshot(env_file, keys_file) == before
+
+
 # --- B3: a key conflict is a clean, per-command error ---------------------------
 
 

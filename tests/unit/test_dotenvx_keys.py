@@ -393,6 +393,33 @@ def test_plan_refuses_a_header_it_cannot_rewrite(tmp_path: Path):
         _plan(text, f"{NAME}={K1}\n", tmp_path)
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        "DOTENV_PUBLIC_KEY_PRODUCTION=`02aaaa\nAPI_KEY=secret`\n",
+        "DOTENV_PUBLIC_KEY_PRODUCTION:\nAPI_KEY=secret\n",
+        'DOTENV_PUBLIC_KEY_PRODUCTION="02aaaa\\\\"\nAPI_KEY=secret"\n',
+    ],
+    ids=["backtick-value", "value-on-the-next-line", "escaped-backslash-then-quote"],
+)
+def test_rewrite_public_keys_keeps_a_line_python_dotenv_reads(header: str, tmp_path: Path):
+    """dotenvx reads the header's value across two lines, python-dotenv reads API_KEY (#1135).
+
+    Replacing the header dropped the second line with it, so the app silently lost
+    ``API_KEY``. The header is left as it is, and the plan refuses instead.
+    """
+    import io
+
+    from dotenv import dotenv_values
+
+    text = f"{header}OTHER=1\n"
+    assert dotenv_values(stream=io.StringIO(text), interpolate=False)["API_KEY"]
+
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
 # --- after dotenvx: the outcome check (#938) -----------------------------------
 
 
