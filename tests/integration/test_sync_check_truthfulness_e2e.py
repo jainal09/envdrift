@@ -24,7 +24,7 @@ from textwrap import dedent
 from typing import Any
 
 import pytest
-from tests.helpers import DOTENVX_KEY_PAIRS
+from tests.helpers import DOTENVX_KEY_PAIRS, dotenvx_only_in_a_virtual_environment
 from tests.integration.conftest import VAULT_ROOT_TOKEN
 
 pytestmark = [
@@ -257,6 +257,31 @@ def test_sync_check_decryption_skips_a_plaintext_file_whose_comment_says_encrypt
 
     assert code == 0, out
     assert "Decryption: PASSED" in out
+
+
+# --- #1100 ------------------------------------------------------------------------------
+
+
+@needs_dotenvx
+def test_sync_check_decryption_runs_a_dotenvx_only_the_virtual_environment_holds(
+    project: _Project, tmp_path: Path
+) -> None:
+    """sync refused with "dotenvx is not installed" although the check would find it.
+
+    envdrift's installer puts dotenvx in envdrift's virtual environment, which the check
+    looks in first, but the start-up check read PATH alone.
+    """
+    vault_key, _ = DOTENVX_KEY_PAIRS[0]
+    project.store(f"{PRODUCTION}={vault_key}")
+    _encrypt(project.svc, 0, "API_TOKEN=value\n")
+    project.env.update(dotenvx_only_in_a_virtual_environment(tmp_path / "venv"))
+
+    code, out = project.run("sync", "--check-decryption", "--force", "--ci")
+
+    assert code == 0, out
+    assert "dotenvx is not installed" not in out
+    assert "Decryption: PASSED" in out
+    assert "Passed: 1" in out
 
 
 # --- #1054 ------------------------------------------------------------------------------
