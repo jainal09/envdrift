@@ -197,7 +197,7 @@ class TestDecryptSnapshotRestore:
         # path). git writes the file itself, so the failing Python write above
         # does not get in its way.
         assert f"`git update-index --no-skip-worktree {tracked_file}`" in flat
-        assert f"`git checkout -- {tracked_file}`" in flat
+        assert f"`git --literal-pathspecs checkout -- {tracked_file}`" in flat
         _git(repo, "update-index", "--no-skip-worktree", str(tracked_file))
         _git(repo, "checkout", "--", str(tracked_file))
         assert tracked_file.read_bytes() == _ENCRYPTED
@@ -264,7 +264,7 @@ class TestDecryptSnapshotRestore:
 
         assert "could not be marked skip-worktree" in flat, flat
         assert "a plain `git add .` WILL stage it" in flat, flat
-        assert f"`git checkout -- {tracked_file}`" in flat, flat
+        assert f"`git --literal-pathspecs checkout -- {tracked_file}`" in flat, flat
         # The advice works once the other git process is done.
         lock.unlink()
         _git(tracked_file.parent, "checkout", "--", str(tracked_file))
@@ -430,7 +430,7 @@ class TestRecoveryAdviceActsOnTheFileThePlaintextIsIn:
         commands = _recovery_commands(note)
         assert commands == (
             "git -C shared update-index --no-skip-worktree production.secret",
-            "git -C shared checkout -- production.secret",
+            "git -C shared --literal-pathspecs checkout -- production.secret",
         ), note
         _run_each(tmp_path, *commands)
         assert _flag(tmp_path, "shared/production.secret") == "H"
@@ -467,11 +467,42 @@ class TestRecoveryAdviceActsOnTheFileThePlaintextIsIn:
         commands = _recovery_commands(note)
         assert commands == (
             "git -C sub update-index --no-skip-worktree .env.secret",
-            "git -C sub checkout -- .env.secret",
+            "git -C sub --literal-pathspecs checkout -- .env.secret",
         ), note
         _run_each(tmp_path, *commands)
         assert _flag(tmp_path / "sub", ".env.secret") == "H"
         assert secret.read_bytes() == _LARGE_ENCRYPTED
+
+    def test_a_secret_file_whose_name_git_reads_as_a_pattern(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``git checkout -- 'prod[1].secret'`` also overwrote ``prod1.secret`` (#1123).
+
+        A git newer than 2.43 reads a pathspec as a pattern even when a file of that very
+        name is tracked, so the recovery advice discarded the uncommitted changes of every
+        file the name fits. git reads the name literally now.
+        """
+        _init_repo(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        secret = tmp_path / "prod[1].secret"
+        other = tmp_path / "prod1.secret"
+        secret.write_bytes(_ENCRYPTED)
+        other.write_text("KEPT=committed\n", encoding="utf-8")
+        _git(tmp_path, "add", "-A")
+        _git(tmp_path, "commit", "-q", "-m", "a secret file named like a pattern")
+        other.write_text("KEPT=uncommitted work\n", encoding="utf-8")
+        snapshot = _snapshot(Path(secret.name))
+        secret.write_bytes(_PARTLY_DECRYPTED)
+        _fail_writes(monkeypatch, secret)
+
+        note = snapshot.restore()
+
+        unmark, checkout = _recovery_commands(note)
+        assert checkout.startswith("git --literal-pathspecs checkout -- "), note
+        # git writes the file itself, so the failing Python write above is not in its way.
+        _run_each(tmp_path, unmark, checkout)
+        assert secret.read_bytes() == _ENCRYPTED
+        assert other.read_text(encoding="utf-8") == "KEPT=uncommitted work\n"
 
     @pytest.mark.parametrize("name", ["prod secrets.env", "-prod.env"], ids=["space", "dash"])
     def test_a_secret_file_whose_name_a_command_could_misread(

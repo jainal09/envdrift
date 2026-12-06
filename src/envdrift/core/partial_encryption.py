@@ -1249,7 +1249,10 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
     ``written`` is the file the bytes are in (``_written_file``), and ``failure`` says why
     the write back failed. The file may hold decrypted plaintext, so it is marked
     skip-worktree, and the sentence says whether that protection worked and how to
-    recover the file.
+    recover the file. ``git checkout`` reads the name literally (``--literal-pathspecs``):
+    read as a pathspec, ``prod[1].secret`` also matched ``prod1.secret`` in a git newer
+    than 2.43, and the checkout discarded that file's uncommitted changes (#1123).
+    ``update-index`` reads no pathspec.
     """
     lead = (
         f"envdrift could not restore {path} ({failure}), so it may now hold "
@@ -1264,7 +1267,7 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
         return (
             f"{lead}. It is marked skip-worktree, so a plain `git add .` won't stage it. "
             f"To restore it, run `{git} update-index --no-skip-worktree {name}` and "
-            f"then `{git} checkout -- {name}`."
+            f"then `{git} --literal-pathspecs checkout -- {name}`."
         ) + expansion_note(git, name)
     # The advice depends on why the mark failed: git checkout can restore
     # only a file git has a copy of.
@@ -1276,7 +1279,7 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
             f"{lead}. It is marked skip-worktree only in the index of the commit in "
             "progress, which git may discard, so a plain `git add .` may stage it once the "
             f"commit ends. To restore it, run `{git} update-index --no-skip-worktree {name}` "
-            f"and then `{git} checkout -- {name}`."
+            f"and then `{git} --literal-pathspecs checkout -- {name}`."
         ) + expansion_note(git, name)
     if reason.startswith("untracked"):
         return (
@@ -1291,7 +1294,7 @@ def _unrestored_advice(path: Path, written: Path, failure: str) -> str:
         ) + expansion_note(word)
     return (
         f"{lead}, and it could not be marked skip-worktree: a plain `git add .` "
-        f"WILL stage it. Run `{git} checkout -- {name}` before you commit."
+        f"WILL stage it. Run `{git} --literal-pathspecs checkout -- {name}` before you commit."
     ) + expansion_note(git, name)
 
 

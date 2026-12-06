@@ -63,7 +63,10 @@ def test_a_tracked_keys_file_fails_the_run(repo: Path) -> None:
     assert result.exit_code == 1, result.output
     assert f"{keys} - error: git tracks {keys}, which holds the private key" in out
     # git runs in the file's folder, where it finds the repository that tracks the file.
-    assert "Run `git -C svc rm --cached -- .env.keys`, commit that, and rotate those keys." in out
+    assert (
+        "Run `git -C svc --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate "
+        "those keys."
+    ) in out
     assert "Errors: 1" in out
     assert "ready to commit" not in out
 

@@ -466,7 +466,7 @@ def test_verify_vault_git_restore_runs_as_printed(
     assert env_path.read_text(encoding="utf-8") == committed
 
 
-_UNTRACK = re.compile(r"`(git (?:-C .+? )?rm --cached -- [^`]+)`")
+_UNTRACK = re.compile(r"`(git (?:-C .+? )?--literal-pathspecs rm --cached -- [^`]+)`")
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="asks git whether it tracks the file")
@@ -475,7 +475,8 @@ def test_the_untrack_advice_for_a_tracked_keys_file_warns_about_its_name(
 ) -> None:
     """encrypt and lock print a ``git rm --cached`` for a keys file git tracks (#1057).
 
-    git runs in the keys file's folder, so the folder is a printed word too.
+    git runs in the keys file's folder, so the folder is a printed word too, and reads the
+    name literally (#1123).
     """
     from envdrift.cli_commands.encryption import protect_keys_file
 
@@ -489,7 +490,8 @@ def test_the_untrack_advice_for_a_tracked_keys_file_warns_about_its_name(
     untrack = _UNTRACK.search(_flat(problem))
     assert untrack, problem
     argv = _argv(untrack.group(1))
-    assert argv == ["git", "-C", str(keys.parent), "rm", "--cached", "--", keys.name], problem
+    git = ["git", "-C", str(keys.parent), "--literal-pathspecs"]
+    assert argv == [*git, "rm", "--cached", "--", keys.name], problem
     assert _noted(problem) is _needs_note(windows, keys), problem
 
 
@@ -512,8 +514,45 @@ def test_the_untrack_advice_for_a_tracked_keys_link_warns_about_its_name(
     untrack = _UNTRACK.search(_flat(problem))
     assert untrack, problem
     argv = _argv(untrack.group(1))
-    assert argv == ["git", "-C", str(link.parent), "rm", "--cached", "--", link.name], problem
+    git = ["git", "-C", str(link.parent), "--literal-pathspecs"]
+    assert argv == [*git, "rm", "--cached", "--", link.name], problem
     assert _noted(problem) is _needs_note(windows, link), problem
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_the_untrack_advice_untracks_only_the_keys_file_it_names(
+    project: Path, tmp_path: Path, kind: str
+) -> None:
+    """A git newer than 2.43 read ``[x].keys`` as a pathspec that matched ``x.keys`` too (#1123).
+
+    The untrack advice of encrypt and lock named a keys file (or a link to one, the name of
+    ``[vault.sync] env_keys_filename`` say) as a pathspec, so ``git rm --cached`` unstaged
+    every tracked file the name fits as a pattern. git reads it literally now.
+    """
+    from envdrift.cli_commands.encryption import protect_keys_file
+
+    keys = Path("svc") / "[x].keys"
+    keys.parent.mkdir()
+    (keys.parent / "x.keys").write_text("# another file the name fits\n", encoding="utf-8")
+    if kind == "file":
+        keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+    else:
+        target = tmp_path / "shared.keys"
+        target.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+        symlink(project / keys, target)
+    for args in (["init", "-q"], ["add", "-A"], [*_IDENTITY, "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    problem = protect_keys_file(keys) or ""
+
+    untrack = _UNTRACK.search(_flat(problem))
+    assert untrack, problem
+    assert _argv(untrack.group(1))[3] == "--literal-pathspecs", problem
+    ran = run_printed(untrack.group(1), project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == "svc/x.keys\n"
 
 
 @pytest.mark.parametrize("env_name", ["my app.env", "my $HOME app.env"])

@@ -105,7 +105,7 @@ class TestKeysFileGitWouldStage:
         assert errors == [
             "git tracks .env.keys, which holds the private key, so .gitignore does not keep "
             "`git add .` from staging it, and the keys it held are in the history. Run "
-            "`git rm --cached -- .env.keys`, commit that, and rotate those keys."
+            "`git --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate those keys."
         ]
 
     def test_a_re_included_keys_file_is_not_called_protected(
@@ -160,7 +160,7 @@ class TestKeysFileGitWouldStage:
         assert errors == [
             "git does not ignore .env.keys, which holds the private key, so `git add .` would "
             "stage it: git tracks it, or a rule in your git ignore files re-includes it. If "
-            "`git ls-files` lists it, run `git rm --cached -- .env.keys` and rotate the keys it held."
+            "`git ls-files` lists it, run `git --literal-pathspecs rm --cached -- .env.keys` and rotate the keys it held."
         ]
 
     def test_encrypt_exits_1_after_writing_a_key_into_a_tracked_keys_file(
@@ -292,7 +292,7 @@ class TestSymlinkedKeysFile:
             f"git tracks {Path('keys') / '.env.keys'}, which holds the private key (.env.keys "
             "leads to it through a symlink), so .gitignore does not keep `git add .` from "
             "staging it, and the keys it held are in the history. Run "
-            "`git -C keys rm --cached -- .env.keys`, commit that, and rotate those keys."
+            "`git -C keys --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate those keys."
         ]
 
     def test_a_tracked_link_is_not_called_protected(
@@ -312,7 +312,7 @@ class TestSymlinkedKeysFile:
             f"{(shared / '.env.keys').resolve()}, so .gitignore does not keep `git add .` from "
             "staging it: in a clone without that file the link is broken, dotenvx writes a "
             "new private key in its place, and `git commit -a` commits it. Run "
-            "`git rm --cached -- .env.keys` and commit that."
+            "`git --literal-pathspecs rm --cached -- .env.keys` and commit that."
         ]
 
     def test_a_link_a_rule_re_includes_is_not_called_protected(
@@ -375,7 +375,7 @@ class TestSymlinkedKeysFile:
             "git does not ignore .env.keys, a symlink to the private-key file "
             f"{(shared / '.env.keys').resolve()}, so `git add .` would stage it: git tracks "
             "it, or a rule in your git ignore files re-includes it. If `git ls-files` lists "
-            "it, run `git rm --cached -- .env.keys` and commit that."
+            "it, run `git --literal-pathspecs rm --cached -- .env.keys` and commit that."
         ]
 
 
@@ -438,7 +438,10 @@ class TestKeysFileInASubmodule:
         ), errors
         untracked = self._untrack(errors[0], ", commit that")
         assert untracked.returncode == 0, untracked.stderr
-        assert "Run `git -C sub rm --cached -- .env.keys`, commit that" in errors[0]
+        assert (
+            "Run `git -C sub --literal-pathspecs rm --cached -- .env.keys`, commit that"
+            in errors[0]
+        )
         assert ".env.keys" not in self._tracked(submodule)
 
     def test_a_tracked_link_is_untracked_in_the_submodule(
@@ -461,6 +464,9 @@ class TestKeysFileInASubmodule:
         ), errors
         untracked = self._untrack(errors[0], " and commit that")
         assert untracked.returncode == 0, untracked.stderr
-        assert "Run `git -C sub rm --cached -- .env.keys` and commit that" in errors[0]
+        assert (
+            "Run `git -C sub --literal-pathspecs rm --cached -- .env.keys` and commit that"
+            in errors[0]
+        )
         assert ".env.keys" not in self._tracked(submodule)
         assert (submodule / ".env.keys").is_symlink()

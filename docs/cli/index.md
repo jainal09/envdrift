@@ -96,11 +96,11 @@ cmd.exe and PowerShell 7.3 and later pass the doubled quote on as one, but Windo
 PowerShell 5.1 passes a double quote on to the program it runs without escaping it, even
 from single quotes, so git reads `release"blue` as `releaseblue`. There, write the name in
 single quotes with `\"` for each double quote in it (`'release\"blue'`). A `guard` finding
-gives the note for the path it shows. The `git rm --cached` in a `guard` finding and the
-`git restore` that `decrypt --verify-vault` gives read the path literally
-(`git --literal-pathspecs`), so a `*` or `?` in it names no other file. The git commands in
-the advice of `encrypt`, `lock` and `pull-partial` still read it as a pattern
-([#1123](https://github.com/jainal09/envdrift/issues/1123)).
+gives the note for the path it shows. The `git rm --cached` in a `guard` finding and in
+the advice of `encrypt` and `lock`, the `git checkout` in the recovery advice of
+`pull-partial` and `decrypt`, and the `git restore` that `decrypt --verify-vault` gives read
+the path literally (`git --literal-pathspecs`), so a `*`, `?` or `[` in it names no other
+file.
 
 No command fails on a character its output cannot encode. Linux lets a file name hold a
 byte that is not UTF-8, such as `caf\xe9` (`café` in Latin-1). In a UTF-8 locale such a

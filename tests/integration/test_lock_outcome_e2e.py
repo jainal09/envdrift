@@ -508,11 +508,49 @@ class TestKeysFileStaysUnstaged:
         assert f"git tracks {native_path('svc/.env.keys')}, which holds the private key" in out
         assert "ready to commit" not in out
         assert "Lock complete" not in out
-        untrack = re.search(r"Run `(git -C svc rm --cached -- [^`]+)`, commit that", out)
+        untrack = re.search(
+            r"Run `(git -C svc --literal-pathspecs rm --cached -- [^`]+)`, commit that", out
+        )
         assert untrack, out
         untracked = run_printed(untrack.group(1), repo, env)
         assert untracked.returncode == 0, untracked.stdout + untracked.stderr
         assert "svc/.env.keys" not in _git(repo, env, "add", "-A", "--dry-run")
+
+    def test_the_untrack_advice_untracks_only_the_keys_file_it_names(
+        self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]
+    ) -> None:
+        """#1123: a keys file named like a pattern took another tracked file with it.
+
+        A git newer than 2.43 read ``git rm --cached -- '[x].keys'`` as a pattern that also
+        matched ``x.keys``. git reads the name literally now.
+        """
+        (repo / "envdrift.toml").write_text(
+            CONFIG
+            + '\n[vault.sync]\nenv_keys_filename = "[x].keys"\n'
+            + MAPPING.format(secret="svc-key", folder="svc"),
+            encoding="utf-8",
+        )
+        keys = f"DOTENV_PRIVATE_KEY_PRODUCTION={_other_key()}\n"
+        (repo / "svc" / "[x].keys").write_text(keys, encoding="utf-8")
+        (repo / "svc" / "x.keys").write_text("# another file the name fits\n", encoding="utf-8")
+        _git(repo, env, "add", "-A")
+        _git(repo, env, "commit", "-q", "-m", "keys")
+
+        result = _lock(envdrift_cmd, ["--force"], repo, env)
+
+        out = _norm(result)
+        assert result.returncode == 1, out
+        assert f"git tracks {native_path('svc/[x].keys')}, which holds the private key" in out
+        untrack = re.search(
+            r"Run `(git -C svc --literal-pathspecs rm --cached -- [^`]+)`, commit that", out
+        )
+        assert untrack, out
+        untracked = run_printed(untrack.group(1), repo, env)
+        assert untracked.returncode == 0, untracked.stdout + untracked.stderr
+        assert _git(repo, env, "ls-files", "svc").splitlines() == [
+            "svc/.env.production",
+            "svc/x.keys",
+        ]
 
     def test_a_re_included_keys_file_fails_closed(
         self, repo: Path, env: dict[str, str], envdrift_cmd: list[str]

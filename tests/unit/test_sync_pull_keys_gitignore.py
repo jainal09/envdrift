@@ -126,7 +126,10 @@ def test_a_tracked_keys_file_fails_sync(project) -> None:
     assert result.exit_code == 1, result.output
     assert f"git tracks {keys}, which holds the private key" in out
     # git runs in the file's folder, where it finds the repository that tracks the file.
-    assert "Run `git -C svc rm --cached -- .env.keys`, commit that, and rotate those keys." in out
+    assert (
+        "Run `git -C svc --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate "
+        "those keys."
+    ) in out
 
 
 def test_a_tracked_keys_file_stops_pull_before_it_decrypts(project) -> None:

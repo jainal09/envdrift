@@ -89,11 +89,12 @@ exit code (dotenvx can exit `0` without encrypting):
   `.gitignore`, say). So after the entry is written, git is asked whether it ignores
   `.env.keys`. When it does not, or cannot say, `encrypt` exits 1 even though the file
   was encrypted: for a committed `.env.keys` the error says to run
-  `git rm --cached -- .env.keys`, commit that, and rotate the keys its history holds;
-  for a `!` rule it says to remove or narrow that rule. For a key file in another folder,
-  the command runs git there, where git finds the repository that tracks the file:
-  `git -C services/api rm --cached -- .env.keys` for one in a submodule, say, which the
-  superproject's git cannot untrack.
+  `git --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate the keys its
+  history holds; for a `!` rule it says to remove or narrow that rule. For a key file in
+  another folder, the command runs git there, where git finds the repository that tracks
+  the file: `git -C services/api --literal-pathspecs rm --cached -- .env.keys` for one in a
+  submodule, say, which the superproject's git cannot untrack. git reads the name
+  literally (`--literal-pathspecs`), so a `*`, `?` or `[` in it names no other file.
 - **Keeps a symlinked key file out of git, link and target.** `git add .` stages a
   `.env.keys` that is a symlink as the link itself, and the file it points to as a file of
   its own when that is in a repository. Each gets its `.gitignore` entry and the check, in
@@ -102,7 +103,7 @@ exit code (dotenvx can exit `0` without encrypting):
   a broken link, and dotenvx writes the next private key in its place, where
   `git commit -a` commits it; its `git rm --cached` runs in the link's folder and names
   the link. When the target is the file git tracks, the error names it and says where to
-  run `git rm --cached`, `git -C keys rm --cached -- .env.keys` say.
+  run `git rm --cached`, `git -C keys --literal-pathspecs rm --cached -- .env.keys` say.
 - **Refuses a value dotenvx would cut at a `#`.** dotenvx ends an unquoted value at its
   first `#` and keeps the rest of the line as a comment, while python-dotenv (and so
   envdrift) starts a comment only at a `#` after whitespace. `DB_PASSWORD=hunter2#Spring2024!`
