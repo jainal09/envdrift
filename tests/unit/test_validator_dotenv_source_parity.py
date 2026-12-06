@@ -1808,6 +1808,194 @@ def test_encrypted_nested_key_an_alias_path_reads_passes(
     assert result.valid is True, result.type_errors
 
 
+# Fields the settings model itself reads from inside a JSON value, by a multi-part AliasPath.
+class _PathTokenSettings(BaseSettings):
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PathTokenDefaultSettings(BaseSettings):
+    token: str = Field(default="x", validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _NestedPathPortSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(default=1, validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+class _NestedPathTokenSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _TokenThenPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasChoices("TOKEN", AliasPath("PAYLOAD", "token")))
+
+
+class _PathThenTokenSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN"))
+
+
+class _PathByNameSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", populate_by_name=True
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PathNoDecodingSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", enable_decoding=False
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PrefixedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", env_prefix="APP_", env_prefix_target="all"
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _IndexPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(validation_alias=AliasPath("PORTS", 0))
+
+
+class _DeepPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(validation_alias=AliasPath("PAYLOAD", "db", "port"))
+
+
+class _CasedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "Token"))
+
+
+class _NilPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", env_parse_none_str="NIL"
+    )
+    token: str = Field(default="d", validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _UnionPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    values_: list[int] | str = Field(default="d", validation_alias=AliasPath("PAYLOAD", "vals"))
+
+
+class _DictPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    db: dict[str, int] = Field(validation_alias=AliasPath("PAYLOAD", "db"))
+
+
+_PATH_ENV = ("PAYLOAD", "PORTS", "TOKEN", "APP_PAYLOAD")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # The app JSON-decodes the variable and fails to start when it is not JSON.
+        _AppCase(_PathTokenSettings, ["PAYLOAD=abc"], "", False),
+        _AppCase(_PathTokenDefaultSettings, ["PAYLOAD=abc"], "", False),
+        _AppCase(_PathTokenSettings, ['PAYLOAD={{"token":"abc"}}'], "", True),
+        # The decoded value is checked, not the JSON text: ``{"port":5}`` is no int.
+        _AppCase(_NestedPathPortSettings, ['PAYLOAD={{"port":5}}'], "", True),
+        _AppCase(_IndexPathSettings, ["PORTS=[5]"], "", True),
+        _AppCase(_DictPathSettings, ['PAYLOAD={{"db":{{"x":1}}}}'], "", True),
+        # Under ``env_nested_delimiter`` the nested variables merge into the decoded value.
+        _AppCase(_NestedPathPortSettings, ["PAYLOAD__PORT=abc"], "", False),
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_NestedPathTokenSettings, ['PAYLOAD={{"x":1}}', "PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD=abc", "PAYLOAD__TOKEN=abc"], "", False),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT=5"], "", True),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT=x"], "", False),
+        _AppCase(_PrefixedPathSettings, ["APP_PAYLOAD__TOKEN=abc"], "", True),
+        # A key read from a variable is a string, which an index or ``Token`` never matches.
+        _AppCase(_IndexPathSettings, ["PORTS__0=5"], "", False),
+        _AppCase(_CasedPathSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        # The source merges them only when it reads the field by the path: by the name the
+        # file sets, else by the last of the field's names.
+        _AppCase(_TokenThenPathSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_PathThenTokenSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        _AppCase(_PathByNameSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        # ``enable_decoding=False`` gives the model the JSON text, but still merges.
+        _AppCase(_PathNoDecodingSettings, ['PAYLOAD={{"token":"a"}}'], "", False),
+        _AppCase(_PathNoDecodingSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        # ``NIL`` is None, which holds no ``token``; a union with ``str`` takes bad JSON raw.
+        _AppCase(_NilPathSettings, ["PAYLOAD=NIL"], "", True),
+        _AppCase(_NilPathSettings, ["PAYLOAD__TOKEN=NIL"], "", False),
+        _AppCase(_UnionPathSettings, ['PAYLOAD={{"vals":[1]}}'], "", True),
+        _AppCase(_UnionPathSettings, ["PAYLOAD=abc"], "", True),
+        # An encrypted nested variable is the value at its key, unless the path cannot read it.
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD__TOKEN={secret}"], "abc", True),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT={secret}"], "5", True),
+        _AppCase(_IndexPathSettings, ["PORTS__0={secret}"], "5", False),
+        _AppCase(_CasedPathSettings, ["PAYLOAD__TOKEN={secret}"], "abc", False),
+    ],
+    ids=[
+        "not-json",
+        "not-json-default",
+        "json",
+        "json-not-int",
+        "json-list-index",
+        "json-dict",
+        "nested-not-int",
+        "nested-required",
+        "nested-merged-into-json",
+        "nested-beside-not-json",
+        "nested-deep",
+        "nested-deep-not-int",
+        "nested-prefixed",
+        "nested-index",
+        "nested-cased",
+        "choice-path-last",
+        "choice-path-first",
+        "path-by-name",
+        "no-decoding-json",
+        "no-decoding-nested",
+        "none-text",
+        "nested-none-text",
+        "union-json",
+        "union-not-json",
+        "encrypted-nested",
+        "encrypted-nested-deep",
+        "encrypted-nested-index",
+        "encrypted-nested-cased",
+    ],
+)
+def test_alias_path_value_is_decoded_and_merged_as_the_app_reads_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """A field read from inside a JSON value is fed the value the env source gives (#1133).
+
+    validate passed ``PAYLOAD=abc``, which the app fails to decode, when the field has a
+    default; it judged the JSON text as the field's own value; and it reported a field
+    read from ``PAYLOAD__TOKEN`` missing and left ``PAYLOAD__PORT=abc`` unchecked.
+    """
+    _without_env(monkeypatch, *_PATH_ENV)
+    lines = "\n".join(case.lines) + "\n"
+
+    assert _app_loads(case.settings_cls, tmp_path, lines.format(secret=case.plain)) is (
+        case.app_loads
+    )
+    result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is case.app_loads, (result.missing_required, result.type_errors)
+
+
+def test_alias_path_value_that_is_not_json_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app fails to start on it, so validate fails the file, saying why (#1133)."""
+    _without_env(monkeypatch, *_PATH_ENV)
+
+    result = _validate(_PathTokenDefaultSettings, "PAYLOAD=abc\n")
+
+    message = " ".join(result.type_errors["token"].split())
+    assert result.valid is False
+    assert "Expected valid JSON in PAYLOAD" in message, message
+
+
 class _RawFallbackSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="alias", extra="ignore")
     values_: list[int] | str = Field(default="x", alias="items")

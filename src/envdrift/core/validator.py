@@ -294,13 +294,71 @@ def _nested_prefixes_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> tup
     )
 
 
+def _merged_nested_prefixes(
+    fm: FieldMetadata, env_by_name: Mapping[str, EnvVar], schema: SchemaMetadata
+) -> tuple[str, ...]:
+    """The ``<binding><delimiter>`` prefixes of the nested variables the source merges into ``fm``.
+
+    A complex field's (``_nested_prefixes_for_field``), or, for a field it reads from inside a
+    JSON value (``_merges_into_path_value``), those of each of the field's names: it merges
+    ``PAYLOAD__TOKEN=abc`` into the value of ``PAYLOAD`` for ``AliasPath("PAYLOAD", "token")``
+    (#1133). The source passes such a variable through as an extra too, so the extra-variable
+    check still counts it (``_all_nested_prefixes`` leaves it out).
+    """
+    prefixes = _nested_prefixes_for_field(fm, schema)
+    delim = schema.env_nested_delimiter
+    if prefixes or not delim or not _merges_into_path_value(fm, env_by_name, schema):
+        return prefixes
+    return tuple(
+        f"{lookup_key}{delim}" for lookup_key in _primary_lookup_keys(fm, schema.case_sensitive)
+    )
+
+
+def _merges_into_path_value(
+    fm: FieldMetadata, env_by_name: Mapping[str, EnvVar], schema: SchemaMetadata
+) -> bool:
+    """Whether the env source reads ``fm`` by a multi-part ``AliasPath``, merging nested input.
+
+    It reads a field by the first of its names the file sets, else by the last of them
+    (``_reads_unset_field_by_path``), and merges nested input only when that name heads such a
+    path: under ``AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")`` it merges no
+    ``PAYLOAD__TOKEN``, and the app reports ``token`` missing.
+    """
+    if not fm.nested_binding_names:
+        return False
+    winner = _effective_field_binding(
+        fm, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
+    )
+    if winner is None:
+        return _reads_unset_field_by_path(fm, schema)
+    return not winner.raw_only and winner.env_name in fm.nested_binding_names
+
+
+def _reads_unset_field_by_path(fm: FieldMetadata, schema: SchemaMetadata) -> bool:
+    """Whether the env source reads a field the file does not set by a multi-part ``AliasPath``.
+
+    It reads such a field by the last of its names: its own name when the model validates
+    by name, else its last alias choice.
+    """
+    model = schema.model_class
+    info = model.model_fields.get(fm.name) if model is not None else None
+    if model is None or info is None:
+        return False
+    config = model.model_config
+    if config.get("validate_by_alias") is False or _validates_by_name(config):
+        return False
+    alias = info.validation_alias
+    last = alias.choices[-1] if isinstance(alias, pydantic.AliasChoices) else alias
+    return isinstance(last, pydantic.AliasPath) and len(last.path) > 1
+
+
 def _nested_env_vars_for_field(
     fm: FieldMetadata,
     env_by_name: Mapping[str, EnvVar],
     schema: SchemaMetadata,
 ) -> list[EnvVar]:
     """Env vars matching ``fm`` via ``env_nested_delimiter`` (respecting ``env_ignore_empty``)."""
-    prefixes = _nested_prefixes_for_field(fm, schema)
+    prefixes = _merged_nested_prefixes(fm, env_by_name, schema)
     if not prefixes:
         return []
     return [
@@ -646,6 +704,34 @@ def _bound_values(
 _NOT_FED = object()
 
 
+def _path_value_error(
+    field_meta: FieldMetadata, env_var: EnvVar, schema: SchemaMetadata
+) -> str | None:
+    """Why the app fails to start on the JSON value it reads ``field_meta`` from inside, if it does.
+
+    The env source JSON-decodes the variable that heads a multi-part ``AliasPath``, and a
+    value that is not JSON fails to load (``SettingsError``) even for a field with a default
+    (#1133): unless its decoding is off, or its union takes the raw text. Ciphertext and
+    ``env_parse_none_str`` are not decoded.
+    """
+    value = env_var.value
+    if _is_ciphertext(value) or value == schema.env_parse_none_str:
+        return None
+    _, allow_parse_failure = field_complexity(field_meta.field_type, field_meta.type_metadata)
+    if allow_parse_failure or decoding_disabled(
+        field_meta.type_metadata, schema.enable_decoding, field_meta.field_type
+    ):
+        return None
+    try:
+        json.loads(value)
+    except ValueError:
+        return (
+            f"Expected valid JSON in {env_var.name}, which the app reads this field from "
+            f"inside, got '{value}'"
+        )
+    return None
+
+
 def _decode_json_or_not_fed(value: str, allow_failure: bool) -> Any:
     """JSON-decode ``value``, falling back to ``value`` or ``_NOT_FED`` on bad JSON."""
     try:
@@ -665,12 +751,13 @@ def _input_value(
     """The value the env source feeds the model for ``value``, or ``_NOT_FED``.
 
     Mirrors the env source: ``env_parse_none_str`` becomes ``None`` first, complex
-    values (unless ``NoDecode`` / ``enable_decoding=False`` disables decoding) and
-    multi-part ``AliasPath`` bindings are JSON-decoded, and a union with a complex
-    member falls back to the raw string. A plain complex field with invalid JSON was
-    already reported by the base check, so it is not fed. Nor is JSON ``null``: the env
-    source writes no field whose value decodes to ``None``, so another field writing the
-    same input key keeps its value (``env_parse_none_str``'s ``None`` is written).
+    values and multi-part ``AliasPath`` bindings are JSON-decoded (unless ``NoDecode`` /
+    ``enable_decoding=False`` disables decoding: the model then gets the JSON text, #1133),
+    and a union with a complex member falls back to the raw string. A value that fails to
+    decode otherwise was already reported by the base check, so it is not fed. Nor is JSON
+    ``null``: the env source writes no field whose value decodes to ``None``, so another
+    field writing the same input key keeps its value (``env_parse_none_str``'s ``None`` is
+    written).
     """
     if raw_only:
         return value
@@ -679,14 +766,12 @@ def _input_value(
     is_complex, allow_parse_failure = field_complexity(
         field_meta.field_type, field_meta.type_metadata
     )
-    if _nested_binding_for_input_key(field_meta, model_input_key) is not None:
-        decoded = _decode_json_or_not_fed(value, allow_failure=False)
-    elif not is_complex or decoding_disabled(
+    reads_inside = _nested_binding_for_input_key(field_meta, model_input_key) is not None
+    if not (is_complex or reads_inside) or decoding_disabled(
         field_meta.type_metadata, schema.enable_decoding, field_meta.field_type
     ):
         return value
-    else:
-        decoded = _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
+    decoded = _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
     return _NOT_FED if decoded is None else decoded
 
 
@@ -797,6 +882,9 @@ class _NestedConstraintState:
     # Each field's encrypted nested variables, which the model's own checks cannot run on:
     # reported once the pass knows the model reads them.
     own_check_vars: dict[str, list[EnvVar]] = field(default_factory=dict)
+    # Fields whose nested input the source merges into a JSON value they read by a multi-part
+    # ``AliasPath`` (#1133). The path matches its keys as the variables give them, exactly.
+    path_fields: set[str] = field(default_factory=set)
 
 
 def _partition_nested_vars(
@@ -1976,7 +2064,9 @@ def _collect_nested_constraint_values(
         nested_vars = _nested_env_vars_for_field(field_meta, env_by_name, schema)
         if not nested_vars:
             continue
-        prefixes = _nested_prefixes_for_field(field_meta, schema)
+        prefixes = _merged_nested_prefixes(field_meta, env_by_name, schema)
+        if not _nested_prefixes_for_field(field_meta, schema):
+            state.path_fields.add(field_name)
         enc_vars, plain_vars = _partition_nested_vars(
             field_name, prefixes, nested_vars, schema, state
         )
@@ -2959,12 +3049,17 @@ def _is_suppressed_nested_loc(
     ns: _NestedConstraintState,
     ctx: _ConstraintErrorContext,
 ) -> bool:
-    """Whether a nested ``loc`` (``len(loc) > 1``) is covered by an encrypted input."""
+    """Whether a nested ``loc`` (``len(loc) > 1``) is covered by an encrypted input.
+
+    A path field's keys are matched as written: an ``AliasPath`` reads ``0`` as an index, and
+    ``Token`` as itself, which the variable's key ``token`` never is (#1133).
+    """
     norm_tail = tuple(_normalize_env_name(str(part), ctx.case_sensitive) for part in loc[1:])
+    keys = tuple(loc[1:]) if field_name in ns.path_fields else norm_tail
     covering = [
         is_enc
         for f_name, rel_path, is_enc in ns.nested_var_order
-        if f_name == field_name and norm_tail[: len(rel_path)] == rel_path
+        if f_name == field_name and keys[: len(rel_path)] == rel_path
     ]
     if covering and covering[-1]:
         return True
@@ -3274,6 +3369,14 @@ class Validator:
             )
             if effective is None:
                 if has_nested and _nested_env_vars_for_field(field_meta, env_by_name, schema):
+                    deferred.add(field_name)
+                continue
+            if not effective.raw_only and effective.env_name in field_meta.nested_binding_names:
+                # The field is read from inside this JSON value: the model checks it (#1133).
+                path_error = _path_value_error(field_meta, effective.env_var, schema)
+                if path_error:
+                    result.type_errors[field_name] = path_error
+                else:
                     deferred.add(field_name)
                 continue
             if (

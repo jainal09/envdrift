@@ -82,6 +82,18 @@ Type validation mirrors what the real app does at startup:
   `PRIMARY__HOST`). Or a
   field declared later writes the same input key: the model then reads that later field's
   value, so the earlier field's nested input is not checked.
+- A field read from inside a JSON value, by an `AliasPath` with more than one component such
+  as `AliasPath("PAYLOAD", "token")`, is read the way pydantic-settings reads it. The value
+  of `PAYLOAD` is JSON-decoded, and one that is not JSON fails validation as it stops the
+  app, even when the field has a default (unless decoding is disabled or the field's union
+  takes the raw text). The field's type is checked on the value at the path, not on the JSON
+  text. Under `env_nested_delimiter`, nested variables such as `PAYLOAD__TOKEN=abc` are
+  merged into that value when pydantic-settings reads the field by the path: by the first of
+  its names the file sets, else by the last of its names, so not under
+  `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` or `populate_by_name=True`. They are
+  still extra variables to pydantic-settings, which `extra="forbid"` rejects. A key read from
+  a variable is a string, in the variable's case under the default case-insensitive
+  matching, so an index (`AliasPath("PORTS", 0)`) or a capitalized key never reads it.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.
