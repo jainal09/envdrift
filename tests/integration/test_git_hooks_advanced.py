@@ -437,15 +437,17 @@ def test_hook_allows_encrypted_secret_with_plaintext_clear(git_hook_env):
 
 @pytest.mark.integration
 def test_hook_pre_push_lock_check(git_hook_env):
-    """Test that pre-push hook verifies lock --check passes.
+    """The pre-push hook runs lock --check, which refuses a push while a file is plaintext.
 
-    This test creates a scenario where some files are not encrypted,
-    and verifies that the pre-push hook blocks the push.
+    The config names a vault provider, so lock --check gets as far as the encryption check.
+    Without one it stopped at "Azure provider requires --vault-url", and the test passed for
+    that reason whatever the hook checked (#1093). The refused push names the plaintext file,
+    and once the file is encrypted again the push goes through.
     """
     work_dir = git_hook_env["work_dir"]
     env = git_hook_env["env"]
 
-    # Create envdrift config
+    # lock asks no vault with --check, but it wants a provider and a mapping to check.
     config = textwrap.dedent(
         """\
         [git_hook_check]
@@ -456,6 +458,12 @@ def test_hook_pre_push_lock_check(git_hook_env):
 
         [encryption.dotenvx]
         auto_install = true
+
+        [vault]
+        provider = "aws"
+
+        [vault.aws]
+        region = "us-east-1"
 
         [vault.sync]
         [[vault.sync.mappings]]
@@ -475,6 +483,8 @@ def test_hook_pre_push_lock_check(git_hook_env):
     pre_push = work_dir / ".git" / "hooks" / "pre-push"
     assert pre_push.exists(), "pre-push hook should be installed"
     assert "envdrift lock --check" in pre_push.read_text()
+    # With every file encrypted, lock --check passes on this config.
+    _run_envdrift(["lock", "--check"], cwd=work_dir, env=env)
 
     # Commit the encrypted file
     _run_git(["add", env_file.name, "envdrift.toml"], cwd=work_dir)
@@ -500,6 +510,7 @@ def test_hook_pre_push_lock_check(git_hook_env):
     # Get current branch name (handles both "master" and "main" defaults)
     branch_result = _run_git(["branch", "--show-current"], cwd=work_dir)
     current_branch = branch_result.stdout.strip()
+    remote_branch = ["rev-parse", "--verify", "--quiet", f"refs/heads/{current_branch}"]
 
     # Try to push - should fail due to lock --check
     result = _run_git(
@@ -508,10 +519,26 @@ def test_hook_pre_push_lock_check(git_hook_env):
         check=False,
     )
 
-    assert result.returncode != 0, "Push should be blocked by pre-push hook"
-    assert "lock --check failed" in result.stderr or "lock --check failed" in result.stdout, (
-        "Error message should mention lock check failure"
-    )
+    out = " ".join((result.stdout + result.stderr).split())  # Rich wraps at any width
+    assert result.returncode != 0, f"Push should be blocked by pre-push hook: {out}"
+    assert "lock --check failed" in out, out
+    # The reason is the plaintext file, not a config lock --check cannot use.
+    assert ".env.production - would be encrypted" in out, out
+    assert "Found 1 file(s) that need encryption" in out, out
+    assert "requires --vault-url" not in out, out
+    assert _run_git(remote_branch, cwd=remote_dir, check=False).returncode != 0, "pushed"
+
+    # Encrypted again, in the commit too, the push goes through.
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    _run_git(["add", env_file.name], cwd=work_dir)
+    _run_git(["commit", "--amend", "-m", "Encrypted again"], cwd=work_dir)
+    result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    pushed = _run_git(remote_branch, cwd=remote_dir).stdout.strip()
+    assert pushed == _run_git(["rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+    shown = _run_git(["show", f"{pushed}:{env_file.name}"], cwd=remote_dir).stdout
+    assert "encrypted:" in shown.lower(), shown
 
 
 @pytest.mark.integration
