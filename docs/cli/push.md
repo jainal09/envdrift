@@ -95,6 +95,22 @@ fails (exit 1, no success banner) rather than report a false success:
 - **The combined file is written atomically with owner-only permissions** (`0600` on
   POSIX, like `.env.keys`), since it carries the encrypted secret section and holds
   decrypted values after `envdrift pull --merge`.
+- **git sees the re-encrypted file.** `pull-partial` marks each decrypted secret file
+  `skip-worktree`, so that `git add .` skips it, and `push` lifts the mark once the file is
+  encrypted. Run from a `pre-commit` hook of `git commit <path>` or `git commit -a`, git
+  gives the hook the index of the commit in progress (`next-index-<pid>.lock`, or
+  `index.lock`), and the mark is lifted there only: git deletes the first when the commit
+  ends, and the second when a later hook aborts the commit. The index git keeps
+  (`.git/index`, or the one you named with `GIT_INDEX_FILE`) is locked meanwhile and keeps
+  its mark, so `git status` would show nothing and the new ciphertext would never be
+  committed. So when that index marks the file, `push` exits 1 (which stops the commit)
+  with `<file> is encrypted, but git may not see its new ciphertext: ...`, naming the
+  index git gave the hook. Run `envdrift push` outside the commit (with the same
+  `GIT_INDEX_FILE` when the commit had one), or lift the mark before you commit with
+  `git update-index --no-skip-worktree <file>`, then commit the file. A plain `git commit`
+  gives its hooks the index it keeps itself, where the lift lasts. In secrets-only mode
+  `push` encrypts every file first and then names each one whose mark git keeps.
+  `lock --all` lifts the mark of a `.secret` file the same way, and reports it the same way.
 
 ## Options
 
@@ -221,7 +237,7 @@ The reported "encrypted vars" count reflects only real secret variables; dotenvx
 | Code | Meaning                              |
 | :--- | :----------------------------------- |
 | 0    | Push completed successfully (or, with `--check`, everything is up to date) |
-| 1    | Error (missing config, file not found, encryption failed), or `--check` found an out-of-date combined file |
+| 1    | Error (missing config, file not found, encryption failed, or git keeps a skip-worktree mark), or `--check` found an out-of-date combined file |
 
 ## See Also
 

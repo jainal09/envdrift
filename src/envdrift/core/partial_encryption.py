@@ -313,6 +313,28 @@ class PartialEncryptionError(Exception):
         )
 
 
+class SkipWorktreeKeptError(PartialEncryptionError):
+    """A file envdrift encrypted, whose skip-worktree mark git keeps (#1092).
+
+    The file is encrypted. The mark stays in the index git keeps, so ``git status`` and
+    ``git add`` go on skipping the file, and its new ciphertext is never committed.
+    """
+
+    @classmethod
+    def for_file(cls, path: Path, index: Path) -> SkipWorktreeKeptError:
+        """Create the error for ``path``, whose mark was lifted only in ``index``."""
+        # The mark is on the file the write lands in, in the repository that tracks it.
+        git, name = _git_for_written_file(path)
+        return cls(
+            f"{path} is encrypted, but git may not see its new ciphertext: the index git "
+            "keeps marks the file skip-worktree, and from a hook of a commit envdrift can "
+            f"lift the mark only in the index of the commit in progress ({index.name}), "
+            "which git may discard. Run `envdrift push` outside the commit, or lift the "
+            f"mark first: `{git} update-index --no-skip-worktree {name}`."
+            + expansion_note(git, name)
+        )
+
+
 class SecretsOnlyPullError(PartialEncryptionError):
     """A secrets-only pull stopped at a file it could not decrypt (#948).
 
@@ -1020,8 +1042,15 @@ def _index_marks(
     while a commit in progress holds that index locked. None, an index envdrift cannot
     identify (``_commit_index``), has no mark envdrift can see.
     """
-    if index is None:
-        return False
+    return index is not None and _index_tag(index, folder, target, env) == b"S"
+
+
+def _index_tag(index: Path, folder: Path, target: Path, env: dict[str, str] | None) -> bytes | None:
+    """The tag ``git ls-files -t`` gives ``target`` in the index file ``index``.
+
+    ``b"S"`` when that index marks it skip-worktree, ``b""`` when it does not list it, and
+    None when git cannot read it. git runs as ``_index_marks`` says.
+    """
     try:
         listed = subprocess.run(  # nosec B603, B607
             [
@@ -1038,8 +1067,8 @@ def _index_marks(
             env={**literal_pathspec_env(env), "GIT_INDEX_FILE": str(index)},
         )
     except (subprocess.TimeoutExpired, OSError, ValueError):
-        return False
-    return listed.returncode == 0 and listed.stdout.startswith(b"S ")
+        return None
+    return listed.stdout.partition(b" ")[0] if listed.returncode == 0 else None
 
 
 def _git_skip_worktree(path: Path) -> bool:
@@ -1058,6 +1087,46 @@ def _git_unskip_worktree(path: Path) -> bool:
     Best-effort: returns False (and logs) if git is unavailable or the file is not tracked.
     """
     return _run_git_update_index("--no-skip-worktree", path)
+
+
+def _lift_mark(path: Path) -> None:
+    """Lift ``path``'s skip-worktree mark now it is encrypted, so git sees the new ciphertext.
+
+    Best-effort as ``_git_unskip_worktree``, but for a mark git keeps (``_kept_mark``).
+
+    Raises:
+        SkipWorktreeKeptError: git keeps the mark. The file is encrypted.
+    """
+    # Asked before the lift, which takes the mark from the hook's index.
+    commit = _kept_mark(path)
+    _git_unskip_worktree(path)
+    if commit is not None:
+        raise SkipWorktreeKeptError.for_file(path, commit.index)
+
+
+def _kept_mark(path: Path) -> _CommitIndex | None:
+    """The commit in progress, when the index it keeps marks ``path`` skip-worktree (#1092).
+
+    In a ``pre-commit`` hook of ``git commit <path>`` or ``git commit -a``, git runs in the
+    index of the commit in progress (``_commit_index``), so the mark is lifted there only:
+    git deletes ``next-index-<pid>.lock`` after the commit, and ``index.lock`` when a later
+    hook aborts it. The index git keeps, which git holds locked meanwhile, keeps its mark,
+    and ``git status`` and ``git add`` go on skipping the file. That index is ``kept``, or,
+    for ``git commit <path>``, which does not tell its hooks which index it keeps, the
+    hook's own index before the lift: git builds it from the index it keeps, marks
+    included. An index git cannot read counts as marked. None when no commit is in
+    progress, or the index git keeps has no mark.
+    """
+    target = _written_file(path)
+    try:
+        folder, env = git_location_for(target)
+    except (OSError, RuntimeError):  # as for the lift: envdrift cannot find the file's index
+        return None
+    commit = _commit_index(env)
+    if commit is None:
+        return None
+    tag = _index_tag(commit.kept or commit.index, folder, target, env)
+    return commit if tag in (None, b"S") else None
 
 
 def unprotected_reason(path: Path) -> str:
@@ -1386,6 +1455,8 @@ def encrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> None:
 
     Raises:
         PartialEncryptionError: If encryption fails
+        SkipWorktreeKeptError: The file is encrypted, but git keeps its skip-worktree mark
+            (``_lift_mark``)
     """
     secret_file = Path(env_config.secret_file)
 
@@ -1402,7 +1473,7 @@ def encrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> None:
     if is_fully_encrypted(secret_file, plain_keys=plain_keys_apply()):
         # Already fully encrypted (e.g. push run twice) — still lift any stale
         # skip-worktree protection so the encrypted diff is visible to git.
-        _git_unskip_worktree(secret_file)
+        _lift_mark(secret_file)
         return
 
     # Refuse a file with no variable assignments BEFORE invoking dotenvx:
@@ -1420,7 +1491,7 @@ def encrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> None:
     _encrypt_and_verify(DotenvxWrapper(), secret_file)
 
     # Re-enable git tracking now the file is encrypted again
-    _git_unskip_worktree(secret_file)
+    _lift_mark(secret_file)
 
 
 def decrypt_secret_file(env_config: PartialEncryptionEnvironmentConfig) -> bool:
@@ -1544,22 +1615,33 @@ def push_secrets_only(
 
     Raises:
         PartialEncryptionError: If the secrets_dir does not exist or encryption fails
+        SkipWorktreeKeptError: After every file was handled, when git keeps the
+            skip-worktree mark of one or more of them (``_lift_mark``)
     """
     secrets_dir = _resolve_secrets_dir(env_config)
 
     files = sorted(secrets_dir.glob(env_config.pattern))
     encrypted = 0
     already_encrypted = 0
+    kept: list[str] = []
     dotenvx = DotenvxWrapper()
 
     for file in files:
         if not _is_pushable_secret_file(file):
             continue
-        if _encrypt_secrets_only_file(dotenvx, file, check=check):
+        try:
+            newly_encrypted = _encrypt_secrets_only_file(dotenvx, file, check=check)
+        except SkipWorktreeKeptError as e:
+            # The file is encrypted: the rest are encrypted too before this is reported.
+            kept.append(str(e))
+            continue
+        if newly_encrypted:
             encrypted += 1
         else:
             already_encrypted += 1
 
+    if kept:
+        raise SkipWorktreeKeptError("\n".join(kept))
     return {
         "encrypted": encrypted,
         "already_encrypted": already_encrypted,
@@ -1636,7 +1718,7 @@ def _encrypt_secrets_only_file(dotenvx: DotenvxWrapper, file: Path, *, check: bo
         if not check:
             # Already fully encrypted — lift any stale skip-worktree protection
             # so the encrypted diff is visible to git.
-            _git_unskip_worktree(file)
+            _lift_mark(file)
         return False
     # Refuse a file with no variable assignments BEFORE invoking dotenvx (and
     # before counting it as would-encrypt in check mode): dotenvx scaffolds
@@ -1651,7 +1733,7 @@ def _encrypt_secrets_only_file(dotenvx: DotenvxWrapper, file: Path, *, check: bo
     # skip-worktree protection, so a still-plaintext file stays protected (#471).
     _encrypt_and_verify(dotenvx, file)
     # Re-enable git tracking now the file is encrypted again.
-    _git_unskip_worktree(file)
+    _lift_mark(file)
     return True
 
 

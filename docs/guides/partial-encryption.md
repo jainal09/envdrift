@@ -285,7 +285,10 @@ git commit -m "Migrate to partial encryption"
 - ✅ **The `.secret` file is git-protected while decrypted** — `git add .` won't stage it until `push` re-encrypts it.
   This needs git to track the file: `pull-partial` names any decrypted file it could not protect (untracked,
   outside a git repository, skip-worktree failed, or, from a `pre-commit` hook, marked only in a commit's index
-  while the commit is still in progress) in a red DANGER warning instead of calling it protected
+  while the commit is still in progress) in a red DANGER warning instead of calling it protected. From a
+  `pre-commit` hook of `git commit <path>` or `git commit -a`, `push` cannot lift the mark in the index git keeps:
+  it exits 1 and names the file, so run `push` outside the commit
+  (see [push](../cli/push.md#safety-guarantees))
 - ✅ **The pre-commit hook is a hard block** — if a plaintext `.secret` (or
   `.env.keys`) is staged, the commit is refused. The plaintext `.clear` half
   commits normally, and an encrypted `.secret` passes. Install it with
