@@ -535,18 +535,22 @@ class TestRichOutput:
 
     def test_build_findings_table_column_count(self):
         """Interactive narrow drops to 3 columns; interactive wide keeps 5;
-        narrow non-interactive logs stack one complete record per row."""
-        from envdrift.scanner.output import _build_findings_table
+        narrow non-interactive logs stack one complete record per finding."""
+        from envdrift.scanner.output import _build_findings_table, _log_records
 
         r = self._aws_finding_result()
         narrow = _build_findings_table(r, interactive=True, wide=False)
         wide = _build_findings_table(r, interactive=True, wide=True)
-        ci = _build_findings_table(r, interactive=False, wide=False)
         wide_ci = _build_findings_table(r, interactive=False, wide=True)
         assert len(narrow.columns) == 3
         assert len(wide.columns) == 5
-        assert len(ci.columns) == 1
         assert len(wide_ci.columns) == 5
+        (record,) = _log_records(r)
+        assert record.plain.splitlines()[1:] == [
+            "Rule: aws-access-key-id",
+            f"Description: {self._LONG_DESCRIPTION}",
+            "Preview: AKIA1234",
+        ]
 
     # A file outside the cwd is shown by its absolute path (#855): longer than
     # the Location column, so the table must keep its end, not its start.

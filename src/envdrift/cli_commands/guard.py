@@ -50,6 +50,7 @@ from envdrift.config import (
     GuardConfig as GuardFileConfig,
 )
 from envdrift.env_files import resolve_custom_env_file
+from envdrift.output.rich import print_message
 from envdrift.scanner.base import (
     EXIT_OPERATIONAL_ERROR,
     AggregatedScanResult,
@@ -149,8 +150,9 @@ def _emit_error(json_output: bool, sarif: bool, message: str) -> None:
         # The message is literal text, so bracketed literals (e.g. TOML section
         # names like ``[vault.sync]``, a path like ``cfg[/x]``) and backslashes
         # print as they are instead of being read as console markup (mirrors
-        # output/rich.py print_error). The static label stays markup.
-        diagnostic_console.print(styled_text("[red]Error:[/red] {}", message))
+        # output/rich.py print_error). The static label stays markup. A command in
+        # it is never broken across lines, as print_error's is not (#1101).
+        print_message(styled_text("[red]Error:[/red] {}", message), diagnostic_console)
 
 
 def _machine_mode(json_output: bool, sarif: bool) -> bool:

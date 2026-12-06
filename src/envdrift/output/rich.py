@@ -15,9 +15,11 @@ from envdrift.core.encryption import EncryptionReport
 from envdrift.core.schema import SchemaMetadata
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult
 from envdrift.utils.shell import expansion_note, path_word
-from envdrift.utils.text import styled_text
+from envdrift.utils.text import break_outside_commands, styled_text
 
 if TYPE_CHECKING:
+    from rich.console import ConsoleOptions, RenderResult
+
     from envdrift.sync.result import ServiceSyncResult, SyncResult
 
 # Full command reports are stdout payloads; standalone diagnostics use stderr.
@@ -27,12 +29,45 @@ console = Console(emoji=False)
 diagnostic_console = Console(stderr=True, emoji=False)
 
 
+class _CommandsKeptWhole:
+    """``text``, broken at the console's width only outside the commands it holds.
+
+    The width is read when Rich renders it, so any console prints it, a stand-in too.
+    """
+
+    def __init__(self, text: Text) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text.plain
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.text.plain!r})"
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield break_outside_commands(self.text, options.max_width)
+
+
+def print_message(text: Text, target: Console) -> None:
+    """Print ``text`` on the console ``target`` without breaking a command in it.
+
+    Rich broke a line wider than the terminal by writing a newline, and a command copied
+    across it ran without its tail, or with a newline in a quoted path (#1101). The text
+    is broken at the console's width only outside its commands
+    (:func:`~envdrift.utils.text.break_outside_commands`) and printed with
+    ``soft_wrap=True``: a command wider than the terminal stays on one line, which the
+    terminal wraps on screen without a newline, so it copies as one line.
+    """
+    target.print(_CommandsKeptWhole(text), soft_wrap=True)
+
+
 def print_success(message: str) -> None:
     """Print a message prefixed with a green "OK" badge.
 
-    The message is literal text, like :func:`print_error`'s.
+    The message is literal text, like :func:`print_error`'s, and a command in it is
+    never broken across lines (:func:`print_message`).
     """
-    console.print(styled_text("[green][OK][/green] {}", message))
+    print_message(styled_text("[green][OK][/green] {}", message), console)
 
 
 def print_error(message: str) -> None:
@@ -42,18 +77,20 @@ def print_error(message: str) -> None:
     The message is treated as literal text: bracketed substrings (e.g. TOML
     table names like ``[vault.sync]`` or a path like ``cfg[/x]/.env``),
     backslashes and ``:emoji:`` codes are printed exactly as they are, never
-    interpreted as console markup.
+    interpreted as console markup. A command in it is never broken across
+    lines (:func:`print_message`).
     """
-    diagnostic_console.print(styled_text("[red][ERROR][/red] {}", message))
+    print_message(styled_text("[red][ERROR][/red] {}", message), diagnostic_console)
 
 
 def print_warning(message: str) -> None:
     """
     Display a yellow "WARN" badge followed by the provided message on stderr.
 
-    The message is treated as literal text, like :func:`print_error`'s.
+    The message is treated as literal text, like :func:`print_error`'s, and a
+    command in it is never broken across lines.
     """
-    diagnostic_console.print(styled_text("[yellow][WARN][/yellow] {}", message))
+    print_message(styled_text("[yellow][WARN][/yellow] {}", message), diagnostic_console)
 
 
 def print_validation_result(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from rich.cells import cell_len
 from rich.text import Span, Text
 
 # CSI escape sequences (colors, styles, cursor control). Go CLIs that log
@@ -22,6 +23,11 @@ _SLOT_MARK = "\ue000"
 # files and to editors. str.splitlines() also breaks at \v, \f, \x1c-\x1e, \x85,
 # U+2028 and U+2029 (#937).
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+# A command a message gives the user to run: in backticks (`git add .`), or one of
+# envdrift's own in single quotes ('envdrift push'). An apostrophe starts none.
+_COMMAND_RE = re.compile(r"`[^`\n]+`|'(?:envdrift|git|dotenvx|sops) [^'\n]+'")
+_SPACES_RE = re.compile(r" +")
 
 # How many lines a finding filter keeps what it read from. A scanner reports the findings on one
 # line together, so a few lines are enough to read each long line once, however many findings it
@@ -135,3 +141,49 @@ def _shift_span(span: Span, offset: int, grow: int) -> Span:
     if span.start <= offset:
         return Span(span.start, span.end + grow, span.style)
     return Span(span.start + grow, span.end + grow, span.style)
+
+
+def break_outside_commands(text: Text, width: int) -> Text:
+    """``text`` with each line wider than ``width`` cells broken at spaces outside its commands.
+
+    Rich breaks a line wider than the console at a space by writing a newline there. A
+    command copied from the terminal took that newline along, so the shell ran it without
+    its tail, or with a newline in a quoted path (#1101). Here a line is broken only at the
+    spaces outside the commands it holds (``_COMMAND_RE``), before the word that would take
+    it past ``width``: prose breaks where Rich breaks it. A command or a word wider than
+    ``width`` stays whole on a line of its own. Printed with ``soft_wrap=True``, Rich leaves
+    that line as it is and the terminal wraps it on screen without a newline, so it copies
+    as one line. The newlines in ``text``, the spaces that start a line, and the styles stay.
+    """
+    plain = text.plain
+    commands = [match.span() for match in _COMMAND_RE.finditer(plain)]
+    cuts: list[int] = []
+    start = 0
+    for line in plain.split("\n"):
+        cuts += _line_cuts(plain, start, start + len(line), width, commands)
+        start += len(line) + 1
+    if not cuts:
+        return text
+    # The pieces alternate: the text to keep, then the spaces a newline replaces.
+    return text.blank_copy("\n").join(list(text.divide(cuts))[::2])
+
+
+def _line_cuts(
+    plain: str, start: int, end: int, width: int, commands: list[tuple[int, int]]
+) -> list[int]:
+    """Where ``plain[start:end]``, one line, is broken: the start and end of each run of spaces."""
+    gaps = [
+        match.span()
+        for match in _SPACES_RE.finditer(plain, start, end)
+        if start < match.start()
+        and match.end() < end
+        and not any(first < match.start() < last for first, last in commands)
+    ]
+    cuts: list[int] = []
+    row = start  # where the line being filled starts
+    for index, (gap_start, gap_end) in enumerate(gaps):
+        word_end = gaps[index + 1][0] if index + 1 < len(gaps) else end
+        if cell_len(plain[row:word_end]) > width:
+            cuts += [gap_start, gap_end]
+            row = gap_end
+    return cuts

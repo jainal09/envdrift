@@ -13,7 +13,13 @@ from rich.panel import Panel
 from rich.text import Text
 
 from envdrift.env_files import resolve_mapping_env_file
-from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.output.rich import (
+    console,
+    print_error,
+    print_message,
+    print_success,
+    print_warning,
+)
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
@@ -731,7 +737,10 @@ def _pull_combined_environment(
     try:
         was_decrypted, protected = pull_partial_encryption(env_config)
     except Exception as exc:  # this environment's error, as in pull-partial
-        console.print(styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc))
+        # The error can tell the user what to run: never broken across lines (#1101).
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc), console
+        )
         state.errors.append(f"{env_config.name}: {exc}")
         return
     if was_decrypted:
@@ -763,7 +772,7 @@ def _print_partial_pull_summary(state: _PullPartialState, merge: bool) -> None:
     if state.errors:
         print_warning("Some partial encryption files had errors")
         for error in state.errors:
-            console.print(Text(f"  • {error}"))
+            print_message(Text(f"  • {error}"), console)
         # Files decrypted before an error are plaintext too.
         _warn_unprotected(state)
         raise typer.Exit(code=1)

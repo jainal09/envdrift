@@ -521,7 +521,10 @@ def install_agent(
             console.print("[green]✓[/green] Auto-start configured")
         else:
             console.print("[yellow]⚠[/yellow] Could not configure auto-start")
-            console.print(styled_text("  Run manually: [bold]{} install[/bold]", install_path))
+            # Never broken at the terminal's width: copied in two, it ran without its tail.
+            console.print(
+                styled_text("  Run manually: [bold]{} install[/bold]", install_path), soft_wrap=True
+            )
 
     # Register current project
     if not skip_register:
