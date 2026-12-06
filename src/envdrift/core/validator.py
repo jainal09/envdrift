@@ -438,6 +438,15 @@ def _no_key_note(var_name: str, names: tuple[str, ...], nested: tuple[str, ...])
     return _comment_lines(f"{var_name} is not in this template: " + ", and ".join(reasons))
 
 
+def _factory_note(fm: FieldMetadata | None) -> list[str]:
+    """The comment naming the ``default_factory`` that makes ``fm``'s default, if one does.
+
+    The template shows no default a factory makes: showing it would mean calling the
+    factory, which is the app's code (#1099).
+    """
+    return ["# default: from default_factory"] if fm and fm.default_factory is not None else []
+
+
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
     """Warn that the app may not see the first key of a BOM-saved file.
 
@@ -3494,7 +3503,7 @@ class Validator:
             comment saying so instead of a line that binds nothing (#951 review). Each line of
             a description or a default is a comment: a default spanning lines left its later
             lines live (#1010). A default a `default_factory` makes is named in a comment of
-            its own, never called (#1099).
+            its own: the factory is not called to show it (#1099).
         """
         lines = []
 
@@ -3526,9 +3535,7 @@ class Validator:
                 elif default is not None:
                     lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
-                    if field_meta and field_meta.default_factory is not None:
-                        # Named, not called: the factory is the app's code (#1099).
-                        lines.append("# default: from default_factory")
+                    lines.extend(_factory_note(field_meta))
                     # A quoted key can span lines: each of them stays a comment.
                     lines.extend(_comment_lines(f"{env_key}="))
                 lines.append("")

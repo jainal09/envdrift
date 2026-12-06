@@ -196,6 +196,7 @@ class TestStandIns:
             MODEL_ERROR_KEY: "building the model from this file raised RuntimeError and did "
             "not finish (re-run the model directly for details)"
         }
+        assert result.warnings == []
 
     def test_a_read_of_another_stand_in_that_python_itself_refuses_does_not_pass(
         self, tmp_path, monkeypatch

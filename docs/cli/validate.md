@@ -39,10 +39,12 @@ Type validation mirrors what the real app does at startup:
   for `port`). `populate_by_name=True` and `validate_by_name=True` also accept the field's
   own name alongside an alias, and `validate_by_alias=False` binds only the field's name.
   Undeclared empty variables (`LEGACY_FLAG=`) are ignored as extras even under
-  `extra="forbid"`, matching `DotEnvSettingsSource`. So, when `env_prefix` is set, is a
-  variable whose name, folded unless `case_sensitive=True`, is a field's name as declared:
-  the app skips `PORT=5` for `port` under `env_prefix="MYAPP_"`, which does not set `port`
-  either (only `MYAPP_PORT` does).
+  `extra="forbid"`, matching `DotEnvSettingsSource`. When `env_prefix` is set, a variable
+  that binds no field but whose name, folded unless `case_sensitive=True`, matches a field's
+  declared name is skipped the same way. With the default `env_prefix_target="variable"`
+  (or `"all"`), `port` binds `MYAPP_PORT` under `env_prefix="MYAPP_"`, so the app skips
+  `PORT=5`, which sets neither `port` nor an extra. Under `"alias"`, `port` binds `PORT`
+  itself.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
@@ -349,8 +351,10 @@ DATABASE_URL=
 ```
 
 A missing optional variable is written commented out, with its default (`# WORKERS=4`).
-A default that a `default_factory` makes is not shown, since making it would run the
-app's code: the line is `# TAGS=`, under a `# default: from default_factory` comment.
+The template does not call a `default_factory` to show the default it makes: the line is
+`# TAGS=`, under a `# default: from default_factory` comment. Validation itself still
+calls the factory of a field the file leaves unset, in the model it builds, as the app's
+startup does.
 
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
@@ -497,7 +501,8 @@ MISSING OPTIONAL VARIABLES (have defaults):
 ```
 
 A default that a `default_factory` makes is shown as `(default: from default_factory)`:
-validate does not call the factory, which is the app's code.
+`-v` does not call the factory to show it. Validation itself still calls the factory of a
+field the file leaves unset, in the model it builds, as the app's startup does.
 
 ## Schema Requirements
 
@@ -525,7 +530,7 @@ else:
 | Missing required vars              | Error         | Fields without defaults must exist                   |
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
-| Unexpected validator exception     | Error         | Type is reported without echoing its potentially sensitive message |
+| Unexpected model-build exception   | Error         | A validator, `model_post_init` or `default_factory` raised; only the exception type is reported |
 | Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |

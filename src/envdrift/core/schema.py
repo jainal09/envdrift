@@ -258,10 +258,6 @@ class FieldMetadata:
     # 2.14 types it as ``TypeForm[Any]``, which ``type`` rejects.
     field_type: Any
     annotation: str
-    # The ``default_factory`` that makes the field's default when the model is built.
-    # ``default`` is None then: pydantic holds ``PydanticUndefined`` there, which ``-v``
-    # and the ``--fix`` template showed as the default (#1099).
-    default_factory: Callable[..., Any] | None = None
     # The effective Pydantic validation alias used as the input key for
     # ``model_validate``. ``validation_alias`` takes precedence over ``alias``.
     alias: str | None = None
@@ -292,6 +288,11 @@ class FieldMetadata:
     # its unconsumed-extras fallback (e.g. ``env_prefix``-stripped names under
     # ``env_prefix_target="alias"`` when ``extra != "forbid"``).
     dotenv_fallback_bindings: tuple[tuple[str, str], ...] = ()
+    # The ``default_factory`` that makes the field's default when the model is built.
+    # ``default`` is None then: pydantic holds ``PydanticUndefined`` there, which ``-v``
+    # and the ``--fix`` template showed as the default (#1099). Last, so the fields
+    # before it keep their positions.
+    default_factory: Callable[..., Any] | None = None
 
     @property
     def is_optional(self) -> bool:
@@ -353,7 +354,7 @@ def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_defaul
     validates = field_info.validate_default
     if validates is None:
         validates = validate_default
-    return bool(validates) and type(field_info.default) is not annotation
+    return validates and type(field_info.default) is not annotation
 
 
 def _extract_field_metadata(
@@ -555,16 +556,17 @@ class SchemaMetadata:
     # Mirrors SettingsConfigDict(case_sensitive=...). Environment binding names
     # are folded only when False, the pydantic-settings default.
     case_sensitive: bool = False
-    # Mirrors SettingsConfigDict(env_prefix=...) when it is a string. Each field's binding
-    # names already carry it; with one set, the dotenv source also skips a .env name that
-    # is a field's name, so that name is no extra variable (#1134).
-    env_prefix: str = ""
     # Mirrors SettingsConfigDict(env_nested_delimiter / env_nested_max_split /
     # env_parse_none_str / enable_decoding) (#953).
     env_nested_delimiter: str | None = None
     env_nested_max_split: int | None = None
     env_parse_none_str: str | None = None
     enable_decoding: bool = True
+    # Mirrors SettingsConfigDict(env_prefix=...) when it is a string. Each field's binding
+    # names already carry it; with one set, the dotenv source also skips a .env name that
+    # is a field's name, so that name is no extra variable (#1134). Last, so the fields
+    # before it keep their positions.
+    env_prefix: str = ""
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )

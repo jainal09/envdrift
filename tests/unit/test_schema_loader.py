@@ -74,6 +74,19 @@ def test_field_metadata_helpers():
     assert schema.sensitive_fields == ["secret"]
 
 
+def test_added_metadata_fields_keep_the_earlier_positions():
+    """``FieldMetadata`` and ``SchemaMetadata`` are exported from ``envdrift.core``.
+
+    ``default_factory`` (#1099) and ``env_prefix`` (#1134) went in mid-class at first, which
+    moved every field after them: a caller passing those by position got the wrong one.
+    """
+    field = FieldMetadata("port", False, False, 1, None, int, "int", "PORT_IN", "APP_PORT")
+    schema = SchemaMetadata("Settings", "settings", {}, "forbid", None, False, False, False, "__")
+
+    assert (field.alias, field.env_name, field.default_factory) == ("PORT_IN", "APP_PORT", None)
+    assert (schema.env_nested_delimiter, schema.env_prefix) == ("__", "")
+
+
 def test_load_uses_service_dir(tmp_path):
     """Load should resolve modules from a provided service_dir."""
     module_path = tmp_path / "mysettings.py"

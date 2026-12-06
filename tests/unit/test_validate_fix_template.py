@@ -99,8 +99,8 @@ def test_a_default_factory_is_named_not_shown_as_pydantic_undefined(
 
     ``-v`` printed ``TAGS (default: PydanticUndefined)``, and the template
     ``# TAGS=PydanticUndefined``, which, uncommented, set ``TAGS`` to that text. The factory
-    is named, not called: it is the app's code, whose result can differ on every call or be
-    a secret (#1099).
+    is named, not called to show it: it is the app's code, whose result can differ on every
+    call or be a secret (#1099).
     """
     monkeypatch.chdir(tmp_path)
     (tmp_path / "fix_1099.py").write_text(FACTORY_SETTINGS, encoding="utf-8")
@@ -128,6 +128,70 @@ def test_a_default_factory_is_named_not_shown_as_pydantic_undefined(
         "# TAGS=",
         "",
     ], lines
+
+
+def test_showing_a_default_factory_never_calls_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``-v`` and the ``--fix`` template name a ``default_factory`` without calling it (#1099).
+
+    No model is built here, so any call would be one of theirs.
+    """
+    from rich.console import Console
+
+    from envdrift.core.validator import ValidationResult
+    from envdrift.output import rich as rich_output
+
+    calls: list[str] = []
+
+    def make_tags() -> list[str]:
+        calls.append("called")
+        return ["made"]
+
+    settings = create_model(
+        "Settings", __base__=BaseSettings, TAGS=(list[str], Field(default_factory=make_tags))
+    )
+    schema = SchemaLoader().extract_metadata(settings)
+    result = ValidationResult(valid=False, missing_optional={"TAGS"})
+    shown = io.StringIO()
+    monkeypatch.setattr(rich_output, "console", Console(file=shown, no_color=True, width=200))
+
+    template = Validator().generate_fix_template(result, schema)
+    rich_output.print_validation_result(result, Path(".env"), schema, verbose=True)
+
+    assert calls == []
+    assert template.splitlines() == [
+        "# Missing optional variables (have defaults):",
+        "# default: from default_factory",
+        "# TAGS=",
+    ]
+    assert "* TAGS (default: from default_factory)" in shown.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("kind", "label"),
+    [
+        ("no-field", ""),
+        ("default", " (default: 8080)"),
+        ("default-factory", " (default: from default_factory)"),
+        ("neither", ""),
+    ],
+)
+def test_the_verbose_default_label(kind: str, label: str) -> None:
+    """What ``-v`` writes after a missing optional variable, for each kind of default."""
+    from envdrift.core.schema import FieldMetadata
+    from envdrift.output.rich import _default_label
+
+    field_meta = FieldMetadata(
+        name="PORT",
+        required=False,
+        sensitive=False,
+        default=8080 if kind == "default" else None,
+        description=None,
+        field_type=int,
+        annotation="int",
+        default_factory=list if kind == "default-factory" else None,
+    )
+
+    assert _default_label(None if kind == "no-field" else field_meta) == label
 
 
 QUOTED_SETTINGS = """\
