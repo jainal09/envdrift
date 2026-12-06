@@ -166,6 +166,42 @@ class TestValidateCiParity:
         assert "by zero" not in out, out
 
     @pytest.mark.parametrize(
+        ("field", "expected_exit"), [("port", 0), ("PORT", 1)], ids=["field-name", "other-name"]
+    )
+    def test_an_unprefixed_field_name_is_no_extra_like_app_startup(
+        self, tmp_path, integration_env, field, expected_exit
+    ):
+        """#1134: under env_prefix and extra="forbid", ``PORT=5`` for ``port`` is no extra.
+
+        With an env_prefix, the app's dotenv source skips a name that is a field's name, and
+        loads the file: validate failed it, reporting ``PORT`` as an extra. Folded, ``PORT``
+        is ``port``, which is not the name of a field declared ``PORT``: the app rejects it.
+        """
+        _write_schema(
+            tmp_path,
+            f"""
+            from pydantic_settings import BaseSettings, SettingsConfigDict
+
+            class Settings(BaseSettings):
+                model_config = SettingsConfigDict(env_prefix="ED1134_", extra="forbid")
+                {field}: int = 1
+            """,
+        )
+        (tmp_path / ".env").write_text("PORT=5\n", encoding="utf-8")
+        child_env = {
+            k: v for k, v in integration_env.items() if not k.upper().startswith("ED1134_")
+        }
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert ("EXTRA VARIABLES (not in schema): * PORT" in out) is (expected_exit == 1), out
+
+    @pytest.mark.parametrize(
         ("config", "field"),
         [
             ("", 'ENVDRIFT_TEST_952_KEY: str = Field("", min_length=1)'),

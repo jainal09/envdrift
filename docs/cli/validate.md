@@ -39,7 +39,10 @@ Type validation mirrors what the real app does at startup:
   for `port`). `populate_by_name=True` and `validate_by_name=True` also accept the field's
   own name alongside an alias, and `validate_by_alias=False` binds only the field's name.
   Undeclared empty variables (`LEGACY_FLAG=`) are ignored as extras even under
-  `extra="forbid"`, matching `DotEnvSettingsSource`.
+  `extra="forbid"`, matching `DotEnvSettingsSource`. So, when `env_prefix` is set, is a
+  variable whose name, folded unless `case_sensitive=True`, is a field's name as declared:
+  the app skips `PORT=5` for `port` under `env_prefix="MYAPP_"`, which does not set `port`
+  either (only `MYAPP_PORT` does).
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and

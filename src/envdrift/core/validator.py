@@ -536,11 +536,19 @@ def _is_declared_or_exempt_var(
     schema_names: set[str],
     nested_prefixes: tuple[str, ...],
 ) -> bool:
-    """Whether ``name`` is bound by the schema or exempt from extra-var reporting."""
+    """Whether ``name`` is bound by the schema or exempt from extra-var reporting.
+
+    ``DotEnvSettingsSource`` passes no empty value through as an extra, and, with an
+    ``env_prefix`` set, no name that is a field's name as declared once folded (unless the
+    schema is case-sensitive): ``PORT=5`` for ``port`` under ``env_prefix="APP_"`` was an
+    extra, which failed a file the app loads under ``extra="forbid"`` (#1134).
+    """
     norm_name = _normalize_env_name(name, schema.case_sensitive)
     if norm_name in schema_names:
         return True
     if env_var.value == "" or is_dotenvx_public_key_var(name):
+        return True
+    if schema.env_prefix and norm_name in schema.fields:
         return True
     return bool(nested_prefixes) and norm_name.startswith(nested_prefixes)
 

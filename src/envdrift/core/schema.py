@@ -533,6 +533,10 @@ class SchemaMetadata:
     # Mirrors SettingsConfigDict(case_sensitive=...). Environment binding names
     # are folded only when False, the pydantic-settings default.
     case_sensitive: bool = False
+    # Mirrors SettingsConfigDict(env_prefix=...) when it is a string. Each field's binding
+    # names already carry it; with one set, the dotenv source also skips a .env name that
+    # is a field's name, so that name is no extra variable (#1134).
+    env_prefix: str = ""
     # Mirrors SettingsConfigDict(env_nested_delimiter / env_nested_max_split /
     # env_parse_none_str / enable_decoding) (#953).
     env_nested_delimiter: str | None = None
@@ -797,6 +801,7 @@ def _extract_model_config(
         model_class=settings_cls,
         env_ignore_empty=bool(_config_value(model_config, "env_ignore_empty", False)),
         case_sensitive=case_sensitive,
+        env_prefix=_non_empty_str(_config_value(model_config, "env_prefix")) or "",
         env_nested_delimiter=_non_empty_str(_config_value(model_config, "env_nested_delimiter")),
         env_nested_max_split=_optional_int(_config_value(model_config, "env_nested_max_split")),
         env_parse_none_str=parse_none_str,
