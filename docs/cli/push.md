@@ -105,8 +105,10 @@ fails (exit 1, no success banner) rather than report a false success:
   its mark, so `git status` would show nothing and the new ciphertext would never be
   committed. So when that index marks the file, `push` exits 1 (which stops the commit)
   with `<file> is encrypted, but git may not see its new ciphertext: ...`, naming the
-  index git gave the hook. Run `envdrift push` outside the commit (with the same
-  `GIT_INDEX_FILE` when the commit had one), or lift the mark before you commit with
+  index git gave the hook. That index is gone once the commit ends, so never set
+  `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
+  or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),
+  if you did. Or lift the mark before you commit with
   `git update-index --no-skip-worktree <file>`, then commit the file. A plain `git commit`
   gives its hooks the index it keeps itself, where the lift lasts. In secrets-only mode
   `push` encrypts every file first and then names each one whose mark git keeps.
