@@ -44,6 +44,10 @@ exit code (dotenvx can exit `0` without encrypting):
   dotenvx as `./-dash.env` so its CLI cannot misparse the name as flags
   (which previously fabricated a different file full of placeholder secrets).
   Use `envdrift encrypt -- -dash.env` so envdrift's own CLI accepts the name.
+  A path that starts with whitespace, such as a folder whose name is a space and
+  then `partial`, gets the same `./`: dotenvx trims that whitespace off the file it
+  encrypts but not off its keys file, so it failed, or encrypted a placeholder file
+  it made in `partial/`.
 - **Refuses filenames dotenvx cannot turn into a valid key name.** dotenvx derives
   `DOTENV_PRIVATE_KEY_<NAME>` from the filename, so a name with a space or
   non-ASCII character (e.g. `my secrets.env`, `café.env`) encrypts cleanly yet is

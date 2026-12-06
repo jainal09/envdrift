@@ -42,7 +42,10 @@ next to each `secret_file` in combine mode, and in secrets-only mode the
 recursive pattern like `**/.env*` gets one key file per folder). The entries are
 relative to the repository root, so they still match when `push` runs from a
 subdirectory, and gitignore syntax in a path is escaped (a folder named `[prod]` is
-written `\[prod]`), so each entry matches exactly that file. Each entry goes in the
+written `\[prod]`), so each entry matches exactly that file. An entry is compared with
+the lines already there as git reads them: git drops trailing spaces but keeps a leading
+one, so a `partial/.env.keys` line is no entry for the keys file of a folder whose name
+is a space and then `partial`, and that entry is added. Each entry goes in the
 `.gitignore` of the repository the file is in: for a file in a git submodule, the
 submodule's, since `git add` there never reads the superproject's `.gitignore`. In
 combine mode it also adds each `combined_file` to `.gitignore`. `pull-partial` adds

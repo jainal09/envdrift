@@ -583,6 +583,53 @@ class TestEnsureGitignoreEntries:
         assert gitignore.read_bytes() == content
 
     @pytest.mark.parametrize(
+        ("existing", "path"),
+        [
+            ("partial/.env.keys", " partial/.env.keys"),
+            ("partial/.env.keys", "\tpartial/.env.keys"),
+            ("partial/.env.keys\t", "partial/.env.keys"),
+        ],
+        ids=["leading-space", "leading-tab", "trailing-tab"],
+    )
+    def test_a_line_git_reads_as_another_pattern_is_no_entry_for_the_path(
+        self, tmp_path: Path, existing: str, path: str
+    ) -> None:
+        """git keeps a leading space or tab, and a trailing tab, as part of a pattern (#1118).
+
+        The lines were compared stripped, so ``partial/.env.keys``, which envdrift wrote
+        before it kept a ``secret_file``'s leading space, counted as the entry for
+        `` partial/.env.keys``: nothing was added, and the private key stayed stageable.
+        """
+        if sys.platform == "win32" and "\t" in path + existing:
+            pytest.skip("a tab is not a valid Windows file name character")
+        repo = tmp_path.resolve()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+        gitignore = repo / ".gitignore"
+        gitignore.write_text(f"{existing}\n", encoding="utf-8")
+        assert _check_ignore(repo, path) == 1
+
+        added = ensure_gitignore_entries([repo / path])
+
+        assert added == [path]
+        assert gitignore.read_text(encoding="utf-8") == f"{existing}\n{path}\n"
+        assert _check_ignore(repo, path) == 0
+        assert ensure_gitignore_entries([repo / path]) == []
+
+    def test_an_entry_git_reads_without_its_trailing_spaces_is_not_added_again(
+        self, tmp_path: Path
+    ) -> None:
+        """git drops a line's trailing spaces, so the line is the entry: a negated rule keeps
+        git from ignoring the file, and only the line comparison stops a second copy."""
+        repo = tmp_path.resolve()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+        gitignore = repo / ".gitignore"
+        content = b"partial/.env.keys  \n!partial/.env.keys\n"
+        gitignore.write_bytes(content)
+
+        assert ensure_gitignore_entries([repo / "partial/.env.keys"]) == []
+        assert gitignore.read_bytes() == content
+
+    @pytest.mark.parametrize(
         ("path", "decoy"),
         [
             ("config/[prod]/.env.keys", "config/p/.env.keys"),

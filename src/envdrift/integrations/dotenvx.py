@@ -219,9 +219,16 @@ def _dash_safe_path(path: Path | str) -> str:
     The ``./`` prefix is built literally (not via ``Path``): path arithmetic
     normalizes ``./-dash.env`` back to ``-dash.env``, which would silently
     defeat the protection.
+
+    A path that starts with whitespace gets the prefix too. dotenvx trims the
+    whitespace JavaScript's ``trim`` does (a tab, a no-break space, a BOM...)
+    off the file it encrypts (``-f``) but not off its keys file (``-fk``), so
+    for `` partial/.env.secret`` it wrote `` partial/.env.keys`` and then
+    failed with ENOENT on ``partial/.env.secret``, or encrypted a placeholder
+    file it made there and left the real one plaintext (#1118).
     """
     text = str(path)
-    if text.startswith("-"):
+    if text.startswith(("-", "\ufeff")) or text[:1].isspace():
         return f".{os.sep}{text}"
     return text
 

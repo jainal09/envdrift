@@ -182,6 +182,16 @@ def test_dash_safe_path_prefixes_leading_dash():
     assert _dash_safe_path(Path("-dash.env")) == f".{os.sep}-dash.env"
 
 
+@pytest.mark.parametrize("lead", [" ", "\t", "\u00a0", "\ufeff", "\u3000", "\u2028"])
+def test_dash_safe_path_prefixes_leading_whitespace(lead):
+    """#1118: dotenvx trims JavaScript's whitespace (the BOM included) off ``-f`` only."""
+    from envdrift.integrations.dotenvx import _dash_safe_path
+
+    path = f"{lead}partial/.env.keys"
+    assert _dash_safe_path(path) == f".{os.sep}{path}"
+    assert _dash_safe_path(f"partial{lead}/.env.keys") == f"partial{lead}/.env.keys"
+
+
 def test_dash_safe_path_passes_through_normal_paths(tmp_path):
     """#474: normal relative and absolute paths are passed through unchanged."""
     from envdrift.integrations.dotenvx import _dash_safe_path

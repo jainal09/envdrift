@@ -231,6 +231,43 @@ def test_encrypt_leading_dash_filename_roundtrips(
     assert "API_KEY=abc123" in dash_file.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "lead",
+    [" ", "\t", "\u00a0", "\ufeff", "\u3000"],
+    ids=["space", "tab", "no-break-space", "bom", "ideographic-space"],
+)
+def test_encrypt_a_file_in_a_folder_whose_name_starts_with_whitespace_roundtrips(
+    tmp_path: Path,
+    integration_pythonpath: str,
+    dotenvx_on_path: str,
+    lead: str,
+) -> None:
+    """#1118: dotenvx trimmed the folder's leading whitespace off ``-f``, not off ``-fk``.
+
+    It wrote the keys file in the real folder, then failed with ENOENT on the trimmed
+    path, so the file could not be encrypted at all.
+    """
+    if os.name == "nt" and lead == "\t":
+        pytest.skip("a tab is not a valid Windows file name character")
+    folder = tmp_path / f"{lead}partial"
+    folder.mkdir()
+    env_file = folder / ".env.production"
+    env_file.write_text("API_KEY=abc123\n", encoding="utf-8")
+    target = f"{lead}partial/.env.production"
+
+    result = _run_envdrift(["encrypt", target], cwd=tmp_path, pythonpath=integration_pythonpath)
+
+    assert result.returncode == 0, _flat(result.stdout + result.stderr)
+    content = env_file.read_text(encoding="utf-8")
+    assert "API_KEY=encrypted:" in content and "abc123" not in content, content
+    assert sorted(p.name for p in folder.iterdir()) == [".env.keys", ".env.production"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [folder.name]
+
+    decrypted = _run_envdrift(["decrypt", target], cwd=tmp_path, pythonpath=integration_pythonpath)
+    assert decrypted.returncode == 0, _flat(decrypted.stdout + decrypted.stderr)
+    assert "API_KEY=abc123" in env_file.read_text(encoding="utf-8")
+
+
 def test_envdrift_written_env_keys_header_matches_dotenvx(
     tmp_path: Path,
     dotenvx_on_path: str,
