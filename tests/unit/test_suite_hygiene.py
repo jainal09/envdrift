@@ -14,6 +14,8 @@ These tests pin the lane contract the suite is built on:
    the same process never gets a vault client that cannot fail.
 4. No test is unconditionally ``pytest.mark.skip``-ed without a tracking
    issue reference (dead tests must be visible).
+5. The Integration Tests job, the only one that installs the binaries,
+   collects every ``integration`` test, wherever it lives (#1121).
 
 Each check drives the real pytest (as a subprocess) or scans the real test
 tree -- nothing about the behavior under test is mocked.
@@ -24,14 +26,21 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 from typing import TypeGuard
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "tests"
+INTEGRATION_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "integration-tests.yml"
+# Flags that change only how much pytest prints: ``--collect-only -q`` prints a node id per line,
+# which a ``-v`` from the workflow would undo.
+_VERBOSITY_FLAGS = frozenset({"-v", "-vv", "-vvv", "--verbose", "-q", "-qq", "--quiet"})
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -119,6 +128,41 @@ def test_scanner_binary_integration_classes_run_in_integration_lane() -> None:
     assert missing == [], (
         f"Scanner integration classes not selected by -m integration: {missing}\n"
         f"stdout:\n{result.stdout}"
+    )
+
+
+def _integration_job_pytest_args() -> list[str]:
+    """The arguments the Integration Tests job gives pytest, less its verbosity flags."""
+    workflow = yaml.safe_load(INTEGRATION_WORKFLOW.read_text(encoding="utf-8"))
+    commands = [
+        words
+        for step in workflow["jobs"]["integration-tests"]["steps"]
+        for line in step.get("run", "").replace("\\\n", " ").splitlines()
+        if "pytest" in (words := shlex.split(line, comments=True))
+    ]
+    assert len(commands) == 1, f"expected one pytest run in the Integration Tests job: {commands}"
+    words = commands[0]
+    return [word for word in words[words.index("pytest") + 1 :] if word not in _VERBOSITY_FLAGS]
+
+
+def test_the_integration_job_collects_every_integration_test() -> None:
+    """The job that installs the binaries must run every ``integration`` test (#1121).
+
+    The Integration Tests job is the only one that installs dotenvx, sops and the secret
+    scanners, and it collected only ``tests/integration/``. The real-binary scanner tests in
+    ``tests/scanner`` are marked ``integration`` and skip-gated on their binary, so every CI run
+    skipped them: the other lanes that collect them install no binary.
+    """
+    marked = _collected_node_ids(_run_pytest("-m", "integration", "--collect-only", "-q"))
+    in_job = _collected_node_ids(
+        _run_pytest(*_integration_job_pytest_args(), "--collect-only", "-q")
+    )
+
+    assert marked, "no test is marked integration"
+    missing = sorted(set(marked) - set(in_job))
+    assert missing == [], (
+        f"{len(missing)} integration test(s) are left out by the Integration Tests job, the only "
+        "job that installs the binaries they need:\n" + "\n".join(missing)
     )
 
 

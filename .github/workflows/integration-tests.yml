@@ -286,7 +286,11 @@ jobs:
           # trick previously set here is ignored by the Azure SDK (#484).
           AZURE_KEYVAULT_URL: https://localhost:8443
         run: |
-          uv run pytest tests/integration/ \
+          # -m integration, not tests/integration/: this is the only job that installs the
+          # binaries, and an integration test outside tests/integration/ (the real-binary
+          # scanner classes in tests/scanner) was skipped in every other lane (#1121).
+          # tests/unit/test_suite_hygiene.py fails CI if this run leaves one out.
+          uv run pytest -m integration \
             -v \
             --tb=short \
             --timeout=300 \
