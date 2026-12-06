@@ -19,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from tests.helpers import native_path
+from tests.helpers import native_path, write_hook
 
 pytestmark = [
     pytest.mark.integration,
@@ -121,9 +121,7 @@ def _commit_the_encrypted_secret(
     assert _flag(git_repo, env, secret) == "S"
     with (git_repo / secret).open("a", encoding="utf-8") as handle:
         handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
-    pre_commit = git_repo / ".git" / "hooks" / "pre-commit"
-    pre_commit.write_text(f"#!/bin/sh\nexec {hook}\n", encoding="utf-8")
-    pre_commit.chmod(0o755)
+    write_hook(git_repo / ".git" / "hooks" / "pre-commit", f"#!/bin/sh\nexec {hook}\n")
     (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
     return secret
 
@@ -182,10 +180,18 @@ def test_push_in_a_partial_commits_hook_names_the_file_git_keeps_marked(
 def test_lock_in_a_partial_commits_hook_names_the_file_git_keeps_marked(
     git_repo: Path, integration_env: dict[str, str], encrypted: bool
 ) -> None:
-    """``lock --all`` lifts the mark the same way. For a secret file that was encrypted
-    already, but still marked, the error escaped lock as a traceback."""
+    """``lock --all`` lifts the mark the same way, and exits 1 with the error. For a secret
+    file that was encrypted already, but still marked, the error escaped lock as a traceback.
+
+    The hook says how lock exited, so the test sees lock's own exit code, not only git's.
+    """
     env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
     secret = _commit_the_encrypted_secret(git_repo, env, hook="envdrift lock --all --force")
+    write_hook(
+        git_repo / ".git" / "hooks" / "pre-commit",
+        '#!/bin/sh\nenvdrift lock --all --force\nstatus=$?\necho "lock exited $status"\n'
+        "exit $status\n",
+    )
     if encrypted:
         _assert_push_outside_the_commit_lifts_the_mark(git_repo, env, secret)
         _git(git_repo, env, "update-index", "--skip-worktree", "--", secret)
@@ -196,6 +202,7 @@ def test_lock_in_a_partial_commits_hook_names_the_file_git_keeps_marked(
 
     out = _out(commit)
     assert commit.returncode != 0, out
+    assert "lock exited 1" in out, out
     assert "Traceback" not in out, out
     assert _NEW_VALUE not in (git_repo / secret).read_text(encoding="utf-8")
     assert _flag(git_repo, env, secret) == "S"

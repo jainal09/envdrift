@@ -39,6 +39,7 @@ from envdrift.core.partial_encryption import (
     push_secrets_only,
     unprotected_reason,
 )
+from tests.helpers import write_hook
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -330,11 +331,9 @@ def _commit_with_a_marking_hook(
         "print('MARKED=' + str(marked)); marked or print('REASON=' + unprotected_reason(path))"
     )
     python = Path(sys.executable).as_posix()
-    (hooks / "pre-commit").write_text(f'#!/bin/sh\nexec "{python}" -c "{mark}"\n', encoding="utf-8")
-    (hooks / "pre-commit").chmod(0o755)
+    write_hook(hooks / "pre-commit", f'#!/bin/sh\nexec "{python}" -c "{mark}"\n')
     if kind.startswith("aborted"):
-        (hooks / "commit-msg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        (hooks / "commit-msg").chmod(0o755)
+        write_hook(hooks / "commit-msg", "#!/bin/sh\nexit 1\n")
     env = _outside_the_hook()
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
@@ -350,6 +349,16 @@ def _commit_with_a_marking_hook(
         capture_output=True,
         text=True,
     )
+
+
+def test_the_hooks_these_tests_write_end_their_lines_with_lf(tmp_path: Path) -> None:
+    """``write_text`` writes CRLF on Windows, where sh then ran ``exec ...\\r``: the hooks the
+    tests write, here and in the e2e tests, keep LF line ends on every OS (``write_hook``)."""
+    hook = tmp_path / "pre-commit"
+
+    write_hook(hook, "#!/bin/sh\nexec envdrift push\n")
+
+    assert hook.read_bytes() == b"#!/bin/sh\nexec envdrift push\n"
 
 
 @pytest.mark.parametrize("kind", list(_COMMITS))
@@ -825,7 +834,10 @@ def test_lock_in_a_commits_hook_names_the_mark_git_keeps_on_an_encrypted_file(
 ) -> None:
     """``lock --all`` lifts the mark of a secret file that is encrypted already, as push does.
 
-    The error escaped lock's partial-encryption step, and lock crashed with a traceback.
+    The error escaped lock's partial-encryption step, and lock crashed with a traceback. This
+    checks the step in-process; ``test_lock_in_a_partial_commits_hook_names_the_file_git_keeps_
+    marked`` (tests/integration/test_push_in_a_commit_hook_e2e.py) runs ``envdrift lock --all``
+    from a real hook, and checks that it exits 1 with the error.
     """
     from envdrift.cli_commands.sync_lock_partial import _lock_partial_secret
 
