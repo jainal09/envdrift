@@ -136,7 +136,7 @@ instead of the marker contract.
 - Every file under `tests/integration/` carries `pytest.mark.integration` — the `-m` selectors decide lanes, not directory layout.
 - Real-binary `Test*Integration` classes (e.g. in `tests/scanner/`) are marked `integration` and skip-gate on the binary, so each
   runs in exactly one lane.
-- The Integration Tests workflow, the only CI job that installs dotenvx, sops and the secret scanners, selects with `-m integration`
+- The Integration Tests workflow, which installs dotenvx, sops and the secret scanners, selects with `-m integration`
   across the whole tree, not `tests/integration/`, so an integration test outside that directory runs where its binary is
   installed ([#1121](https://github.com/jainal09/envdrift/issues/1121)).
 - Mock-SDK fixtures that `importlib.reload()` a vault provider module must reload it again on teardown so the real SDK bindings are

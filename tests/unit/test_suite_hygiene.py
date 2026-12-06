@@ -14,8 +14,8 @@ These tests pin the lane contract the suite is built on:
    the same process never gets a vault client that cannot fail.
 4. No test is unconditionally ``pytest.mark.skip``-ed without a tracking
    issue reference (dead tests must be visible).
-5. The Integration Tests job, the only one that installs the binaries,
-   collects every ``integration`` test, wherever it lives (#1121).
+5. The Integration Tests job, which installs the binaries, collects every
+   ``integration`` test, wherever it lives (#1121).
 
 Each check drives the real pytest (as a subprocess) or scans the real test
 tree -- nothing about the behavior under test is mocked.
@@ -33,6 +33,7 @@ import textwrap
 from pathlib import Path
 from typing import TypeGuard
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -52,8 +53,8 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-def _run_pytest(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run the real pytest as a subprocess from the repo root."""
+def _run_pytest(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
+    """Run the real pytest as a subprocess from the repo root, or from ``cwd``."""
     cmd = [
         sys.executable,
         "-m",
@@ -65,7 +66,7 @@ def _run_pytest(*args: str) -> subprocess.CompletedProcess[str]:
     ]
     return subprocess.run(
         cmd,
-        cwd=REPO_ROOT,
+        cwd=cwd,
         env=_subprocess_env(),
         capture_output=True,
         text=True,
@@ -76,6 +77,28 @@ def _run_pytest(*args: str) -> subprocess.CompletedProcess[str]:
 def _collected_node_ids(result: subprocess.CompletedProcess[str]) -> list[str]:
     """Extract collected test node ids from ``--collect-only -q`` output."""
     return [line.strip() for line in result.stdout.splitlines() if "::" in line]
+
+
+def _output(result: subprocess.CompletedProcess[str]) -> str:
+    """What an inner pytest run printed, for a failure message."""
+    return f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def _collected(*args: str) -> list[str]:
+    """The node ids that ``pytest --collect-only`` selects with ``args``, all of them.
+
+    A module pytest cannot import does not stop it listing the tests of the others: it exits 2
+    after them. Read without the exit code, that partial list passed for the whole selection, so
+    the run must exit 0, and select some test.
+    """
+    result = _run_pytest(*args, "--collect-only", "-q")
+    selection = shlex.join(args)
+    assert result.returncode == pytest.ExitCode.OK, (
+        f"collecting with `{selection}` exited {result.returncode}, not 0:\n{_output(result)}"
+    )
+    collected = _collected_node_ids(result)
+    assert collected, f"collecting with `{selection}` selected no test:\n{_output(result)}"
+    return collected
 
 
 def test_integration_tree_is_excluded_from_unit_lane() -> None:
@@ -98,6 +121,9 @@ def test_integration_tree_is_excluded_from_unit_lane() -> None:
         f"{len(leaked)} test(s) under tests/integration/ leak into the unit lane "
         f"(missing pytest.mark.integration):\n" + "\n".join(leaked)
     )
+    # Selecting none of them is exit 5. A module pytest cannot import is exit 2, and hides its
+    # tests from the list above.
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, _output(result)
 
 
 def test_scanner_binary_integration_classes_run_in_integration_lane() -> None:
@@ -108,15 +134,7 @@ def test_scanner_binary_integration_classes_run_in_integration_lane() -> None:
     (binary absent) AND deselected from the integration lane -- running in no
     CI lane at all.
     """
-    result = _run_pytest(
-        "tests/scanner",
-        "-m",
-        "integration",
-        "--collect-only",
-        "-q",
-    )
-
-    collected = "\n".join(_collected_node_ids(result))
+    collected = "\n".join(_collected("tests/scanner", "-m", "integration"))
     expected_classes = [
         "TestGitleaksIntegration",
         "TestTrufflehogIntegration",
@@ -127,7 +145,7 @@ def test_scanner_binary_integration_classes_run_in_integration_lane() -> None:
     missing = [cls for cls in expected_classes if cls not in collected]
     assert missing == [], (
         f"Scanner integration classes not selected by -m integration: {missing}\n"
-        f"stdout:\n{result.stdout}"
+        f"collected:\n{collected}"
     )
 
 
@@ -148,22 +166,74 @@ def _integration_job_pytest_args() -> list[str]:
 def test_the_integration_job_collects_every_integration_test() -> None:
     """The job that installs the binaries must run every ``integration`` test (#1121).
 
-    The Integration Tests job is the only one that installs dotenvx, sops and the secret
-    scanners, and it collected only ``tests/integration/``. The real-binary scanner tests in
-    ``tests/scanner`` are marked ``integration`` and skip-gated on their binary, so every CI run
-    skipped them: the other lanes that collect them install no binary.
+    The Integration Tests job installs dotenvx, sops and the secret scanners, and it collected
+    only ``tests/integration/``. The real-binary scanner tests in ``tests/scanner`` are marked
+    ``integration`` and skip-gated on their binary, so every CI run skipped them: the other
+    jobs that collect them install no binary.
     """
-    marked = _collected_node_ids(_run_pytest("-m", "integration", "--collect-only", "-q"))
-    in_job = _collected_node_ids(
-        _run_pytest(*_integration_job_pytest_args(), "--collect-only", "-q")
-    )
+    marked = _collected("-m", "integration")
+    in_job = _collected(*_integration_job_pytest_args())
 
-    assert marked, "no test is marked integration"
     missing = sorted(set(marked) - set(in_job))
     assert missing == [], (
-        f"{len(missing)} integration test(s) are left out by the Integration Tests job, the only "
-        "job that installs the binaries they need:\n" + "\n".join(missing)
+        f"{len(missing)} integration test(s) are left out by the Integration Tests job, which "
+        "installs the binaries they need:\n" + "\n".join(missing)
     )
+
+
+_JOB_SELECTING_BY_MARKER = """\
+jobs:
+  integration-tests:
+    steps:
+      - name: Run integration tests
+        run: |
+          uv run pytest -m integration \\
+            -v
+"""
+
+
+@pytest.mark.parametrize("imports", [True, False], ids=["module-imports", "collection-error"])
+def test_a_collection_error_fails_the_integration_job_check(tmp_path: Path, imports: bool) -> None:
+    """Guard the guard: a test pytest cannot collect must fail the check above, not pass it.
+
+    pytest lists the tests of every module it can import, then exits 2 for the one it cannot.
+    Read without the exit code, both runs gave the same incomplete list and the check passed,
+    though neither collected the test of that module. The check runs here in a tree of its own,
+    whose job selects with ``-m integration``, with an integration test outside
+    ``tests/integration/`` whose module imports, or does not.
+    """
+    workflow = tmp_path / ".github" / "workflows" / "integration-tests.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(_JOB_SELECTING_BY_MARKER, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\nmarkers = ["integration: a binary"]\n',
+        encoding="utf-8",
+    )
+    test_module = (
+        "import pytest\n\npytestmark = pytest.mark.integration\n\n\ndef test_it():\n    pass\n"
+    )
+    for directory in ("integration", "scanner", "unit"):
+        (tmp_path / "tests" / directory).mkdir(parents=True)
+    (tmp_path / "tests" / "integration" / "test_in_tree.py").write_text(
+        test_module, encoding="utf-8"
+    )
+    missing_import = "" if imports else "import a_module_no_environment_has  # noqa: F401\n"
+    (tmp_path / "tests" / "scanner" / "test_out_of_tree.py").write_text(
+        missing_import + test_module, encoding="utf-8"
+    )
+    hygiene = tmp_path / "tests" / "unit" / Path(__file__).name
+    hygiene.write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
+
+    result = _run_pytest(
+        f"tests/unit/{hygiene.name}::test_the_integration_job_collects_every_integration_test",
+        cwd=tmp_path,
+    )
+
+    if imports:
+        assert result.returncode == pytest.ExitCode.OK, _output(result)
+    else:
+        assert result.returncode == pytest.ExitCode.TESTS_FAILED, _output(result)
+        assert "exited 2, not 0" in result.stdout, _output(result)
 
 
 # Checker script for test_vault_unit_tests_restore_real_provider_modules.
