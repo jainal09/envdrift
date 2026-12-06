@@ -88,7 +88,12 @@ Type validation mirrors what the real app does at startup:
   assign the same key again through another of the field's aliases (`LEGACY__HOST` after
   `PRIMARY__HOST`). Or a
   field declared later writes the same input key: the model then reads that later field's
-  value, so the earlier field's nested input is not checked.
+  value, so the earlier field's nested input is not checked. Every field that reads that key
+  (one field's name can be another's alias) gets the value of the field declared last that
+  writes it, so an error there is judged on that field's inputs and reported under it,
+  whichever field raised it. Its encrypted keys excuse the error only when they would for
+  each field that reads the key, and an earlier field's encrypted value, written over,
+  excuses nothing.
 - A field read from inside a JSON value, by an `AliasPath` with more than one component such
   as `AliasPath("PAYLOAD", "token")`, is read the way pydantic-settings reads it. The value
   of `PAYLOAD` is JSON-decoded, and one that is not JSON fails validation as it stops the

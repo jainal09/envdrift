@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, is_dataclass, replace
 from decimal import Decimal
 from enum import Enum
 from types import UnionType
@@ -2889,6 +2889,7 @@ def _record_constraint_errors(
     ciphertext_fields: Collection[str] = (),
     stand_ins: Collection[str] = (),
     nested_state: _NestedConstraintState | None = None,
+    key_writers: Mapping[str, str] | None = None,
 ) -> None:
     """Map a constraint-pass ValidationError onto field or model type_errors.
 
@@ -2899,7 +2900,9 @@ def _record_constraint_errors(
     the model has its own checks, such a field already has its error, which says
     they could not run on it (``_model_with_stand_ins``).
 
-    A field in ``stand_ins`` was given a stand-in (``_constraint_message``).
+    A field in ``stand_ins`` was given a stand-in (``_constraint_message``). An error at an
+    input key several fields read is judged on the value of ``key_writers``' field there
+    (``_shared_key_message``).
     """
     ctx = _ConstraintErrorContext(
         left_out=ciphertext_fields,
@@ -2915,18 +2918,67 @@ def _record_constraint_errors(
         if fm.alias is not None
         for input_key in _field_input_keys(fm)
     }
+    shared = _shared_keys(schema, key_writers or {})
+    field_at = {**alias_to_field, **{key: writer for key, (writer, _) in shared.items()}}
     errors = exc.errors()
     unions = {name for name, fm in schema.fields.items() if _is_union_of_several(fm.field_type)}
-    passing = _unions_passing_with_encrypted_inputs(errors, alias_to_field, unions, ctx)
+    # An error at a shared key may be any reader's: no one union's members judge it.
+    own = [err for err in errors if _error_key(err) not in shared]
+    passing = _unions_passing_with_encrypted_inputs(own, field_at, unions, ctx)
     for err in errors:
-        entry = _constraint_error_entry(schema, alias_to_field, err)
-        judged = _as_judged(err, entry, unions, passing)
-        if entry is None or judged is None:
+        entry = _constraint_error_entry(schema, field_at, err)
+        if entry is None:
             continue
-        message = _constraint_message(judged, entry, ctx)
+        key = _error_key(err)
+        if key in shared:
+            message = _shared_key_message(err, entry, ctx, shared[key])
+        else:
+            judged = _as_judged(err, entry, unions, passing)
+            message = None if judged is None else _constraint_message(judged, entry, ctx)
         if message is not None:
             # Don't override a base-type message the heuristic already set.
             result.type_errors.setdefault(entry[0], message)
+
+
+def _error_key(err: Mapping[str, Any]) -> str | None:
+    """The input key a constraint-pass error is at, or None for a model-level error."""
+    loc = err.get("loc") or ()
+    return str(loc[0]) if loc else None
+
+
+def _shared_keys(
+    schema: SchemaMetadata, key_writers: Mapping[str, str]
+) -> dict[str, tuple[str, list[str]]]:
+    """Each input key several fields read and one writes: the writer, and the readers.
+
+    One field's name can be another's alias (``db``, and ``other`` with ``alias="db"``).
+    """
+    readers: dict[str, list[str]] = {}
+    for name, fm in schema.fields.items():
+        for key in dict.fromkeys(_field_input_keys(fm)):
+            readers.setdefault(key, []).append(name)
+    return {
+        key: (key_writers[key], names)
+        for key, names in readers.items()
+        if len(names) > 1 and key in key_writers
+    }
+
+
+def _key_writers(
+    schema: SchemaMetadata,
+    key_owners: Mapping[str, set[str]],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+) -> dict[str, str]:
+    """The field whose value the model reads at each input key the file sets.
+
+    pydantic-settings writes each field's value under its key in declaration order, so the
+    last field that writes a key, with ciphertext too, writes what every reader of it gets.
+    """
+    order = {name: index for index, name in enumerate(schema.fields)}
+    writing: dict[str, set[str]] = {key: set(names) for key, names in key_owners.items()}
+    for name, (key, _) in ciphertext_fields.items():
+        writing.setdefault(key, set()).add(name)
+    return {key: max(names, key=order.__getitem__) for key, names in writing.items() if names}
 
 
 def _as_judged(
@@ -3297,19 +3349,92 @@ def _constraint_message(
     (``len(loc) > 1``, e.g. under ``env_nested_delimiter`` or ``AliasPath``) are reported here
     unless the nested leaf was encrypted.
     """
+    if _suppress_for_encryption(err, entry[0], tuple(err.get("loc") or ()), ctx):
+        return None
+    return _reported_message(err, entry, ctx)
+
+
+def _reported_message(
+    err: Mapping[str, Any],
+    entry: tuple[str, str],
+    ctx: _ConstraintErrorContext,
+) -> str | None:
+    """What to record for ``err``, which no encrypted input excuses: None for nothing."""
     field_name, message = entry
     loc = tuple(err.get("loc") or ())
-    err_type = err.get("type")
-    if _suppress_for_encryption(err, field_name, loc, ctx):
-        return None
     handled, special_msg = _missing_or_extra_message(
-        err_type, field_name, message, len(loc) > 1, ctx
+        err.get("type"), field_name, message, len(loc) > 1, ctx
     )
     if handled:
         return special_msg
     if field_name == MODEL_ERROR_KEY and ctx.stand_ins:
         return f"{message} ({_stand_in_note(ctx.stand_ins)})"
     return message
+
+
+def _shared_key_message(
+    err: Mapping[str, Any],
+    entry: tuple[str, str],
+    ctx: _ConstraintErrorContext,
+    shared: tuple[str, list[str]],
+) -> str | None:
+    """What to record for ``err`` at an input key several fields read: None for nothing.
+
+    ``shared`` is the key's writer and its readers. Each reader gets the value of the field
+    declared last that writes the key, and the error may be any reader's: judged against the
+    inputs of ``other``, a field whose alias is the name of ``db``, an error in the value
+    ``db`` writes failed a file the app loads (#1143). It is excused only when each reader
+    would excuse it, judged on the writer's inputs, and is reported under the writer, whose
+    variables set the value.
+    """
+    writer, readers = shared
+    loc = tuple(err.get("loc") or ())
+    if all(
+        _suppress_for_encryption(err, reader, loc, _as_read_by(ctx, writer, reader))
+        for reader in readers
+    ):
+        return None
+    return _reported_message(err, entry, ctx)
+
+
+def _as_read_by(ctx: _ConstraintErrorContext, writer: str, reader: str) -> _ConstraintErrorContext:
+    """``ctx`` for ``reader``, which reads the value ``writer`` writes at a key both read.
+
+    ``writer``'s inputs judge an error there, under ``reader``'s type, and ``reader``'s own,
+    written over, excuse nothing: a ciphertext ``reader`` writes first once excused an error
+    in the plaintext written over it.
+    """
+    if reader == writer:
+        return ctx
+
+    def moved(names: Collection[str]) -> set[str]:
+        kept = {name for name in names if name != reader}
+        return kept | {reader} if writer in names else kept
+
+    ns = ctx.nested_state
+    if ns is not None:
+        ns = replace(
+            ns,
+            nested_var_order=[
+                (reader if name == writer else name, rel_path, is_enc)
+                for name, rel_path, is_enc in ns.nested_var_order
+                if name != reader
+            ],
+            encrypted_nested_fields=moved(ns.encrypted_nested_fields),
+            seeded_dict_fields=moved(ns.seeded_dict_fields),
+            path_fields=moved(ns.path_fields),
+            field_inputs=_moved_entry(ns.field_inputs, writer, reader),
+            field_keys=_moved_entry(ns.field_keys, writer, reader),
+        )
+    return replace(ctx, left_out=moved(ctx.left_out), nested_state=ns)
+
+
+def _moved_entry(entries: Mapping[str, Any], writer: str, reader: str) -> dict[str, Any]:
+    """``entries`` with ``writer``'s entry as ``reader``'s, in place of ``reader``'s own."""
+    moved = {name: value for name, value in entries.items() if name != reader}
+    if writer in entries:
+        moved[reader] = entries[writer]
+    return moved
 
 
 class Validator:
@@ -3614,7 +3739,10 @@ class Validator:
                 built = _build_model(model, values)
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
-            _record_constraint_errors(schema, exc, result, left_out, stand_ins, nested_state)
+            writers = _key_writers(schema, key_owners, ciphertext_fields)
+            _record_constraint_errors(
+                schema, exc, result, left_out, stand_ins, nested_state, writers
+            )
         except _ModelNotBuiltFromFileError:
             result.type_errors.setdefault(
                 MODEL_ERROR_KEY,

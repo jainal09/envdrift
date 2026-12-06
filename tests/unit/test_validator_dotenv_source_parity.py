@@ -1723,39 +1723,53 @@ class _NamedFirstMinSettings(BaseSettings):
     other: dict[str, str] = Field(default_factory=dict, alias="db")
 
 
+# ``db`` writes the key both fields read; ``other`` reads its keys as ``int``s, which
+# makes ``"1"`` and ``"+1"`` one key, short of its ``min_length``.
+class _IntKeysReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(default_factory=dict)
+    other: dict[int, str] = Field(default_factory=dict, min_length=2, alias="db")
+
+
 @pytest.mark.parametrize(
-    ("case", "known_error"),
+    "case",
     [
-        (
-            _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
-            "port: Field required",
-        ),
-        (
-            _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
-            "Dictionary should have at least 2 items after validation, not 1",
-        ),
+        _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
+        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
         # ``other`` reads the ``db`` the later ``db`` writes, encrypted ``port`` and all.
-        (
-            _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
-            "port: Field required",
-        ),
+        _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
+        # The value the model reads at ``db`` lacks what the encrypted keys do not give.
+        _AppCase(_NamedFirstSettings, ["APP_DB__HOST={secret}"], "x", False),
+        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}"], "y", False),
+        _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__HOST={secret}"], "x", False),
+        # Excused under ``db``'s ``str`` keys, the error is ``other``'s, under its ``int`` keys.
+        _AppCase(_IntKeysReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", False),
     ],
-    ids=["required", "min-length", "earlier-reader"],
+    ids=[
+        "required",
+        "min-length",
+        "earlier-reader",
+        "required-missing",
+        "min-length-short",
+        "earlier-reader-missing",
+        "every-reader-judges",
+    ],
 )
 def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase, known_error: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
 ) -> None:
-    """An error at the key ``db`` that both fields read is judged against ``other``'s inputs.
+    """An error at the key ``db`` that both fields read is judged on the value read there.
 
-    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate checks the error against
-    ``other``, which reads the same key by alias (#1143).
+    It was judged against the inputs of ``other``, which reads the key by alias, and the
+    encrypted ``APP_DB__*`` of ``db``, the field whose value the model reads there, did not
+    cover it (#1143). It is excused only when it is whichever field it came from, and is
+    reported under ``db``.
     """
     result = _app_case_result(monkeypatch, tmp_path, case)
 
-    clean = not (result.missing_required or result.extra_vars)
-    if clean and result.type_errors == {"other": known_error}:
-        pytest.xfail("an error at db is judged against other's inputs, by its alias (#1143)")
     assert result.valid is case.app_loads, result.type_errors
+    if not case.app_loads:
+        assert "db" in result.type_errors, result.type_errors
 
 
 def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
@@ -1763,13 +1777,12 @@ def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
 ) -> None:
     """``db`` writes ``{}`` over ``other``'s encrypted ``DB``, so ``other`` gets no ``port``.
 
-    The ciphertext of ``other`` is left out of the check, and validate passed (#1144).
+    The ciphertext of ``other`` is left out of the check, and validate passed (#1144). The
+    error at ``db`` is now judged on the inputs of ``db``, whose value the model reads (#1143).
     """
     case = _AppCase(_AliasFirstSettings, ["DB={secret}", "APP_DB={{}}"], '{"port": 5433}', False)
     result = _app_case_result(monkeypatch, tmp_path, case)
 
-    if result.valid:
-        pytest.xfail("a ciphertext a later field writes over still excuses its errors (#1144)")
     assert result.valid is case.app_loads, result.type_errors
 
 
