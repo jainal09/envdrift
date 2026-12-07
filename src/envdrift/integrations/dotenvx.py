@@ -1819,7 +1819,11 @@ class DotenvxWrapper:
         keys_arg = _dotenvx_path(keys_file, cwd)
         try:
             with tempfile.TemporaryDirectory(prefix="envdrift-decrypt-") as folder:
-                copy = Path(folder) / env_file.name
+                # dotenvx trims whitespace off the end of -f too, so a copy named
+                # ".env.production " was looked for as ".env.production" (#1178). It
+                # finds the key by the public key, not the name, so the copy drops it.
+                name = re.sub(r"[\s\ufeff]+\Z", "", env_file.name) or ".env"
+                copy = Path(folder) / name
                 # Bytes, so that Windows does not write the line breaks as \r\n (#946).
                 copy.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
                 args = ["decrypt", "-f", _dotenvx_path(copy, cwd), "-fk", keys_arg]
