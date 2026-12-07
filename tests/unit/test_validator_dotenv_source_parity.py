@@ -2008,6 +2008,11 @@ class _DictPathSettings(BaseSettings):
     db: dict[str, int] = Field(validation_alias=AliasPath("PAYLOAD", "db"))
 
 
+class _DictIndexPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int] = Field(validation_alias=AliasPath("PORTS", 0))
+
+
 _PATH_ENV = ("PAYLOAD", "PORTS", "TOKEN", "APP_PAYLOAD")
 
 
@@ -2051,6 +2056,8 @@ _PATH_ENV = ("PAYLOAD", "PORTS", "TOKEN", "APP_PAYLOAD")
         _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT={secret}"], "5", True),
         _AppCase(_IndexPathSettings, ["PORTS__0={secret}"], "5", False),
         _AppCase(_CasedPathSettings, ["PAYLOAD__TOKEN={secret}"], "abc", False),
+        # A complex field read by a path matches its keys exactly too (#1171 review).
+        _AppCase(_DictIndexPathSettings, ["PORTS__0={secret}"], '{"x": 1}', False),
     ],
     ids=[
         "not-json",
@@ -2081,6 +2088,7 @@ _PATH_ENV = ("PAYLOAD", "PORTS", "TOKEN", "APP_PAYLOAD")
         "encrypted-nested-deep",
         "encrypted-nested-index",
         "encrypted-nested-cased",
+        "encrypted-nested-index-complex",
     ],
 )
 def test_alias_path_value_is_decoded_and_merged_as_the_app_reads_it(

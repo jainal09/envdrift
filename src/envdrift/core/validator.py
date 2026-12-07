@@ -2141,7 +2141,8 @@ def _collect_nested_constraint_values(
         if not nested_vars:
             continue
         prefixes = _merged_nested_prefixes(field_meta, env_by_name, schema)
-        if not _nested_prefixes_for_field(field_meta, schema):
+        # A field read by a path, complex or not, reads its keys as written (#1171 review).
+        if _merges_into_path_value(field_meta, env_by_name, schema):
             state.path_fields.add(field_name)
         enc_vars, plain_vars = _partition_nested_vars(
             field_name, prefixes, nested_vars, schema, state
