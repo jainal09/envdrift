@@ -110,7 +110,7 @@ def test_the_keys_file_it_writes_is_gitignored(project, args: list[str], done: s
     out = _flat(result.output)
     assert result.exit_code == 0, result.output
     assert vault_key in (repo / "svc" / ".env.keys").read_text(encoding="utf-8")
-    assert f"Added {native_path('svc/.env.keys')} to .gitignore" in out
+    assert "Added svc/.env.keys to .gitignore" in out  # the .gitignore entry: POSIX
     assert done in out
     assert _git(repo, "check-ignore", "-q", "svc/.env.keys").returncode == 0
 
@@ -170,7 +170,7 @@ def test_a_failed_sync_gitignores_the_keys_file_it_wrote(project, args: list[str
     out = _flat(result.output)
     assert result.exit_code == 1, result.output
     assert vault_key in (repo / "new" / ".env.keys").read_text(encoding="utf-8")
-    assert f"Added {native_path('new/.env.keys')} to .gitignore" in out
+    assert "Added new/.env.keys to .gitignore" in out  # the .gitignore entry: POSIX
     assert _git(repo, "check-ignore", "-q", "new/.env.keys").returncode == 0
 
 
@@ -188,7 +188,7 @@ def test_an_interrupted_sync_gitignores_the_keys_file_it_wrote(project) -> None:
     out = _flat(result.output)
     assert result.exit_code == 130, result.output  # 128 + SIGINT, as for any Ctrl-C
     assert vault_key in (repo / "new" / ".env.keys").read_text(encoding="utf-8")
-    assert f"Added {native_path('new/.env.keys')} to .gitignore" in out
+    assert "Added new/.env.keys to .gitignore" in out  # the .gitignore entry: POSIX
     assert _git(repo, "check-ignore", "-q", "new/.env.keys").returncode == 0
     assert "stop/" not in (repo / ".gitignore").read_text(encoding="utf-8")
 

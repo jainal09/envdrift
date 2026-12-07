@@ -41,7 +41,9 @@ needs_dotenvx = pytest.mark.skipif(
 )
 
 KEY_NAME = "DOTENV_PRIVATE_KEY_PRODUCTION"
+# The keys file as envdrift names it, and the .gitignore entry it adds, which is POSIX.
 KEYS = native_path("svc/.env.keys")
+ADDED = "Added svc/.env.keys to .gitignore"
 
 # Each command writes the vault key to the mapping's keys file.
 COMMANDS = [
@@ -177,7 +179,7 @@ def test_the_keys_file_it_writes_is_not_staged(
 
     assert code == 0, out
     assert key in (repo / "svc" / ".env.keys").read_text(encoding="utf-8")
-    assert f"Added {KEYS} to .gitignore" in out
+    assert ADDED in out
     staged = _would_stage(repo)
     assert "svc/.env.production" in staged  # the dry run lists what it would stage
     assert ".env.keys" not in staged, staged
@@ -245,7 +247,7 @@ def test_a_sync_that_fails_still_keeps_the_keys_file_it_wrote_out_of_git(
 
     assert code == 1, out
     assert (repo / "svc" / ".env.keys").is_file()
-    assert f"Added {KEYS} to .gitignore" in out
+    assert ADDED in out
     assert ".env.keys" not in _would_stage(repo)
 
 
