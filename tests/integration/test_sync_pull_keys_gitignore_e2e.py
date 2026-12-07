@@ -163,14 +163,14 @@ def _encrypted_service(cli: Cli, repo: Path, scratch: Path) -> tuple[Path, str]:
 
 @pytest.mark.parametrize("command", COMMANDS)
 def test_the_keys_file_it_writes_is_not_staged(
-    cli: Cli, repo: Path, vault: _Vault, tmp_path: Path, command: tuple[str, ...]
+    cli: Cli, repo: Path, vault: _Vault, command: tuple[str, ...]
 ) -> None:
     """The issue's check: in a fresh repository, ``git add -A`` staged the synced key.
 
     ``pull`` then decrypts its file with that key; ``sync`` needs no dotenvx.
     """
     if command[0] == "pull":
-        env_file, key = _encrypted_service(cli, repo, tmp_path / "scratch")
+        env_file, key = _encrypted_service(cli, repo, repo.parent / "scratch")
     else:
         env_file, key = _service(repo), _new_key()
     _write_config(repo, vault, (vault.secret(f"{KEY_NAME}={key}"), "svc"))
