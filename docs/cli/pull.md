@@ -28,7 +28,7 @@ delete the other line.
 
 The sync step makes git ignore each keys file it writes, as [`sync`](sync.md#the-keys-file-stays-out-of-git)
 does, even when the sync fails or stops part way. When git would still stage one (it tracks it, or a `!` rule
-re-includes it) or `.gitignore` cannot be written, `pull` names the file and the fix, and exits 1 before it
+re-includes it) or `.gitignore` cannot be read or written, `pull` names the file and the fix, and exits 1 before it
 decrypts anything.
 
 Just run `envdrift pull` and all encrypted environment files are ready to use.
