@@ -3243,18 +3243,26 @@ def _read_by_another_choice(
 def _missing_field_reads_encrypted(
     tp: Any, tail: tuple[Any, ...], encrypted: Collection[tuple[str, ...]], case_sensitive: bool
 ) -> bool:
-    """Whether the model field missing at ``tail`` reads an ``encrypted`` key by a choice."""
+    """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key.
+
+    Fields whose first choice is the same key are missing at the same location, so an
+    encrypted key one of them reads excuses the error only when it excuses theirs all.
+    """
     for depth in range(len(tail)):
         model = _model_at(tp, tail[:depth], case_sensitive)
         if model is None:
             continue
         parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:depth])
-        for name, info in model.model_fields.items():
-            paths = _choice_paths(name, info, model.model_config)
-            if paths[0] == tail[depth:] and any(
-                _on_path(rel, parent, path, case_sensitive) for rel in encrypted for path in paths
-            ):
-                return True
+        choices = [
+            _choice_paths(name, info, model.model_config)
+            for name, info in model.model_fields.items()
+        ]
+        missing = [paths for paths in choices if paths[0] == tail[depth:]]
+        if missing and all(
+            any(_on_path(rel, parent, path, case_sensitive) for rel in encrypted for path in paths)
+            for paths in missing
+        ):
+            return True
     return False
 
 

@@ -431,6 +431,17 @@ class _LaxCasedPathSettings(BaseSettings):
     db: _LaxCasedPathDb
 
 
+# ``a`` and ``b`` are both missing at ``p``; only ``a`` reads the encrypted ``conn.port``.
+class _TwoReadersDb(BaseModel):
+    a: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    b: int = Field(validation_alias=AliasChoices("p", "q"))
+
+
+class _TwoReadersSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _TwoReadersDb
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "lines", "expected_valid"),
     [
@@ -1898,6 +1909,8 @@ def test_encrypted_nested_key_an_alias_path_reads_passes(
         (_PortListSettings, "DB__PORTS__0={secret}", "5433"),
         (_LaxPortListSettings, "DB__PORTS__0={secret}", "5433"),
         (_LaxCasedPathSettings, "DB__CONN__PORT={secret}", "5433"),
+        # The key gives ``a`` its value, not ``b``, which is missing at ``p`` too.
+        (_TwoReadersSettings, "DB__CONN__PORT={secret}", "5433"),
     ],
     ids=[
         "off-path-default",
@@ -1907,6 +1920,7 @@ def test_encrypted_nested_key_an_alias_path_reads_passes(
         "index-strict",
         "index-lax",
         "cased-lax",
+        "two-missing-readers",
     ],
 )
 def test_encrypted_nested_key_an_alias_path_cannot_read_fails(
