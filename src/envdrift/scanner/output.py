@@ -22,7 +22,7 @@ from rich.table import Table
 from rich.text import Text
 
 from envdrift import __version__
-from envdrift.output.rich import print_message
+from envdrift.output.rich import print_command, print_message
 from envdrift.scanner.base import (
     EXIT_OPERATIONAL_ERROR,
     FINDINGS_EXIT_CODES,
@@ -342,15 +342,7 @@ def format_rich(result: AggregatedScanResult, console: Console | None = None) ->
         )
     )
 
-    # Findings table. Narrow non-interactive output stacks complete records so
-    # no field is dropped or squeezed into an unreadable vertical stripe. Wide
-    # logs keep the full table; interactive terminals use the compact layout.
-    interactive, wide = console.is_terminal, console.width >= _WIDE_TERMINAL_WIDTH
-    if interactive or wide:
-        console.print(_build_findings_table(result, interactive=interactive, wide=wide))
-    else:
-        for record in _log_records(result):
-            print_message(record, console)
+    _print_findings(result, console)
 
     # Scan info
     _print_scan_info(result, console)
@@ -359,14 +351,27 @@ def format_rich(result: AggregatedScanResult, console: Console | None = None) ->
     if result.has_blocking_findings:
         console.print()
         console.print("[bold]Remediation:[/bold]")
-        # A line that ends in a command is never broken: it copied as two lines (#1101).
-        console.print(
-            "  - For unencrypted .env files: [cyan]envdrift encrypt <file>[/cyan]", soft_wrap=True
+        print_command(
+            console, "  - For unencrypted .env files: [cyan]envdrift encrypt <file>[/cyan]"
         )
         console.print("  - For exposed secrets: Rotate the secret immediately")
-        console.print(
-            "  - To scan git history: [cyan]envdrift guard --history[/cyan]", soft_wrap=True
-        )
+        print_command(console, "  - To scan git history: [cyan]envdrift guard --history[/cyan]")
+
+
+def _print_findings(result: AggregatedScanResult, console: Console) -> None:
+    """Print the findings in a layout that stays readable at the console's width.
+
+    Narrow non-interactive output stacks complete records, so no field is dropped or
+    squeezed into an unreadable vertical stripe. They are printed as text, which keeps a
+    command in a description on one line (#1101). Wide logs keep the full table, and
+    interactive terminals use the compact one.
+    """
+    interactive, wide = console.is_terminal, console.width >= _WIDE_TERMINAL_WIDTH
+    if interactive or wide:
+        console.print(_build_findings_table(result, interactive=interactive, wide=wide))
+        return
+    for record in _log_records(result):
+        print_message(record, console)
 
 
 def _print_scan_info(result: AggregatedScanResult, console: Console) -> None:

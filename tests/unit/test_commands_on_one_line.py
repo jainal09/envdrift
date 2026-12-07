@@ -15,6 +15,7 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +24,11 @@ from rich.console import Console
 from rich.text import Text
 from typer.testing import CliRunner
 
+import envdrift.agent.registry as registry_module
 from envdrift.cli import app
+from envdrift.cli_commands import agent as agent_command
+from envdrift.core.schema import SchemaMetadata
+from envdrift.core.validator import ValidationResult
 from envdrift.output import rich as rich_output
 from envdrift.scanner.base import EXIT_CRITICAL_FINDINGS, EXIT_OPERATIONAL_ERROR
 
@@ -176,8 +181,8 @@ def test_a_long_line_of_text_is_still_broken_at_the_width() -> None:
     assert " ".join(lines) == prose
 
 
-def test_the_manual_agent_install_command_prints_on_one_line(tmp_path: Path) -> None:
-    """When auto-start fails, ``Run manually: <agent> install`` was broken at its path.
+def test_the_agent_install_commands_print_on_one_line(tmp_path: Path) -> None:
+    """``Run manually: <agent> install`` and ``<agent> start`` were broken at the path.
 
     The download, checksum and auto-start are stood in for, as in the install tests; the
     printing is real.
@@ -202,7 +207,9 @@ def test_the_manual_agent_install_command_prints_on_one_line(tmp_path: Path) -> 
         result = _invoke("install", "agent", "--skip-register")
 
     assert result.exit_code == 0, result.output
-    assert f"  Run manually: {binary} install" in result.output.splitlines(), result.output
+    lines = result.output.splitlines()
+    assert f"  Run manually: {binary} install" in lines, result.output
+    assert f"  {binary} start" in lines, result.output
 
 
 def test_lock_prints_the_command_in_an_error_on_one_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,8 +242,122 @@ def test_guard_json_carries_each_command_whole_at_any_width(project: Path) -> No
     assert found.exit_code == EXIT_CRITICAL_FINDINGS, found.output
     (finding,) = json.loads(found.stdout)["findings"]
     (untrack,) = _commands(finding["description"])
+    assert "\n" not in untrack, finding["description"]
     assert shlex.split(untrack)[-1].endswith(".env.keys"), untrack
     assert refused.exit_code == EXIT_OPERATIONAL_ERROR, refused.output
     assert _commands(json.loads(refused.stdout)["error"]) == [
         "git fetch origin feature/a-long-name"
     ]
+
+
+def test_a_backtick_in_the_path_does_not_break_the_command(project: Path) -> None:
+    """The command ended at the backtick in its quoted path, and the rest was broken."""
+    env_file = Path("my` services dir") / ".env.production"
+    env_file.parent.mkdir()
+    env_file.write_text(_SOPS_FILE, encoding="utf-8")
+
+    result = _invoke("encrypt", str(env_file), "--backend", "dotenvx")
+
+    assert result.exit_code == 1, result.output
+    # Read up to the closing backtick by its words, which a broken command splits too.
+    found = re.search(r"`(envdrift\s+decrypt\s.*?--backend\s+sops)`", result.output, re.S)
+    assert found, result.output
+    decrypt = found[1]
+    assert "\n" not in decrypt, result.output
+    assert shlex.split(decrypt) == ["envdrift", "decrypt", str(env_file), "--backend", "sops"]
+
+
+def test_the_hook_install_advice_without_pyyaml_prints_its_command_on_one_line(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without PyYAML, ``hook --install`` stops and points to ``envdrift hook --config``."""
+    monkeypatch.setitem(sys.modules, "yaml", None)  # how Python marks a module it cannot import
+
+    result = _invoke("hook", "--install")
+
+    assert result.exit_code == 1, result.output
+    assert "Pre-commit integration not available" in " ".join(result.output.split())
+    assert _commands(result.output) == ["envdrift hook --config"], result.output
+
+
+@pytest.fixture
+def no_projects(tmp_path: Path):
+    """An empty agent registry, in place of the user's own."""
+    registry_module._registry = registry_module.ProjectRegistry(tmp_path / "projects.json")
+    yield
+    registry_module._registry = None
+
+
+@pytest.fixture
+def broken_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An ``envdrift-agent`` on PATH that is no program, so it cannot run."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("envdrift-agent", "envdrift-agent.exe"):
+        agent = bin_dir / name
+        agent.write_bytes(b"\x00 not a program \x00")
+        agent.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    return bin_dir
+
+
+@pytest.mark.usefixtures("no_projects", "broken_agent")
+@pytest.mark.parametrize(
+    ("args", "line"),
+    [
+        (["agent", "status"], "   Run envdrift install agent --force to reinstall it"),
+        (["install", "check"], "  Run: envdrift install agent --force to reinstall"),
+    ],
+    ids=["agent-status", "install-check"],
+)
+def test_the_reinstall_hint_for_a_broken_agent_prints_on_one_line(
+    args: list[str], line: str
+) -> None:
+    """At 30 columns Rich broke the hint between ``agent`` and ``--force``."""
+    result = runner.invoke(app, args, env={"COLUMNS": "30"})
+
+    assert result.exit_code == 0, result.output
+    assert line in result.output.splitlines(), result.output
+
+
+@pytest.mark.usefixtures("no_projects")
+def test_the_agent_register_hint_prints_on_one_line() -> None:
+    result = runner.invoke(app, ["agent", "list"], env={"COLUMNS": "30"})
+
+    assert result.exit_code == 0, result.output
+    assert "  envdrift agent register [PATH]" in result.output.splitlines(), result.output
+
+
+@pytest.mark.parametrize(
+    ("state", "line"),
+    [
+        ("stopped", "   Run envdrift-agent start to start it"),
+        ("not_installed", "   Run envdrift install agent to install it"),
+        ("broken", "   Run envdrift install agent --force to reinstall it"),
+        ("error", "   Run envdrift-agent status for details"),
+    ],
+)
+def test_each_agent_status_hint_prints_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, state: str, line: str
+) -> None:
+    """At 18 columns Rich broke every one of these commands."""
+    out = io.StringIO()
+    monkeypatch.setattr(agent_command, "console", Console(file=out, width=18, color_system=None))
+
+    agent_command._report_agent_state(state, None, None)
+
+    assert line in out.getvalue().splitlines(), out.getvalue()
+
+
+def test_validate_points_to_encrypt_check_on_one_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At 30 columns Rich broke ``'envdrift encrypt --check'`` in two."""
+    out = io.StringIO()
+    monkeypatch.setattr(rich_output, "console", Console(file=out, width=30, color_system=None))
+    result = ValidationResult(valid=True, unencrypted_secrets={"API_KEY"})
+
+    rich_output.print_validation_result(
+        result, Path(".env"), SchemaMetadata(class_name="Settings", module_path="app")
+    )
+
+    lines = out.getvalue().splitlines()
+    assert any("'envdrift encrypt --check'" in line for line in lines), out.getvalue()

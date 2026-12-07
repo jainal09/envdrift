@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from envdrift.utils.shell import windows_word
 from envdrift.utils.text import break_outside_commands, strip_ansi, styled_text
 
 
@@ -201,3 +203,42 @@ def test_the_styles_stay_on_their_characters():
     assert _rows(broken) == ["[ERROR] alpha beta", _DECRYPT, "gamma done"]
     styled = [(broken.plain[span.start : span.end], span.style) for span in broken.spans]
     assert styled == [("[ERROR]", "red"), ("done", "bold")]
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        shlex.quote("my` services dir/.env.production"),
+        shlex.quote("it's my` dir/.env.production"),
+        windows_word("my` services dir\\.env.production"),
+    ],
+    ids=["posix", "posix-with-a-quote", "windows"],
+)
+def test_a_backtick_in_a_quoted_path_does_not_end_the_command(word: str):
+    """The command ended at the backtick in its path, which was then broken in two."""
+    command = f"`envdrift decrypt {word} --backend sops`"
+    text = Text(f"Decrypt it first with {command} or re-run with `--backend sops`.")
+
+    rows = _rows(break_outside_commands(text, 40))
+
+    assert rows == ["Decrypt it first with", command, "or re-run with `--backend sops`."]
+
+
+def test_an_apostrophe_in_backticks_quotes_nothing():
+    text = Text("Run `can't stop` and it's `git add .` here")
+
+    rows = _rows(break_outside_commands(text, 12))
+
+    assert rows == ["Run", "`can't stop`", "and it's", "`git add .`", "here"]
+
+
+def test_a_quote_that_never_closes_ends_the_command_at_its_backtick():
+    rows = _rows(break_outside_commands(Text("`foo 'bar` baz qux"), 8))
+
+    assert rows == ["`foo 'bar`", "baz qux"]
+
+
+def test_a_lone_backtick_starts_no_command():
+    rows = _rows(break_outside_commands(Text("a lone ` here and there"), 8))
+
+    assert rows == ["a lone `", "here and", "there"]

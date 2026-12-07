@@ -61,6 +61,16 @@ def print_message(text: Text, target: Console) -> None:
     target.print(_CommandsKeptWhole(text), soft_wrap=True)
 
 
+def print_command(target: Console, template: str, *values: object) -> None:
+    """Print one line of envdrift's markup that gives a command to run, never broken in two.
+
+    The line is printed with ``soft_wrap=True``: wider than the terminal, it is wrapped on
+    screen without a newline, so the command in it copies as one line (#1101). Each ``{}``
+    in ``template`` is filled with a value as it is (:func:`styled_text`).
+    """
+    target.print(styled_text(template, *values), soft_wrap=True)
+
+
 def print_success(message: str) -> None:
     """Print a message prefixed with a green "OK" badge.
 
@@ -155,7 +165,10 @@ def print_validation_result(
             console.print(
                 styled_text("  [yellow]*[/yellow] {} (marked sensitive but not encrypted)", var)
             )
-        console.print("[dim]  Run 'envdrift encrypt --check' for strict enforcement[/dim]")
+        print_message(
+            styled_text("[dim]  Run 'envdrift encrypt --check' for strict enforcement[/dim]"),
+            console,
+        )
         console.print()
 
     # Type errors
