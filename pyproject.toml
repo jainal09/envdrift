@@ -194,6 +194,12 @@ addopts = [
     "--cov-branch",
     "--cov-report=xml",
 ]
+# Fail on a pytest deprecation when it is introduced, not when lock-file maintenance moves
+# uv.lock to the pytest that removes the feature (#1173). The base class, not
+# PytestRemovedIn10Warning: pytest drops each PytestRemovedIn<N>Warning class during
+# release N (9.2 has no PytestRemovedIn9Warning), and a filter that names a class pytest
+# does not have stops every run at startup.
+filterwarnings = ["error::pytest.PytestDeprecationWarning"]
 
 [tool.coverage.run]
 source = ["src/envdrift"]
