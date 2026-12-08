@@ -1855,6 +1855,7 @@ def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
     """
     from envdrift.core.alias_paths import (
         _choice_paths,
+        _EncryptedKeys,
         _extra_key_read_by_path,
         _model_at,
         _on_path,
@@ -1880,7 +1881,8 @@ def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
     assert _model_at(_StrictOptions, ("OPTIONS",), case_sensitive=False) is _StrictY
     # Without the nested input it would read, an extra key is left as pydantic reports it.
     encrypted = [("conn", "port")]
-    assert not _extra_key_read_by_path(_ConnPathDb, ("conn",), encrypted, None, False)
+    keys = _EncryptedKeys((), encrypted, case_sensitive=False)
+    assert not _extra_key_read_by_path(_ConnPathDb, ("conn",), keys, None)
 
 
 # Each line with its decrypted value; the app loads every one of them. The model reads into

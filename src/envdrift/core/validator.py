@@ -41,6 +41,7 @@ from pydantic_settings import DotEnvSettingsSource
 
 from envdrift.core.alias_paths import (
     _PATH_HEAD,
+    _EncryptedKeys,
     _extra_key_read_by_path,
     _mapping_at,
     _missing_field_reads_encrypted,
@@ -3181,7 +3182,8 @@ def _read_by_another_choice(
     if kind == "missing":
         return _missing_field_reads_encrypted(tp, tail, encrypted, ctx.case_sensitive)
     given = ns.field_inputs.get(field_name)
-    return _extra_key_read_by_path(tp, tail, encrypted, given, ctx.case_sensitive)
+    keys = _EncryptedKeys((), encrypted, ctx.case_sensitive)
+    return _extra_key_read_by_path(tp, tail, keys, given)
 
 
 def _suppress_for_encryption(

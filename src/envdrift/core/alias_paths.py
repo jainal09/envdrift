@@ -212,23 +212,17 @@ def _each_missing_reads(
 
 
 def _extra_key_read_by_path(
-    tp: Any,
-    tail: tuple[Any, ...],
-    encrypted: Collection[tuple[str, ...]],
-    given: Any,
-    case_sensitive: bool,
+    tp: Any, tail: tuple[Any, ...], encrypted: _EncryptedKeys, given: Any
 ) -> bool:
-    """Whether a path through the extra key ``tail[-1]`` reaches an ``encrypted`` key.
+    """Whether a path through the extra key ``tail[-1]`` reaches one of the ``encrypted`` keys.
 
     Only a path its field reads counts: none set in ``given``, the field's nested input, nor
-    encrypted, comes before it among the field's choices.
+    encrypted, comes before it among the field's choices. ``encrypted`` is placed at the
+    model the extra key is in, ``tail[:-1]``.
     """
+    case_sensitive = encrypted.case_sensitive
     model = _model_at(tp, tail[:-1], case_sensitive)
-    keys = _EncryptedKeys(
-        tuple(_read_as(str(key), case_sensitive) for key in tail[:-1]),
-        encrypted,
-        case_sensitive,
-    )
+    keys = encrypted._replace(parent=tuple(_read_as(str(key), case_sensitive) for key in tail[:-1]))
     at = _mapping_at(given, keys.parent, case_sensitive)
     if model is None or at is None:
         return False
