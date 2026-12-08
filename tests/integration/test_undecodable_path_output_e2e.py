@@ -219,13 +219,15 @@ def test_pull_partial_refuses_a_secret_file_dotenvx_would_read_as_another(
 
 
 @needs_dotenvx
-def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("held", [True, False], ids=["key-already-held", "no-keys-file-yet"])
+def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path, held: bool) -> None:
     """vault-pull decrypts each file it pulls the key for, so it refuses the same way.
 
     The vault is the KV-v2 stand-in the real ``hvac`` client talks to (as in the key-reuse
-    tests). It holds the key the folder already holds, so vault-pull leaves the keys file
-    as it is and goes on to decrypt. The project is in the folder, as a path given to the
-    command could not leave the byte out of the full path.
+    tests), and holds the file's key. With no keys file there yet, vault-pull wrote the key
+    and only then had the decrypt refuse the path, so a refused pull left the secret on
+    disk; it refuses before it writes anything now. The project is in the folder, as a
+    path given to the command could not leave the byte out of the full path.
     """
     pytest.importorskip("hvac")
     from tests.integration.kv2_standin import TOKEN, KV2StandIn
@@ -237,7 +239,10 @@ def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path) ->
     env_file, keys_file = _encrypted_into(svc, tmp_path, ".env.production")
     keys_text = keys_file.read_text(encoding="utf-8")
     (key,) = assignment_values(keys_text, "DOTENV_PRIVATE_KEY_PRODUCTION")
-    before, keys_before = env_file.read_bytes(), keys_file.read_bytes()
+    if not held:
+        keys_file.unlink()
+    listing = sorted(path.name for path in svc.iterdir())
+    before, keys_before = env_file.read_bytes(), (keys_text.encode() if held else None)
     no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
 
     with KV2StandIn() as vault:
@@ -252,5 +257,5 @@ def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path) ->
     assert code == 1, output
     assert _CAUSE in " ".join(output.split())
     assert env_file.read_bytes() == before
-    assert keys_file.read_bytes() == keys_before
-    assert sorted(path.name for path in svc.iterdir()) == [".env.keys", ".env.production"]
+    assert (keys_file.read_bytes() if keys_file.exists() else None) == keys_before
+    assert sorted(path.name for path in svc.iterdir()) == listing

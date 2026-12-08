@@ -125,3 +125,18 @@ def test_a_line_ending_in_a_backslash_is_no_entry_for_a_name_ending_in_a_space(
     assert added == ["foo\\ "]
     assert _check_ignore(repo, "foo ") == 0
     assert ensure_gitignore_entries([repo / "foo "]) == []
+
+
+def test_a_line_with_many_trailing_spaces_is_read_in_one_pass() -> None:
+    """Dropping one trailing space at a time copied the line each time, so a line of
+    ``foo`` and 2,000,000 spaces took about a minute; read in one pass, it takes
+    milliseconds. The bound is far above one pass and far below the old way."""
+    import time
+
+    spaces = b" " * 2_000_000
+    start = time.perf_counter()
+
+    assert _pattern(b"foo" + spaces) == b"foo"
+    assert _pattern(b"foo\\" + spaces) == b"foo\\ "
+
+    assert time.perf_counter() - start < 2.0

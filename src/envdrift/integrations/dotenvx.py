@@ -280,6 +280,31 @@ def _sibling_env_keys_file(env_file: Path, env_keys_file: Path | str | None) -> 
     return env_keys_file
 
 
+def _decrypt_copy_name(env_file: Path) -> str:
+    """The name of the temp copy a decrypt hands dotenvx: ``env_file``'s, without trailing
+    whitespace.
+
+    dotenvx trims whitespace off the end of ``-f`` too, so a copy named ``.env.production ``
+    was looked for as ``.env.production`` (#1178). It finds the key by the public key, not
+    the name, so the copy drops it.
+    """
+    return re.sub(r"[\s\ufeff]+\Z", "", env_file.name) or ".env"
+
+
+def refuse_a_decrypt_dotenvx_cannot_open(
+    env_file: Path | str, env_keys_file: Path | str | None = None, cwd: Path | str | None = None
+) -> None:
+    """Raise the ``DotenvxError`` a decrypt of ``env_file`` raises before dotenvx runs when
+    dotenvx would read one of its paths as another file (#1102); else do nothing.
+
+    For a command that writes something before it decrypts: vault-pull wrote the key it
+    fetched, and the refused decrypt left it on disk. It asks first instead.
+    """
+    keys_file = _sibling_env_keys_file(Path(env_file), env_keys_file)
+    _dotenvx_path(keys_file, cwd)
+    _dotenvx_path(Path(tempfile.gettempdir()) / _decrypt_copy_name(Path(env_file)), cwd)
+
+
 # The status line dotenvx ends a run with: "◇ decrypted <file> (...) via .env.keys"
 # (v2; "◈ encrypted ..." for an encrypt, "✔ decrypted" in v1). It is printed even
 # when the run failed on a value.
@@ -1830,11 +1855,7 @@ class DotenvxWrapper:
         keys_arg = _dotenvx_path(keys_file, cwd)
         try:
             with tempfile.TemporaryDirectory(prefix="envdrift-decrypt-") as folder:
-                # dotenvx trims whitespace off the end of -f too, so a copy named
-                # ".env.production " was looked for as ".env.production" (#1178). It
-                # finds the key by the public key, not the name, so the copy drops it.
-                name = re.sub(r"[\s\ufeff]+\Z", "", env_file.name) or ".env"
-                copy = Path(folder) / name
+                copy = Path(folder) / _decrypt_copy_name(env_file)
                 # Bytes, so that Windows does not write the line breaks as \r\n (#946).
                 copy.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
                 args = ["decrypt", "-f", _dotenvx_path(copy, cwd), "-fk", keys_arg]

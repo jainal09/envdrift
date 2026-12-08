@@ -113,8 +113,9 @@ as UTF-8, so the byte becomes another character and dotenvx opens a path that do
 exist, from inside the folder too. The commands that run dotenvx (`encrypt`, `decrypt`,
 `lock`, `pull`, `pull-partial`, `push`, `vault-pull`, `vault-push`,
 `sync --check-decryption`) refuse a file whose full path holds such a byte before dotenvx
-runs, say so (`the path holds a byte that is not UTF-8`), and change nothing. Give the
-folder a UTF-8 name to encrypt or decrypt the file.
+runs, say so (`the path holds a byte that is not UTF-8`), and change nothing. `vault-pull`
+refuses before it writes the key it fetched, so a refused pull leaves no new key on disk.
+Give the folder a UTF-8 name to encrypt or decrypt the file.
 
 ## Quick Examples
 

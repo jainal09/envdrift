@@ -31,7 +31,6 @@ from __future__ import annotations
 import io
 import os
 import re
-import secrets
 from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
@@ -697,17 +696,15 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     value spans lines is replaced whole on its starting line: its continuation
     lines go with it.
 
-    The rewrite is made only when python-dotenv, which the app loads the file
-    with, reads every assignment with a value (``KEY=`` included) but the
-    rewritten headers' own the same from it, one a later line sets again
-    included, and loads every value the same, in any environment. A name alone
-    on a line loads nothing, so dropping one counts only when an expansion reads
-    it. Otherwise ``text`` is returned as it is, and the caller refuses the
-    header it still holds. python-dotenv takes no backtick as a
-    quote, so when a header's backtick-quoted value goes on to a second line
-    that reads ``API_KEY=b``, that line is ``API_KEY`` to it, and dropping the
-    line lost it (#1135); an expansion such as ``${API_KEY:-x}`` could read it
-    too, even when a later line sets the name again.
+    The rewrite is made only when it keeps every binding python-dotenv, which
+    the app loads the file with, reads in it, so that nothing it loads changes,
+    in any environment and with ``load_dotenv`` or ``dotenv_values`` alike
+    (``_keeps_what_python_dotenv_loads``). Otherwise ``text`` is returned as it
+    is, and the caller refuses the header it still holds. python-dotenv takes no
+    backtick as a quote, so when a header's backtick-quoted value goes on to a
+    second line that reads ``API_KEY=b``, that line is ``API_KEY`` to it, and
+    dropping the line lost it (#1135). A line that holds a name alone hides an
+    earlier value of the name, which dropping it brought back.
     """
     flat = text.replace("\r\n", "\n")
     breaks = _all_line_breaks(flat)
@@ -730,47 +727,58 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
         for index, line in enumerate(lines)
         if index not in dropped
     )
-    marker = secrets.token_hex(8)
-    if _loaded_values(rewritten, headers, marker) != _loaded_values(text, headers, marker):
+    if not _keeps_what_python_dotenv_loads(text, rewritten, headers):
         return text
     return rewritten
 
 
-def _loaded_values(text: str, headers: set[str], marker: str) -> list[tuple[str, str, str]]:
-    """Each value python-dotenv loads from ``text``, in order, but those of ``headers``.
+def _bindings(text: str) -> list[tuple[str, str | None]]:
+    """Each binding python-dotenv reads in ``text``, in order: name, and value as written.
 
-    python-dotenv reads the text and expands ``${NAME}`` and ``${NAME:-default}`` in
-    each value itself, as ``dotenv_values`` does: a value the file set earlier wins,
-    and a name the file left without a value expands to nothing. A name the file has
-    not set yet expands to ``marker`` and the name instead, standing for whatever the
-    environment holds, so two texts give the same list only when python-dotenv loads
-    the same values from them in every environment, with ``load_dotenv`` too. Each
-    entry keeps the value as written as well, so a dropped assignment counts even when
-    a later line sets the same name again.
+    A name alone on a line has no value (None); python-dotenv reads it as unset.
     """
     from dotenv.parser import parse_stream
+
+    return [(b.key, b.value) for b in parse_stream(io.StringIO(text)) if b.key is not None]
+
+
+def _keeps_what_python_dotenv_loads(text: str, rewritten: str, headers: set[str]) -> bool:
+    """Whether python-dotenv loads the same from ``rewritten`` as from ``text``, but ``headers``.
+
+    That holds in every environment, with ``load_dotenv`` and ``dotenv_values`` alike, when
+    both texts hold the same bindings, in the same order and with the same values as
+    written, the headers' own aside, and no ``${...}`` expansion reads a header, whose
+    value changes. Comparing what each text loads under one environment missed what
+    depends on it: with ``B`` set in the environment, ``load_dotenv`` expands ``A=${B}`` to
+    it, and a dropped ``A`` line that hid that value from ``C=${A}`` changed ``C``. A name
+    alone on a line may be left out of both: when no other line binds it and no expansion
+    reads it, it changes nothing python-dotenv loads.
+    """
+    from collections import Counter
+
     from dotenv.variables import Variable, parse_variables
 
-    loaded: dict[str, str | None] = {}
-    values: list[tuple[str, str, str]] = []
-    for binding in parse_stream(io.StringIO(text)):
-        if binding.key is None:  # a comment, a blank line, or a line it cannot read
-            continue
-        if binding.value is None:  # a name without a value
-            loaded[binding.key] = None
-            continue
-        atoms = list(parse_variables(binding.value))
-        environment: dict[str, str | None] = {
-            atom.name: f"\x00{marker}:{atom.name}\x00"
-            for atom in atoms
-            if isinstance(atom, Variable)
-        }
-        environment.update(loaded)
-        value = "".join(atom.resolve(environment) for atom in atoms)
-        loaded[binding.key] = value
-        if binding.key.lstrip("\ufeff") not in headers:
-            values.append((binding.key, binding.value, value))
-    return values
+    before, after = _bindings(text), _bindings(rewritten)
+    read = {
+        atom.name
+        for _, value in (*before, *after)
+        if value is not None
+        for atom in parse_variables(value)
+        if isinstance(atom, Variable)
+    }
+    if read & headers:
+        return False
+    bound = Counter(name for name, _ in before)
+
+    def kept(bindings: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+        return [
+            (name, value)
+            for name, value in bindings
+            if name.lstrip("\ufeff") not in headers
+            and not (value is None and bound[name] == 1 and name not in read)
+        ]
+
+    return kept(before) == kept(after)
 
 
 @dataclass(frozen=True)

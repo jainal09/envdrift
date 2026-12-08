@@ -425,8 +425,9 @@ def _app_loads(text: str) -> list[dict[str, str]]:
     as ``load_dotenv``.
 
     ``dotenv_values`` lets a value set earlier in the file win over the environment, and
-    ``load_dotenv`` (``override=False``) the environment over the file: it leaves a
-    variable the environment already holds as it is. A name without a value loads nothing.
+    ``load_dotenv`` (``override=False``) the environment over the file: what it loads is
+    what it sets, every variable with a value that the environment does not hold yet. A
+    name without a value loads nothing.
     """
     import io
     import os
@@ -437,7 +438,7 @@ def _app_loads(text: str) -> list[dict[str, str]]:
     for override in (True, False):
         values = DotEnv(None, stream=io.StringIO(text), override=override).dict()
         if not override:
-            values = {name: os.environ.get(name, value) for name, value in values.items()}
+            values = {name: value for name, value in values.items() if name not in os.environ}
         header = {_HEADER, f"{_HEADER}:"}
         loads.append({k: v for k, v in values.items() if v is not None and k not in header})
     return loads
@@ -446,11 +447,12 @@ def _app_loads(text: str) -> list[dict[str, str]]:
 _HEADER = "DOTENV_PUBLIC_KEY_PRODUCTION"
 
 
-def test_app_loads_reads_what_load_dotenv_leaves_in_the_environment(monkeypatch):
+def test_app_loads_reads_what_load_dotenv_sets_in_the_environment(monkeypatch):
     """``load_dotenv`` (``override=False``) keeps a variable the environment already holds.
 
-    ``DotEnv(...).dict()`` gives the file's value for it all the same, so the helper reads
-    the environment's value there, as the app does. Checked against the real ``load_dotenv``.
+    ``DotEnv(...).dict()`` gives the file's value for it all the same, so the helper counts
+    only what ``load_dotenv`` sets: the same for two texts whatever the environment held
+    before. Checked against what the real ``load_dotenv`` adds to ``os.environ``.
     """
     import io
     import os
@@ -462,10 +464,13 @@ def test_app_loads_reads_what_load_dotenv_leaves_in_the_environment(monkeypatch)
     monkeypatch.setenv("OTHER", "set")  # so that monkeypatch puts OTHER back as it was
     monkeypatch.delenv("OTHER")
     as_load_dotenv = _app_loads(text)[1]
+    environment = dict(os.environ)
 
     load_dotenv(stream=io.StringIO(text), override=False)
 
-    assert as_load_dotenv == {name: os.environ[name] for name in ("API_KEY", "OTHER")}
+    set_now = {name: value for name, value in os.environ.items() if environment.get(name) != value}
+    assert set_now == {"OTHER": "from-the-environment"}
+    assert as_load_dotenv == set_now
 
 
 @pytest.mark.parametrize("in_environment", [False, True], ids=["unset", "set"])
@@ -539,6 +544,53 @@ def test_rewrite_public_keys_keeps_an_assignment_a_later_line_sets_again(tmp_pat
     assert rewrite_public_keys(text, PUB1) == text
     with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
         _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("text", "rewritten", "environment"),
+    [
+        (
+            f"API_KEY=secret\n{_HEADER}=`02aaaa\nAPI_KEY\n`\nOTHER=1\n",
+            f'API_KEY=secret\n{_HEADER}="{PUB1}"\nOTHER=1\n',
+            {},
+        ),
+        (
+            f"B=\nA=${{B}}\n{_HEADER}=`02aaaa\nA\n`\nC=${{A}}\nA=\n",
+            f'B=\nA=${{B}}\n{_HEADER}="{PUB1}"\nC=${{A}}\nA=\n',
+            {"B": "ENV"},
+        ),
+    ],
+    ids=["a-bare-name-hides-an-earlier-value", "the-environment-sets-a-name-a-line-reads"],
+)
+def test_rewrite_public_keys_keeps_what_a_bare_name_does_in_any_environment(
+    text: str, rewritten: str, environment: dict[str, str], tmp_path: Path, monkeypatch
+):
+    """A name alone on a line is read as unset: it hides an earlier value of the name.
+
+    Dropped with the header, it let ``API_KEY=secret`` load where nothing loaded before.
+    With ``B`` set in the environment, ``load_dotenv`` (``override=False``) expands ``A=${B}``
+    to ``ENV``, which the dropped ``A`` hid from ``C=${A}``: ``C`` went from ``''`` to
+    ``ENV``. The earlier check resolved names as ``dotenv_values`` does and missed it.
+    """
+    for name in ("API_KEY", "A", "B", "C", _HEADER):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    assert _app_loads(text) != _app_loads(rewritten)
+
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
+def test_rewrite_public_keys_drops_a_bare_name_nothing_else_names(tmp_path: Path):
+    """A name alone on a line that no other line sets or reads changes nothing python-dotenv
+    loads in any environment, so a header correction may still drop it."""
+    text = f"A=1\n{_HEADER}=`02aa\nlonely\n`\nB=${{A}}\n"
+    expected = f'A=1\n{_HEADER}="{PUB1}"\nB=${{A}}\n'
+
+    assert rewrite_public_keys(text, PUB1) == expected
+    assert _plan(text, f"{NAME}={K1}\n", tmp_path).env_text == expected
 
 
 # --- after dotenvx: the outcome check (#938) -----------------------------------

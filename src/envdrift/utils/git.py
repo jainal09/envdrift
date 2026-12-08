@@ -724,13 +724,17 @@ def _pattern(line: bytes) -> bytes:
     stripped of both, and the entry for a folder whose name starts with a space was never
     added (#1118). A trailing space after an odd number of backslashes is escaped and
     kept too (``foo\\ `` ignores ``foo ``), so ``foo\\`` is no entry for it either.
+
+    The line is read in one pass: dropping one space at a time copied it each time, which
+    took quadratic time on a line with many trailing spaces.
     """
-    while line.endswith(b" "):
-        before = line[:-1]
-        if (len(before) - len(before.rstrip(b"\\"))) % 2:  # escaped: git keeps it
-            break
-        line = before
-    return line
+    end = len(line.rstrip(b" "))
+    start = end
+    while start and line[start - 1] == 0x5C:  # the backslashes before the trailing spaces
+        start -= 1
+    if end < len(line) and (end - start) % 2:  # they escape the first space: git keeps it
+        end += 1
+    return line[:end]
 
 
 def _entry_bytes(entry: str) -> bytes:

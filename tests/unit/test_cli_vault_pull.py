@@ -24,6 +24,81 @@ def _make_client(value: str) -> MagicMock:
     return client
 
 
+@pytest.fixture
+def latin1_folder(tmp_path):
+    """``tmp_path/café``, its name written in Latin-1: a byte that is not UTF-8."""
+    if os.name == "nt":
+        pytest.skip("a Windows file name is Unicode, never undecodable")
+    folder = tmp_path / os.fsdecode(b"caf\xe9")
+    try:
+        folder.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("this file system refuses a file name that is not UTF-8")
+    return folder
+
+
+@patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
+@patch("envdrift.vault.get_vault_client")
+def test_vault_pull_refuses_a_path_dotenvx_cannot_open_before_writing_the_key(
+    mock_get_client, mock_resolve_backend, latin1_folder
+):
+    """The decrypt after the pull refuses such a path (#1102), after the key was written.
+
+    So a refused pull left the fetched key on disk. It now refuses before it writes the key.
+    """
+    mock_get_client.return_value = _make_client("DOTENV_PRIVATE_KEY_PRODUCTION=abc123secret")
+    backend = DummyEncryptionBackend()
+    mock_resolve_backend.return_value = (backend, EncryptionProvider.DOTENVX, None)
+    (latin1_folder / ".env.production").write_text("SECRET=encrypted:xyz", encoding="utf-8")
+    args = ["vault-pull", str(latin1_folder), "my-secret", "--env", "production"]
+
+    result = runner.invoke(app, [*args, "-p", "azure", "--vault-url", "https://v.vault.azure.net/"])
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1, out
+    assert "holds a byte that is not UTF-8" in out
+    assert "The key was not written" in out
+    assert not (latin1_folder / ".env.keys").exists()
+    assert backend.decrypt_calls == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "no_decrypt", "refused"),
+    [
+        (EncryptionProvider.DOTENVX, False, True),
+        (EncryptionProvider.SOPS, False, False),
+        (EncryptionProvider.DOTENVX, True, False),
+    ],
+    ids=["dotenvx", "sops-opens-such-a-path", "no-decrypt-only-writes-the-key"],
+)
+@patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
+def test_the_pull_check_refuses_only_a_dotenvx_decrypt(
+    mock_resolve_backend, latin1_folder, provider, no_decrypt, refused
+):
+    """Only a decrypt by dotenvx refuses such a path: sops opens it, and --no-decrypt runs none."""
+    import typer
+
+    from envdrift.cli_commands.vault_helpers import (
+        VaultConnectionOptions,
+        VaultPullRequest,
+        _refuse_a_decrypt_dotenvx_cannot_open,
+    )
+
+    mock_resolve_backend.return_value = (DummyEncryptionBackend(), provider, None)
+    (latin1_folder / ".env.production").write_text("SECRET=encrypted:xyz", encoding="utf-8")
+    connection = VaultConnectionOptions(None, "azure", "https://v.vault.azure.net/", None, None)
+    request = VaultPullRequest(
+        latin1_folder, "my-secret", "production", connection, no_decrypt, None
+    )
+
+    if refused:
+        with pytest.raises(typer.Exit):
+            _refuse_a_decrypt_dotenvx_cannot_open(request, latin1_folder / ".env.keys")
+    else:
+        assert _refuse_a_decrypt_dotenvx_cannot_open(request, latin1_folder / ".env.keys") is None
+    assert not (latin1_folder / ".env.keys").exists()
+
+
 class TestVaultPullSingleSecret:
     """Tests for the single-secret config-free vault-pull command."""
 

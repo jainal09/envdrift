@@ -805,6 +805,39 @@ def _undo_header_rewrite(target: Path, before: bytes | None) -> str:
     return ""
 
 
+def _refuse_a_decrypt_dotenvx_cannot_open(request: VaultPullRequest, env_keys_path: Path) -> None:
+    """Stop before the key is written when the decrypt after it would refuse the file's path.
+
+    dotenvx reads a path as UTF-8, so a decrypt refuses a file whose full path holds a byte
+    that is not UTF-8, before dotenvx runs (#1102). Refused only after the key was written,
+    the pull left the secret on disk. Every other case goes on as before.
+    """
+    from envdrift.encryption import EncryptionProvider
+    from envdrift.integrations.dotenvx import DotenvxError, refuse_a_decrypt_dotenvx_cannot_open
+
+    if request.no_decrypt:
+        return
+    try:
+        target = (
+            request.folder / f".env.{request.environment}"
+            if request.env_file is None
+            else resolve_custom_env_file(request.folder, request.env_file)
+        )
+    except ValueError:  # an invalid --env-file is reported where it was before
+        return
+    try:
+        if not target.exists():
+            return
+        refuse_a_decrypt_dotenvx_cannot_open(target.resolve(), env_keys_path.resolve())
+    except (OSError, RuntimeError):  # reported by the decrypt, as before
+        return
+    except DotenvxError as e:
+        _, provider, _ = _load_encryption_backend(request.connection.config)
+        if provider == EncryptionProvider.DOTENVX:
+            print_error(f"Failed to decrypt {target}: {e} The key was not written.")
+            raise typer.Exit(code=1) from None
+
+
 def execute_vault_pull(request: VaultPullRequest) -> None:
     """Fetch, install, and optionally use one vault-backed encryption key."""
     _validate_pull_folder(request.folder)
@@ -812,8 +845,9 @@ def execute_vault_pull(request: VaultPullRequest) -> None:
     client = build_authenticated_client(settings)
     secret = _fetch_pull_secret(request, settings, client)
     key_name, key_value = _extract_pull_key(request, secret)
-    written = write_pull_key(request, key_name, key_value)
     env_keys_path = request.folder / ".env.keys"
+    _refuse_a_decrypt_dotenvx_cannot_open(request, env_keys_path)
+    written = write_pull_key(request, key_name, key_value)
     if written is None:
         print_success(f"Pulled '{request.secret_name}' -> {key_name} already in {env_keys_path}")
     else:
