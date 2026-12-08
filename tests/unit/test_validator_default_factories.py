@@ -31,6 +31,7 @@ from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 from tests.validator_layout_helpers import (
     _CALLS,
     _app_loads,
+    _encrypted_payload_result,
     _no_source,
     _raise_error,
 )
@@ -163,7 +164,7 @@ def test_a_factory_that_takes_the_data_runs_beside_an_encrypted_field(
     review). ``tokens`` gets a stand-in, as for a field validator. A file that leaves
     ``TOKENS`` unset still fails: ``tokens``'s own factory raises.
     """
-    _without_env(monkeypatch, "TOKENS")
+    _without_env(monkeypatch, "TOKENS", "LABEL")
     decrypted = tmp_path / ".env.decrypted"
     decrypted.write_text('TOKENS=["t"]\n', encoding="utf-8")
     assert _DataFactorySettings(_env_file=decrypted).label == "ok"
@@ -294,3 +295,51 @@ def test_the_model_is_built_once_when_the_likeliest_layout_loads(
     result = Validator().validate(env, schema, False)
 
     assert (_BUILDS, result.type_errors, result.valid) == (["built"], {}, True)
+
+
+class _InfiniteDefaultSettings(BaseSettings):
+    model_config = SettingsConfigDict(allow_inf_nan=False)
+    value: float = float("inf")
+
+
+def test_a_default_the_model_forbids_as_infinite_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Under ``allow_inf_nan=False``, the app rejects the default ``float("inf")`` at startup.
+
+    No other option of the model asked for its build, so validate skipped it and passed a
+    file the app cannot load (#1160 review).
+    """
+    _without_env(monkeypatch, "VALUE")
+    decrypted = tmp_path / ".env"
+    decrypted.write_text("", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        _InfiniteDefaultSettings(_env_file=decrypted)
+    schema = SchemaLoader().extract_metadata(_InfiniteDefaultSettings)
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert result.type_errors == {"value": "Input should be a finite number"}
+
+
+class _DataFactoryBeforeAPathSettings(BaseSettings):
+    label: int = Field(default_factory=lambda data: len(data))
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+def test_a_factory_that_takes_the_data_needs_no_stand_in_for_a_later_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``label``'s factory gets only the fields before its own, so never the encrypted ``token``.
+
+    validate still asks a stand-in of every encrypted field, cannot give one inside a JSON
+    value, and fails a file the app loads (#1190).
+    """
+    _without_env(monkeypatch, "PAYLOAD", "LABEL")
+    assert _app_loads(_DataFactoryBeforeAPathSettings, tmp_path, '{"token": "x"}')
+
+    result = _encrypted_payload_result(_DataFactoryBeforeAPathSettings)
+
+    if not result.valid:
+        pytest.xfail("every encrypted field gets a stand-in for a data factory (see #1190)")
+    assert result.type_errors == {}

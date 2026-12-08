@@ -805,8 +805,12 @@ def _optional_int(value: Any) -> int | None:
 
 
 def _config_has_constraints(model_config: Any, schema: SchemaMetadata) -> bool:
-    """Whether model-level ``SettingsConfigDict`` options require ``model_validate``."""
-    if not schema.enable_decoding:
+    """Whether model-level ``SettingsConfigDict`` options require ``model_validate``.
+
+    ``allow_inf_nan=False`` rejects an infinite or NaN float, a default ``float("inf")`` too:
+    without the build, validate passed a file the app cannot load (#1160 review).
+    """
+    if not schema.enable_decoding or _config_value(model_config, "allow_inf_nan") is False:
         return True
     return any(
         val is not None

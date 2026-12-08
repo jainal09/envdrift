@@ -196,7 +196,8 @@ Type validation mirrors what the real app does at startup:
   says so (on in `BaseSettings`, and settable per field), as in the app. A factory that
   raises or reads an unset variable fails the file whatever `validate_default` says. A
   value the field's type rejects fails it only when the default is validated: a factory's
-  `"eighty"` for an `int`, or `API_URL: str = None`. A default of exactly its field's plain
+  `"eighty"` for an `int`, `API_URL: str = None`, or `float("inf")` under
+  `allow_inf_nan=False`. A default of exactly its field's plain
   type needs no model build. When the file holds an encrypted value for a field, directly,
   in a nested variable or inside the JSON value an `AliasPath` reads, the field's factory
   never runs: the app reads the decrypted value instead, so the ciphertext (or, for a
@@ -220,22 +221,29 @@ Type validation mirrors what the real app does at startup:
 
   When the model does not load the likeliest layout, the model is built on the other shapes
   the decrypted JSON can take: at each spot a scalar, a mapping or a list, and under a
-  container a field reads whole, the same container without a key a path goes on by. The
-  file passes when the model loads any of them, as the app loads it when its JSON has that
-  shape: with a factory for `PAYLOAD.k` that raises and factories for `PAYLOAD[0]` and
-  `PAYLOAD[1]` that make values, a mapping holds `k`. An error against a shape a layout
+  container a field reads whole, the same container without a key a path goes on by, and a
+  list in which an index from the start and one from the end share an item. The file passes
+  when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
+  factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
+  shape that loads says only that the decrypted JSON can have that shape. Its values are
+  still ciphertext, so the checks on them, such as a `min_length` on a decrypted value, do
+  not run, and the app can still reject the plaintext. An error against a shape a layout
   made up is not dropped with the field's other errors: a `list[str]` read whole at a spot
   laid out as a mapping for a longer path, a model that forbids a key laid out for another
   path, or one that needs a key a layout left out. A union read whole there passes when one
   of its members takes that kind of container: `dict[str, int] | list[str]` takes the
   mapping laid out for a longer path. When no shape loads, the file fails with the likeliest
   layout's errors, and such an error says no shape `validate` tried serves every field that
-  reads the value. Past 64 shapes, none of which loads, the file fails, as `validate`
-  cannot judge it. The model is built once for each shape tried, and the build that
-  decides is the one the result comes from, so a model whose own code keeps state across
-  builds (a `default_factory` that counts, or one that works only once) sees one build when
-  the likeliest layout loads, and more only when an encrypted value's shape is ambiguous.
-  The app decodes such a variable as the last field declared to read it does: under
+  reads the value. Past 64 shapes, none of which loads, or a path that reads an index past
+  1000 from either end, the file fails, as `validate` cannot judge it. The layout trials
+  build the model once for each shape tried, and the build that decides is the one the
+  result comes from, so a model whose own code keeps state across builds (a
+  `default_factory` that counts, or one that works only once) sees one trial build when the
+  likeliest layout loads, and more only when an encrypted value's shape is ambiguous. The
+  checks of an encrypted value as `None` (above) build the model again on top of that, with
+  a validator of the field's own that can make the value `None`, or under
+  `env_parse_none_str`. The app decodes such a variable as the last field declared to read
+  it does, through the alias choice the file serves it by: under
   `NoDecode`, or `enable_decoding=False` without `ForceDecode`, that field keeps the
   decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
   `validate` too. When two fields read one encrypted value with types no one value

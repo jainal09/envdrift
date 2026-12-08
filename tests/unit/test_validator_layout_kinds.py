@@ -12,16 +12,20 @@ from typing import Annotated, Any, NamedTuple
 
 import pytest
 from pydantic import (
+    AliasChoices,
     AliasPath,
     Field,
     RootModel,
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from envdrift.core.parser import EnvParser
+from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import (
+    Validator,
     _container_kinds,
 )
-from tests.validator_helpers import _without_env
+from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 from tests.validator_layout_helpers import (
     _app_loads,
     _encrypted_payload_result,
@@ -128,11 +132,6 @@ class _TwoTypesOneSpotSettings(BaseSettings):
     hosts: list[str] = Field(validation_alias=AliasPath("PAYLOAD", "x"))
 
 
-@pytest.mark.xfail(
-    strict=False,
-    raises=AssertionError,
-    reason="the fields that read one encrypted value are judged one by one (see #1188)",
-)
 def test_two_fields_no_one_value_serves_fail_the_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -147,6 +146,8 @@ def test_two_fields_no_one_value_serves_fail_the_file(
 
     result = _encrypted_payload_result(_TwoTypesOneSpotSettings)
 
+    if result.valid:
+        pytest.xfail("the fields that read one encrypted value are judged one by one (see #1188)")
     assert result.valid is False
 
 
@@ -236,3 +237,36 @@ def test_a_key_the_app_does_not_decode_holds_its_text(
     result = _encrypted_payload_result(settings_cls)
 
     assert result.valid is valid, result.type_errors
+
+
+class _ChoiceAfterAPathSettings(BaseSettings):
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+    other: str = Field(validation_alias=AliasChoices("OTHER", "PAYLOAD"))
+
+
+@pytest.mark.parametrize(
+    "other", ["OTHER=plain\n", ""], ids=["served-through-other", "served-through-payload"]
+)
+def test_a_key_is_decoded_as_the_choice_that_reads_it_says(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, other: str
+) -> None:
+    """``other`` reads ``AliasChoices("OTHER", "PAYLOAD")`` after ``token`` at ``PAYLOAD.token``.
+
+    The app loads either file. With ``OTHER`` in the file, ``other`` reads it, and the app
+    decodes ``PAYLOAD`` for ``token``: validate counted ``other`` as the last field reading
+    ``PAYLOAD``, kept it text, and ran ``token``'s raising factory (#1160 review). Without
+    ``OTHER``, pydantic-settings still keeps ``PAYLOAD`` decoded, which validate does not
+    mirror yet (#1191).
+    """
+    _without_env(monkeypatch, "PAYLOAD", "OTHER")
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text(f'PAYLOAD={{"token": "x"}}\n{other}', encoding="utf-8")
+    assert _ChoiceAfterAPathSettings(_env_file=decrypted).token == "x"
+    schema = SchemaLoader().extract_metadata(_ChoiceAfterAPathSettings)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n{other}")
+
+    result = Validator().validate(env, schema, False)
+
+    if not result.valid and not other:
+        pytest.xfail("a later choice that reads PAYLOAD counts as keeping it text (see #1191)")
+    assert (result.type_errors, result.valid) == ({}, True)

@@ -492,3 +492,64 @@ def test_a_layout_goes_under_what_the_key_already_holds(
 
     assert _kept_over(existing, laid_out) == kept
     assert repr(existing) == before
+
+
+def test_many_encrypted_factory_fields_do_not_exhaust_the_stack() -> None:
+    """1200 encrypted fields with a factory each: one key each, laid out without recursion.
+
+    Choosing one layout per key took a Python frame per key, and validate raised
+    ``RecursionError`` before any check ran (#1160 review).
+    """
+    fields: dict[str, Any] = {
+        f"F{i}": (str, Field(default_factory=_raise_error)) for i in range(1200)
+    }
+    schema = SchemaLoader().extract_metadata(
+        create_model("Settings", __base__=BaseSettings, **fields)
+    )
+    ciphertext = _dotenvx_ciphertext(8)
+    env = EnvParser().parse_string("".join(f"F{i}={ciphertext}\n" for i in range(1200)))
+
+    result = Validator().validate(env, schema, False)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _FarIndexSettings(BaseSettings):
+    t: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", 10_000_000))
+
+
+def test_an_index_past_the_bound_fails_the_file_unjudged() -> None:
+    """``AliasPath("PAYLOAD", 10_000_000)`` asked for a list of ten million items.
+
+    validate built it, item by item, in more than a second and 178 MB (#1160 review). Past
+    1000 items from either end, it lays out no list and says it could not judge the file.
+    """
+    result = _encrypted_payload_result(_FarIndexSettings)
+
+    assert result.type_errors == {
+        MODEL_ERROR_KEY: "a field with a default_factory reads the encrypted PAYLOAD at an index "
+        "past 1000, more items than validate lays out, so it could not judge this file"
+    }
+
+
+class _BothEndsOfATupleSettings(BaseSettings):
+    t: tuple[str] = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))
+    a: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0))
+    b: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", -1))
+
+
+def test_indices_from_both_ends_can_share_one_item(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``t: tuple[str]`` read whole, ``t[0]`` and ``t[-1]`` read inside it: one item serves all.
+
+    The app loads ``{"t": ["x"]}``. validate tried only a list with a slot for each index,
+    which the tuple refuses, and failed the file (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_BothEndsOfATupleSettings, tmp_path, '{"t": ["x"]}')
+    assert _some_payload_loads(_BothEndsOfATupleSettings, [("t",), ("t", 0), ("t", -1)])
+
+    result = _encrypted_payload_result(_BothEndsOfATupleSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)

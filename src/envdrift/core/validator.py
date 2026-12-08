@@ -2451,6 +2451,10 @@ _LayoutKind = Callable[[list[_Placement], list[_Placement]], Iterator[Any]]
 # (``_input_the_model_loads``).
 _MAX_LAYOUTS = 64
 
+# The farthest index, from either end, into a list of an encrypted JSON value that a layout
+# makes room for (``_too_far``).
+_MAX_INDEX = 1000
+
 
 class _LaidOutText(str):
     """A ciphertext a layout put where the paths reaching it end (``_leaf_layouts``)."""
@@ -2574,6 +2578,7 @@ def _factory_placements(
     schema: SchemaMetadata,
     ciphertext_fields: Mapping[str, tuple[str, str]],
     stand_ins: Collection[str],
+    present: Collection[str] = (),
 ) -> dict[str, list[_Placement]]:
     """Where the ciphertext of each encrypted field a ``default_factory`` serves goes, by key.
 
@@ -2594,21 +2599,23 @@ def _factory_placements(
             continue
         tail = _alias_path_tail(schema, field_name, input_key)
         by_key.setdefault(input_key, []).append((tail, ciphertext, _shape_of(field_meta)))
-    return {key: _as_read(schema, key, placements) for key, placements in by_key.items()}
+    return {
+        key: placements if _key_decoded(schema, key, present) else _as_text(placements)
+        for key, placements in by_key.items()
+    }
 
 
-def _as_read(schema: SchemaMetadata, key: str, placements: list[_Placement]) -> list[_Placement]:
-    """``placements``, or, where the app does not JSON-decode the key, one leaf for them all.
+def _as_text(placements: list[_Placement]) -> list[_Placement]:
+    """One leaf for all of ``placements``: the key's value is text, not JSON.
 
-    There the value is the decrypted text, every ``AliasPath`` into it misses, and the
-    factories of those fields run, in the app too (``_key_decoded``).
+    Every ``AliasPath`` into it misses, and the factories of those fields run, in the app
+    too: where the app does not JSON-decode the key (``_key_decoded``), or past
+    ``_MAX_INDEX`` (``_too_far``), where validate fails the file anyway.
     """
-    if _key_decoded(schema, key):
-        return placements
     return [((), ciphertext, _SCALAR) for _, ciphertext, _ in placements]
 
 
-def _key_decoded(schema: SchemaMetadata, key: str) -> bool:
+def _key_decoded(schema: SchemaMetadata, key: str, present: Collection[str] = ()) -> bool:
     """Whether the app JSON-decodes the value of ``key`` before its fields read it.
 
     pydantic-settings prepares the value for each field that reads the key, in the order the
@@ -2617,7 +2624,7 @@ def _key_decoded(schema: SchemaMetadata, key: str) -> bool:
     ``enable_decoding=False`` keeps it text for that field: there an ``AliasPath`` into it
     missed in the app, while validate laid out a value for it (#1160 review).
     """
-    readers = [fm for fm in schema.fields.values() if key in _field_input_keys(fm)]
+    readers = [fm for fm in schema.fields.values() if _key_read(fm, key, present) == key]
     if not readers:
         return True
     last = readers[-1]
@@ -2625,6 +2632,20 @@ def _key_decoded(schema: SchemaMetadata, key: str) -> bool:
         return False
     complex_value = field_complexity(last.field_type, last.type_metadata)[0]
     return complex_value or bool(_alias_path_tail(schema, last.name, key))
+
+
+def _key_read(field_meta: FieldMetadata, key: str, present: Collection[str]) -> str | None:
+    """The key the app reads ``field_meta`` by, where ``key`` is one of its input keys.
+
+    The first of its input keys the file holds (``present``): a later ``AliasChoices("OTHER",
+    "PAYLOAD")`` field the file serves through ``OTHER`` leaves ``PAYLOAD`` to the fields
+    before it, and the app decodes it for them (#1160 review). ``key`` itself when
+    ``present`` is not known.
+    """
+    keys = _field_input_keys(field_meta)
+    if key not in keys:
+        return None
+    return next((name for name in keys if name in present), key)
 
 
 def _shape_of(field_meta: FieldMetadata) -> frozenset[str]:
@@ -2685,11 +2706,42 @@ def _with_factory_ciphertexts(
     the file, which fails. With the input comes the trial's build of it, when one ran, for
     ``_built`` to keep.
     """
-    by_key = _factory_placements(trial.schema, ciphertext_fields, trial.stand_ins)
+    present = {*values, *(input_key for input_key, _ in ciphertext_fields.values())}
+    by_key = _factory_placements(trial.schema, ciphertext_fields, trial.stand_ins, present)
+    far = _too_far(by_key)
+    if far:
+        result.type_errors.setdefault(MODEL_ERROR_KEY, _too_far_message(far))
+        by_key = {key: _as_text(by_key[key]) if key in far else by_key[key] for key in by_key}
     chosen, outcome, untried = _input_the_model_loads(trial, _factory_inputs(values, by_key))
     if untried:
         result.type_errors.setdefault(MODEL_ERROR_KEY, _untried_layouts(by_key))
     return chosen, outcome
+
+
+def _too_far(by_key: Mapping[str, list[_Placement]]) -> list[str]:
+    """The keys a path reads at an index past ``_MAX_INDEX``, from either end.
+
+    A list that long is laid out item by item: ``AliasPath("PAYLOAD", 10_000_000)`` made one
+    of ten million items, which validate cannot judge in reasonable time (#1160 review).
+    """
+    steps = {
+        key: [step for tail, _, _ in placements for step in tail]
+        for key, placements in by_key.items()
+    }
+    return sorted(key for key, found in steps.items() if any(_far(step) for step in found))
+
+
+def _far(step: Any) -> bool:
+    """Whether ``step`` is an index past ``_MAX_INDEX`` from either end."""
+    return isinstance(step, int) and abs(step) > _MAX_INDEX
+
+
+def _too_far_message(keys: Collection[str]) -> str:
+    """Why the file fails when a path reads past ``_MAX_INDEX`` (``_too_far``)."""
+    return (
+        f"a field with a default_factory reads the encrypted {', '.join(keys)} at an index past "
+        f"{_MAX_INDEX}, more items than validate lays out, so it could not judge this file"
+    )
 
 
 def _input_the_model_loads(
@@ -2883,24 +2935,36 @@ def _name_children(held: Mapping[Any, Any]) -> None:
 def _indexed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> Iterator[Any]:
     """Each list in which every index the paths go on by holds a layout of those paths.
 
-    Positive indices take the first slots and negative ones the last, in a list just long
-    enough that no two different indices share a slot: the app's JSON can be that long. The
-    slots no path reads are JSON nulls.
+    Positive indices take the first slots and negative ones the last, first in a list just
+    long enough that no two different indices share a slot, then in each shorter list in
+    which every index still has an item (``_lists_of_size``): the app's JSON can be any of
+    those lengths. The slots no path reads are JSON nulls.
     """
     indexed = [placement for placement in going_on if isinstance(placement[0][0], int)]
-    size = _list_size(indexed)
-    by_slot = _by_first_step(indexed, lambda index: index % size)
+    first, last = _list_ends(indexed)
     accepted = _accepted_here(placements)
+    for size in range(first + last, max(first, last) - 1, -1):
+        yield from _lists_of_size(indexed, size, accepted)
+
+
+def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
+    """How far the indices of ``indexed`` reach: from the start, and from the end."""
+    first = max((tail[0] + 1 for tail, _, _ in indexed if tail[0] >= 0), default=0)
+    return first, max((-tail[0] for tail, _, _ in indexed if tail[0] < 0), default=0)
+
+
+def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[str]) -> Iterator[Any]:
+    """Each list of ``size`` items whose every index of ``indexed`` holds a layout of its paths.
+
+    Where a positive and a negative index reach one item, their paths share it: with
+    ``tuple[str]`` read whole, ``t[0]`` and ``t[-1]`` are one item of ``["x"]``, which the app
+    loads, and the list of two separate items failed the tuple (#1160 review).
+    """
+    by_slot = _by_first_step(indexed, lambda index: index % size)
     for laid_out in _each_combination(list(by_slot.values())):
         held = dict(zip(by_slot, laid_out, strict=True))
         _name_children(held)
         yield _LaidOutList((held.get(slot) for slot in range(size)), (), accepted)
-
-
-def _list_size(indexed: list[_Placement]) -> int:
-    """How long a list must be for the indices of ``indexed`` to take a slot each."""
-    first = max((tail[0] + 1 for tail, _, _ in indexed if tail[0] >= 0), default=0)
-    return first + max((-tail[0] for tail, _, _ in indexed if tail[0] < 0), default=0)
 
 
 def _by_first_step(
@@ -2920,14 +2984,33 @@ def _each_combination(
 
     With ``omittable``, a group can be left out, as ``_UNSET``, after its layouts.
     ``itertools.product`` makes every layout of each group before the first choice, and their
-    number grows with each spot the paths share.
+    number grows with each spot the paths share. One iterator per group on a stack, not one
+    call: a call per group raised ``RecursionError`` for 1200 encrypted fields (#1160 review).
     """
     if not groups:
         yield ()
         return
-    for head in itertools.chain(_layouts(groups[0]), [_UNSET] if omittable else []):
-        for rest in _each_combination(groups[1:], omittable):
-            yield (head, *rest)
+    stack = [_choices(groups[0], omittable)]
+    chosen: list[Any] = []
+    while stack:
+        head = next(stack[-1], _SPENT)
+        if head is _SPENT:
+            stack.pop()
+            del chosen[len(stack) - 1 :]
+        elif len(stack) == len(groups):
+            yield (*chosen, head)
+        else:
+            chosen.append(head)
+            stack.append(_choices(groups[len(stack)], omittable))
+
+
+# What an iterator of ``_each_combination`` gives once it has given every choice.
+_SPENT = object()
+
+
+def _choices(group: list[_Placement], omittable: bool) -> Iterator[Any]:
+    """The layouts of ``group``, likeliest first, and ``_UNSET`` last when it may be left out."""
+    return itertools.chain(_layouts(group), [_UNSET] if omittable else [])
 
 
 def _kept_over(existing: Any, laid_out: Any) -> Any:
