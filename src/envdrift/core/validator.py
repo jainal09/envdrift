@@ -2426,6 +2426,11 @@ def _add_stand_ins(
     return {name for names in free.values() for name in names}
 
 
+# Where one ciphertext goes: the rest of its field's ``AliasPath`` after the key, the
+# ciphertext, and whether the field can hold an object (``field_complexity``).
+_Placement = tuple[tuple[Any, ...], str, bool]
+
+
 def _add_factory_ciphertexts(
     schema: SchemaMetadata,
     values: dict[str, Any],
@@ -2440,46 +2445,22 @@ def _add_factory_ciphertexts(
     from running. What the field makes of it is dropped with the field's other errors, as it
     stays left out. It goes where the field reads it: for a key that heads the field's
     ``AliasPath``, at the end of the path (``{"token": ...}`` under ``PAYLOAD`` for
-    ``AliasPath("PAYLOAD", "token")``), since under ``PAYLOAD`` itself the path found nothing
-    and the factory ran. A value already there is kept. Paths that overlap go in the order
-    ``_factory_placements`` gives, and padding stays ``_UNSET`` until every ciphertext is in,
-    so an index placed later fills a slot an earlier one padded; ``_nulled`` then makes the
-    rest JSON nulls. An encrypted nested leaf needs none of this: its field's key holds the
-    container seeded for it (``_store_nested_field_value``), so its factory does not run.
+    ``AliasPath("PAYLOAD", "token")``). All the paths that read one key are laid out at once
+    (``_layout``), so no field's place hangs on the order the fields are declared in, and a
+    value already under the key is kept (``_kept_over``). An encrypted nested leaf needs none
+    of this: its field's key holds the container seeded for it
+    (``_store_nested_field_value``), so its factory does not run.
     """
-    placements = _factory_placements(schema, ciphertext_fields, stand_ins)
-    for input_key, tail, ciphertext in placements:
-        values[input_key] = _placed(values.get(input_key, _UNSET), tail, ciphertext)
-    for input_key in {key for key, tail, _ in placements if tail}:
-        values[input_key] = _nulled(values[input_key])
-
-
-def _factory_placements(
-    schema: SchemaMetadata,
-    ciphertext_fields: Mapping[str, tuple[str, str]],
-    stand_ins: Collection[str],
-) -> list[tuple[str, tuple[Any, ...], str]]:
-    """Each encrypted field with no stand-in that a ``default_factory`` serves, in order.
-
-    As (key, the rest of its ``AliasPath``, ciphertext). Where one field's path ends on the
-    way of a longer one, the app loads the file only if the decrypted JSON has an object
-    there, which a field that can hold one reads whole, or a scalar there, which a field that
-    cannot hold one needs; the longer path then misses and its factory runs. So a field that
-    cannot hold an object goes first, shortest path first, and keeps its spot. The rest go
-    longest path first and read the containers the longer paths made. Ties keep the
-    declaration order.
-    """
-    found = []
+    by_key: dict[str, list[_Placement]] = {}
     for field_name, (input_key, ciphertext) in ciphertext_fields.items():
         field_meta = schema.fields[field_name]
         if field_name in stand_ins or field_meta.default_factory is None:
             continue
         tail = _alias_path_tail(schema, field_name, input_key)
         holds_object = field_complexity(field_meta.field_type, field_meta.type_metadata)[0]
-        order = (True, -len(tail)) if holds_object else (False, len(tail))
-        found.append((order, (input_key, tail, ciphertext)))
-    found.sort(key=lambda entry: entry[0])
-    return [placement for _, placement in found]
+        by_key.setdefault(input_key, []).append((tail, ciphertext, holds_object))
+    for input_key, placements in by_key.items():
+        values[input_key] = _kept_over(values.get(input_key, _UNSET), _layout(placements))
 
 
 def _alias_path_tail(schema: SchemaMetadata, field_name: str, input_key: str) -> tuple[Any, ...]:
@@ -2500,55 +2481,66 @@ def _alias_path_tail(schema: SchemaMetadata, field_name: str, input_key: str) ->
 _UNSET = object()
 
 
-def _placed(existing: Any, tail: tuple[Any, ...], leaf: Any) -> Any:
-    """``existing`` with ``leaf`` at ``tail`` inside it, every value already there kept.
+def _layout(placements: list[_Placement]) -> Any:
+    """A JSON value with each placement's ciphertext where the app's decrypted JSON can have it.
 
-    ``existing`` is ``_UNSET`` where nothing is. A container missing on the way is made, a
-    dict for a key and a list for an index (``_placed_at_index``). A value the path cannot
-    go into is kept as it is, a stand-in too: its type is read with ``type()``, since
-    ``isinstance`` reads its ``__class__``, which raises. A container on the way is copied,
-    not changed: another input may hold it too.
+    Every placement reaches this spot. A path that ends here takes the spot when its field
+    cannot hold an object, or when no path goes on: the app's JSON then has a scalar here,
+    the paths that go on miss, and their factories run, in the app too. Else the spot is a
+    container, which the fields ending here read whole: a mapping for paths that go on by key
+    (``_keyed_layout``), a list for those that go on by index (``_indexed_layout``). A spot
+    paths go on through both ways is only one kind in the app's JSON: the kind more of them
+    need, a mapping on a tie, and the other paths miss. Fields whose paths end at one spot
+    read one value, as they read one ciphertext. Nothing here depends on the order of
+    ``placements``.
     """
-    if not tail:
-        return leaf if existing is _UNSET else existing
-    part, rest = tail[0], tail[1:]
-    if isinstance(part, int):
-        return _placed_at_index(existing, part, rest, leaf)
-    if existing is _UNSET:
-        existing = {}
-    if type(existing) is not dict:
-        return existing
-    return {**existing, part: _placed(existing.get(part, _UNSET), rest, leaf)}
+    scalars = [leaf for tail, leaf, holds_object in placements if not tail and not holds_object]
+    going_on = [placement for placement in placements if placement[0]]
+    if scalars or not going_on:
+        return min(scalars or [leaf for _, leaf, _ in placements])
+    by_index = [placement for placement in going_on if isinstance(placement[0][0], int)]
+    by_key = [placement for placement in going_on if not isinstance(placement[0][0], int)]
+    if len(by_key) >= len(by_index):
+        return _keyed_layout(by_key)
+    return _indexed_layout(by_index)
 
 
-def _placed_at_index(existing: Any, index: int, rest: tuple[Any, ...], leaf: Any) -> Any:
-    """``_placed`` where the path goes on at item ``index`` of the list ``existing``.
+def _keyed_layout(placements: list[_Placement]) -> dict[str, Any]:
+    """A mapping in which each key holds the layout of the paths that go on through it."""
+    by_key: dict[str, list[_Placement]] = {}
+    for tail, leaf, holds_object in placements:
+        by_key.setdefault(tail[0], []).append((tail[1:], leaf, holds_object))
+    return {key: _layout(group) for key, group in by_key.items()}
 
-    The list is copied and padded with ``_UNSET`` up to the index: after its items, or in
-    front of them for an index counted from the end. A padded slot is no value, so another
-    index can fill it; ``_nulled`` makes what is left JSON nulls. A value that is no list is
-    kept.
+
+def _indexed_layout(placements: list[_Placement]) -> list[Any]:
+    """A list in which each index holds the layout of the paths that go on through it.
+
+    Positive indices take the first slots and negative ones the last, in a list just long
+    enough that no two different indices share a slot: the app's JSON can be that long. The
+    slots no path reads are JSON nulls.
+    """
+    first = max((tail[0] + 1 for tail, _, _ in placements if tail[0] >= 0), default=0)
+    last = max((-tail[0] for tail, _, _ in placements if tail[0] < 0), default=0)
+    size = first + last
+    by_slot: dict[int, list[_Placement]] = {}
+    for tail, leaf, holds_object in placements:
+        by_slot.setdefault(tail[0] % size, []).append((tail[1:], leaf, holds_object))
+    return [_layout(by_slot[slot]) if slot in by_slot else None for slot in range(size)]
+
+
+def _kept_over(existing: Any, laid_out: Any) -> Any:
+    """``laid_out`` under ``existing``: what ``existing`` holds wins, mapping by mapping.
+
+    ``existing`` is ``_UNSET`` where nothing is. A stand-in is kept as it is: its type is read
+    with ``type()``, since ``isinstance`` reads its ``__class__``, which raises.
     """
     if existing is _UNSET:
-        existing = []
-    if type(existing) is not list:
+        return laid_out
+    if type(existing) is not dict or type(laid_out) is not dict:
         return existing
-    size = index + 1 if index >= 0 else -index
-    pad = [_UNSET] * (size - len(existing))
-    copied = [*existing, *pad] if index >= 0 else [*pad, *existing]
-    copied[index] = _placed(copied[index], rest, leaf)
-    return copied
-
-
-def _nulled(value: Any) -> Any:
-    """``value`` with each slot ``_placed_at_index`` padded, and nothing filled, a JSON null."""
-    if value is _UNSET:
-        return None
-    if type(value) is list:  # not isinstance: a stand-in raises when its class is read
-        return [_nulled(item) for item in value]
-    if type(value) is dict:
-        return {key: _nulled(item) for key, item in value.items()}
-    return value
+    kept = {key: _kept_over(value, laid_out.get(key, _UNSET)) for key, value in existing.items()}
+    return {**laid_out, **kept}
 
 
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:

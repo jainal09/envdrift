@@ -8,6 +8,7 @@ the plaintext and never calls the factory, so validate must not run it either.
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -30,8 +31,8 @@ from envdrift.core.validator import (
     MODEL_ERROR_KEY,
     Validator,
     _add_factory_ciphertexts,
-    _nulled,
-    _placed,
+    _kept_over,
+    _layout,
 )
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
@@ -171,6 +172,16 @@ class _HighIndexFirstSettings(BaseSettings):
     first: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0, "x"))
 
 
+class _FirstThenLastSettings(BaseSettings):
+    x: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0, "x"))
+    y: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", -1, 0))
+
+
+class _LastThenFirstSettings(BaseSettings):
+    y: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", -1, 0))
+    x: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0, "x"))
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "plaintext"),
     [
@@ -180,8 +191,19 @@ class _HighIndexFirstSettings(BaseSettings):
         (_SharedHeadSettings, '{"a": "1", "b": "2"}'),
         # Index 2 is placed first; the padding it leaves at index 0 blocked the other path.
         (_HighIndexFirstSettings, '[{"x": "1"}, null, {"y": "2"}]'),
+        # Index 0 and index -1 are one slot of a one-item list, which neither path fits.
+        (_FirstThenLastSettings, '[{"x": "a"}, ["b"]]'),
+        (_LastThenFirstSettings, '[{"x": "a"}, ["b"]]'),
     ],
-    ids=["path-key", "path-index", "first-choice-path", "two-fields-one-head", "high-index-first"],
+    ids=[
+        "path-key",
+        "path-index",
+        "first-choice-path",
+        "two-fields-one-head",
+        "high-index-first",
+        "index-from-each-end",
+        "index-from-each-end-reversed",
+    ],
 )
 def test_an_encrypted_alias_path_value_keeps_the_default_factory_from_running(
     monkeypatch: pytest.MonkeyPatch,
@@ -386,45 +408,123 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
 
 
 @pytest.mark.parametrize(
-    ("existing", "tail", "placed"),
+    ("placements", "laid_out"),
     [
-        (_UNSET, (), "C"),
-        ("kept", (), "kept"),
-        (_UNSET, ("token",), {"token": "C"}),
-        ({"a": "1"}, ("b",), {"a": "1", "b": "C"}),
-        ({"token": "kept"}, ("token",), {"token": "kept"}),
-        (_UNSET, (1,), [None, "C"]),
-        (["a"], (2,), ["a", None, "C"]),
-        (["a", "b"], (-1,), ["a", "b"]),
-        (["a"], (-3,), ["C", None, "a"]),
-        ("plain", ("token",), "plain"),
-        ({"a": "1"}, (0,), {"a": "1"}),
-        (_UNSET, ("x", 0, "y"), {"x": [{"y": "C"}]}),
+        ([((), "C", False)], "C"),
+        ([(("token",), "C", False)], {"token": "C"}),
+        ([((1,), "C", False)], [None, "C"]),
+        ([((0,), "A", False), ((-1,), "B", False)], ["A", "B"]),
+        ([((-2,), "B", False), ((1,), "A", False)], [None, "A", "B", None]),
+        ([(("a",), "A", False), (("a", "b"), "B", False)], {"a": "A"}),
+        ([(("a",), "A", True), (("a", "b"), "B", False)], {"a": {"b": "B"}}),
+        ([(("a",), "A", False), ((0,), "B", False)], {"a": "A"}),
+        ([(("a",), "A", False), ((0,), "B", False), ((1,), "C", False)], ["B", "C"]),
     ],
     ids=[
         "direct",
-        "direct-kept",
         "key",
-        "key-beside-another",
-        "key-kept",
         "index",
-        "index-past-the-end",
-        "index-from-the-end-kept",
-        "index-from-the-end-padded",
-        "into-a-plain-value",
-        "index-into-a-mapping",
-        "mixed-path",
+        "index-from-each-end",
+        "indices-keep-their-own-slots",
+        "a-scalar-on-the-way-of-a-longer-path",
+        "an-object-on-the-way-of-a-longer-path",
+        "key-and-index-tie",
+        "more-indices-than-keys",
     ],
 )
-def test_a_ciphertext_goes_where_an_alias_path_reads(
-    existing: object, tail: tuple[object, ...], placed: object
-) -> None:
-    """``_placed`` makes the containers on the path and keeps every value already there.
+def test_the_layout_of_one_key(placements: list[Any], laid_out: object) -> None:
+    """How ``_layout`` settles each case, the ones no JSON value fully satisfies included."""
+    assert _layout(placements) == laid_out
 
-    Its padding stays ``_UNSET`` until ``_nulled`` makes it JSON nulls, once every placement
-    is in, as ``_add_factory_ciphertexts`` does.
-    """
+
+@pytest.mark.parametrize(
+    ("existing", "laid_out", "kept"),
+    [
+        (_UNSET, {"a": "C"}, {"a": "C"}),
+        ("plain", "C", "plain"),
+        ({"a": "1"}, {"b": "C"}, {"a": "1", "b": "C"}),
+        ({"a": "kept"}, {"a": "C"}, {"a": "kept"}),
+        ({"a": {"x": "1"}}, {"a": {"y": "C"}}, {"a": {"x": "1", "y": "C"}}),
+        (["kept"], ["C"], ["kept"]),
+    ],
+    ids=["nothing-there", "a-plain-value", "beside-a-key", "a-key-kept", "nested", "a-list"],
+)
+def test_a_layout_goes_under_what_the_key_already_holds(
+    existing: object, laid_out: object, kept: object
+) -> None:
+    """Every value already under the key wins, and is not changed: another input may hold it."""
     before = repr(existing)
 
-    assert _nulled(_placed(existing, tail, "C")) == placed
-    assert repr(existing) == before  # copied, not changed: another input may hold it too
+    assert _kept_over(existing, laid_out) == kept
+    assert repr(existing) == before
+
+
+# Paths an ``AliasPath`` can take below its key: keys, indices from either end, nesting and
+# shared prefixes. The space is small and walked whole, so every run tests the same sets.
+_PATHS: list[tuple[Any, ...]] = [
+    ("a",),
+    ("b",),
+    (0,),
+    (1,),
+    (-1,),
+    ("a", "x"),
+    ("a", 0),
+    (0, "x"),
+    (-1, 0),
+    (1, -1),
+]
+
+
+def _one_slot_each(paths: tuple[tuple[Any, ...], ...]) -> bool:
+    """Whether some JSON value gives each path a slot of its own.
+
+    None does when one path ends where another goes on, or when one spot is read both by key
+    and by index. Indices from either end can always have slots of their own.
+    """
+    for path, other in itertools.combinations(paths, 2):
+        shorter = min(len(path), len(other))
+        apart = next((i for i in range(shorter) if path[i] != other[i]), shorter)
+        if apart == shorter or isinstance(path[apart], int) != isinstance(other[apart], int):
+            return False
+    return True
+
+
+def test_every_set_of_paths_is_laid_out_alike_in_every_declaration_order() -> None:
+    """Each set of up to three paths in ``_PATHS``, declared in every order, on one key.
+
+    The layout must not change with the order the fields are declared in, and where some JSON
+    value gives each path a slot of its own, pydantic's own ``AliasPath`` lookup must read
+    each field's own ciphertext from it. Placing one path at a time made each field's slot
+    hang on what the fields declared before it had placed (#1098 review).
+    """
+    for count in (1, 2, 3):
+        for paths in itertools.combinations(_PATHS, count):
+            names = [f"f{i}" for i in range(count)]
+            layouts = []
+            for order in itertools.permutations(range(count)):
+                fields: dict[str, Any] = {
+                    names[i]: (
+                        str,
+                        Field(
+                            default_factory=_no_source,
+                            validation_alias=AliasPath("PAYLOAD", *paths[i]),
+                        ),
+                    )
+                    for i in order
+                }
+                settings = create_model("Settings", __base__=BaseSettings, **fields)
+                schema = SchemaLoader().extract_metadata(settings)
+                values: dict[str, Any] = {}
+                encrypted = {name: ("PAYLOAD", f"C-{name}") for name in schema.fields}
+                _add_factory_ciphertexts(schema, values, encrypted, set())
+                layouts.append(values["PAYLOAD"])
+            assert all(layout == layouts[0] for layout in layouts), (paths, layouts)
+            if not _one_slot_each(paths):
+                continue
+            reading: dict[str, Any] = {
+                names[i]: (Any, Field(None, validation_alias=AliasPath("PAYLOAD", *paths[i])))
+                for i in range(count)
+            }
+            reader = create_model("Reader", **reading)
+            read = reader.model_validate({"PAYLOAD": layouts[0]}).model_dump()
+            assert read == {name: f"C-{name}" for name in names}, (paths, layouts[0])
