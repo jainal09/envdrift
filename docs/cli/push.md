@@ -117,8 +117,10 @@ fails (exit 1, no success banner) rather than report a false success:
   `envdrift push`, then `git add <file>`. Then either run `git commit` with no paths, whose
   hooks get the index git keeps, or name the file in the commit:
   `git commit -- <file> <your paths>`. For a symlinked secret file, `<file>` is the file the
-  link leads to. A file that is in HEAD is always in the hook's index, and `push` passes when
-  no index marks it.
+  link leads to. These commands run in the repository whose commit is in progress, where that
+  file is: a file in another repository, a submodule's say, is checked in that repository's
+  own index, which no commit holds, so it never gets this error. A file that is in HEAD is
+  always in the hook's index, and `push` passes when no index marks it.
   Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
   it, or cannot read its index (another git process holds the index lock, or the index is
   damaged), with `... git could not lift the mark ...`. Outside every repository, or with no

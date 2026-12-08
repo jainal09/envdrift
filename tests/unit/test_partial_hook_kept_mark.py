@@ -20,7 +20,7 @@ from envdrift.core.partial_encryption import (
     push_partial_encryption,
     push_secrets_only,
 )
-from tests.helpers import write_hook
+from tests.helpers import native_path, write_hook
 from tests.unit.test_partial_hook_environment import (
     _ENCRYPTED,
     _environment,
@@ -256,6 +256,14 @@ def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
     assert _flag(repo, "config/.env.secret", index=staging) == "S"
 
 
+def _symlink(link: Path, target: Path) -> None:
+    """``link``, a symlink to ``target``; the test is skipped where none can be made."""
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted here")
+
+
 def test_push_names_the_file_a_symlinked_secret_writes_in_its_way_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -263,13 +271,14 @@ def test_push_names_the_file_a_symlinked_secret_writes_in_its_way_out(
 
     The way out named the link, and ``git commit -- <link>`` commits the link, or fails,
     never the ciphertext. It names the file the link leads to, from the top of the work tree,
-    where git runs the hook, and that is a file ``git add`` stages.
+    where git runs the hook, and that is a file ``git add`` stages. The path is written as
+    this OS writes it, like every path envdrift's printed git commands name.
     """
     repo = _repo_tracking_a_secret(tmp_path)
     (repo / "shared").mkdir()
     (repo / "shared" / "real.secret").write_text(_ENCRYPTED, encoding="utf-8")
     (repo / "linked").mkdir()
-    (repo / "linked" / ".env.secret").symlink_to(Path("..") / "shared" / "real.secret")
+    _symlink(repo / "linked" / ".env.secret", Path("..") / "shared" / "real.secret")
     staging = tmp_path / "staging"  # a commit of an index of the user's own
     _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(staging)})
     _in_a_partial_commits_hook(repo, monkeypatch, kept=staging)
@@ -278,12 +287,50 @@ def test_push_names_the_file_a_symlinked_secret_writes_in_its_way_out(
         push_partial_encryption(_environment(repo / "linked"))
 
     message = str(raised.value)
-    assert "`git add shared/real.secret`" in message, message
-    assert "`git commit -- shared/real.secret <your paths>`" in message, message
-    assert "linked/.env.secret <your paths>" not in message, message
+    target = native_path("shared/real.secret")
+    assert f"`git add {target}`" in message, message
+    assert f"`git commit -- {target} <your paths>`" in message, message
+    assert f"{native_path('linked/.env.secret')} <your paths>" not in message, message
     monkeypatch.delenv("GIT_INDEX_FILE")
     _git(repo, "add", "--", "shared/real.secret")
     assert _git(repo, "ls-files", "--", "shared/real.secret").strip() == "shared/real.secret"
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["untracked-there", "marked-there"])
+def test_push_in_a_superprojects_partial_commit_hook_checks_a_submodule_file_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    """The secret file is a symlink into a submodule, whose repository has never committed
+    the file the link leads to: untracked there, or staged there and marked.
+
+    The hook's variables name the superproject, so git runs for that file in the
+    submodule's own repository, without them (``git_location_for``). No commit of the
+    submodule is in progress, so push checks and lifts the mark in the submodule's index,
+    and never names the file in the unverified error, whose commands run in the repository
+    whose commit is in progress.
+    """
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q")
+    _git(upstream, "commit", "-q", "--allow-empty", "-m", "init")
+    repo = _repo_tracking_a_secret(tmp_path)
+    allow_local = ("-c", "protocol.file.allow=always")  # git refuses a local one otherwise
+    _git(repo, *allow_local, "submodule", "add", "-q", "../upstream", "sub")
+    _git(repo, "commit", "-qm", "submodule")
+    repo = repo.resolve()  # as git spells it (macOS: /private/var)
+    submodule = repo / "sub"
+    (submodule / "real.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    if marked:
+        _git(submodule, "add", "real.secret")
+        _git(submodule, "update-index", "--skip-worktree", "--", "real.secret")
+    (repo / "linked").mkdir()
+    _symlink(repo / "linked" / ".env.secret", Path("..") / "sub" / "real.secret")
+    _in_a_partial_commits_hook(repo, monkeypatch)
+
+    push_partial_encryption(_environment(repo / "linked"))
+
+    if marked:
+        assert _flag(submodule, "real.secret") == "H"
 
 
 def test_push_names_a_mark_in_an_index_git_cannot_read(
