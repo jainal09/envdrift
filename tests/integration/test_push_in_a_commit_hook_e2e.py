@@ -324,6 +324,71 @@ def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
     assert _flag(git_repo, env, _SECRET) == "S"
 
 
+def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
+    git_repo: Path, integration_env: dict[str, str], tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """``GIT_INDEX_FILE=<own> git commit -m x -- a.txt``, where that index stages the secret
+    file, never committed, and marks it skip-worktree.
+
+    git gives the hook next-index-<pid>.lock, which has no entry for the file, and holds
+    ``<own>.lock``, which the hook cannot see. push asked ``.git/index``, which does not list
+    the file, said "Push complete!", and the commit went through while ``<own>`` kept the mark.
+    It now says it cannot check the index git keeps, and stops the commit.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    (git_repo / "config").mkdir()
+    (git_repo / "config" / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
+    (git_repo / "envdrift.toml").write_text(_COMBINE_CONFIG, encoding="utf-8")
+    (git_repo / _SECRET).write_text(f"JWT_SECRET={_JWT_VALUE}\n", encoding="utf-8")
+    push = _run(["envdrift", "push"], git_repo, env)
+    assert push.returncode == 0, push.stdout + push.stderr
+    (git_repo / "a.txt").write_text("a\n", encoding="utf-8")
+    clear = "config/.env.production.clear"
+    _git(git_repo, env, "add", "envdrift.toml", ".gitignore", "a.txt", clear)
+    _git(git_repo, env, "commit", "-q", "-m", "no secret yet")
+    own = {**env, "GIT_INDEX_FILE": str(tmp_path_factory.mktemp("index") / "staging")}
+    _git(git_repo, own, "read-tree", "HEAD")
+    _git(git_repo, own, "add", _SECRET)  # staged in that index only, never committed
+    # pull-partial with the same GIT_INDEX_FILE marks the file in that index.
+    pull = _run(["envdrift", "pull-partial"], git_repo, own)
+    assert pull.returncode == 0, pull.stdout + pull.stderr
+    assert _flag(git_repo, own, _SECRET) == "S"
+    with (git_repo / _SECRET).open("a", encoding="utf-8") as handle:
+        handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
+    write_hook(git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift push\n")
+    (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+    head = _git(git_repo, env, "rev-parse", "HEAD").stdout
+
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "--", "a.txt"], git_repo, own
+    )
+
+    out = _out(commit)
+    assert commit.returncode != 0, out
+    assert "Push complete" not in out, out
+    assert _git(git_repo, env, "rev-parse", "HEAD").stdout == head, "the commit went through"
+    assert f"{native_path(_SECRET)} is encrypted, but envdrift cannot check" in out, out
+    assert "(next-index-" in out, out
+    assert f"git commit -- {native_path(_SECRET)} <your paths>" in out, out
+    assert _flag(git_repo, own, _SECRET) == "S"
+
+    # The way out the error gives: with that GIT_INDEX_FILE, push outside the commit, then
+    # name the file in the commit too. The commit then takes its new ciphertext.
+    pushed = _run(["envdrift", "push"], git_repo, own)
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert _flag(git_repo, own, _SECRET) == "H"
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "y", "--", _SECRET, "a.txt"],
+        git_repo,
+        own,
+    )
+    assert commit.returncode == 0, _out(commit)
+    committed = _git(git_repo, env, "show", f"HEAD:{_SECRET}").stdout
+    assert committed == (git_repo / _SECRET).read_text(encoding="utf-8")
+    assert "NEW_SECRET=" in committed
+    assert _NEW_VALUE not in committed
+
+
 def test_push_in_a_partial_commits_hook_with_no_mark_to_lift_passes(
     git_repo: Path, integration_env: dict[str, str]
 ) -> None:

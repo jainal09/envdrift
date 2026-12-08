@@ -25,7 +25,7 @@ from envdrift.integrations.dotenvx_keys import (
     written_assignments,
 )
 from envdrift.sync.operations import atomic_write
-from envdrift.utils.git import git_location_for, literal_pathspec_env
+from envdrift.utils.git import get_git_root, git_location_for, literal_pathspec_env
 from envdrift.utils.shell import expansion_note, path_word
 
 if TYPE_CHECKING:
@@ -335,14 +335,32 @@ class SkipWorktreeKeptError(PartialEncryptionError):
         )
 
     @classmethod
+    def unverified(cls, path: Path, index: Path) -> SkipWorktreeKeptError:
+        """Create the error for ``path``, which ``index``, the hook's, does not list.
+
+        git keeps an index of the user's own for the commit, which the hook cannot read.
+        """
+        word = path_word(path)
+        return cls(
+            f"{path} is encrypted, but envdrift cannot check that git will see its new "
+            f"ciphertext: the index of the commit in progress ({index.name}) has no entry for "
+            "the file, and git keeps an index that this hook cannot read, the one GIT_INDEX_FILE "
+            "names for the commit, which may mark it skip-worktree. With that GIT_INDEX_FILE, "
+            "run `envdrift push` outside the commit, which lifts the mark there, then name the "
+            f"file in the commit too (`git commit -- {word} <your paths>`): the hook's index "
+            "then has its entry." + expansion_note(word)
+        )
+
+    @classmethod
     def not_lifted(cls, path: Path) -> SkipWorktreeKeptError:
         """Create the error for ``path``, whose mark git did not lift and still has."""
         git, name = _git_for_written_file(path)
         return cls(
-            f"{path} is encrypted, but git may not see its new ciphertext: git still marks the "
-            "file skip-worktree, and git could not lift the mark (another git process may hold "
-            f"the index lock). Once it is done, run `{git} update-index --no-skip-worktree "
-            f"{name}`, then commit the file." + expansion_note(git, name)
+            f"{path} is encrypted, but git may not see its new ciphertext: git could not lift "
+            "the mark that hides it (skip-worktree), and git still has that mark or cannot read "
+            "its index (another git process may hold the index lock, or the index is damaged). "
+            f"Once git can, run `{git} update-index --no-skip-worktree {name}`, then commit "
+            "the file." + expansion_note(git, name)
         )
 
 
@@ -1032,6 +1050,8 @@ def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
     identify. ``.git/index`` was read in its place, and a mark only that one had was called
     applied; a ``.git/index.lock`` next to the hook's index does not tell either, since
     another git, or one that crashed, can leave one there during a commit of another index.
+    Its absence does tell: git does not commit ``.git/index`` without holding that lock
+    (``_kept_mark_error``).
     """
     value = (os.environ if env is None else env).get("GIT_INDEX_FILE")
     if not value:
@@ -1109,7 +1129,7 @@ def _git_unskip_worktree(path: Path) -> bool:
 def _lift_mark(path: Path) -> None:
     """Lift ``path``'s skip-worktree mark now it is encrypted, so git sees the new ciphertext.
 
-    Best-effort as ``_git_unskip_worktree``, but for a mark git keeps (``_kept_mark``).
+    Best-effort as ``_git_unskip_worktree``, but for a mark git keeps (``_kept_mark_error``).
     That one is left in every index, the hook's too: lifted there, it was gone for a push
     run again in the same hook (``envdrift push || envdrift push``), which then read an
     index with no mark and passed, while the index git keeps still hid the file.
@@ -1120,29 +1140,35 @@ def _lift_mark(path: Path) -> None:
     Raises:
         SkipWorktreeKeptError: git keeps the mark. The file is encrypted.
     """
-    commit = _kept_mark(path)
-    if commit is not None:
-        raise SkipWorktreeKeptError.for_file(path, commit.index)
+    kept = _kept_mark_error(path)
+    if kept is not None:
+        raise kept
     if not _git_unskip_worktree(path) and _still_marked(path):
         raise SkipWorktreeKeptError.not_lifted(path)
 
 
 def _still_marked(path: Path) -> bool:
-    """Whether the index git uses for ``path`` marks it skip-worktree, as git says.
+    """Whether git may still hide ``path`` after a lift that failed.
 
-    That is the index ``_run_git_update_index`` runs git in (``git_location_for``). False
-    when git cannot say, as when it is not installed: then no git hides the file.
+    True when the index git uses for it (``git_location_for``, the one
+    ``_run_git_update_index`` ran git in) marks it skip-worktree, and when git cannot read
+    that index in a repository: damaged, unreadable, or git timed out. False when that index
+    does not mark it, and when git cannot say because there is no repository, or no git to
+    run: then no git hides the file.
     """
     target = _written_file(path)
     try:
         folder, env = git_location_for(target)
     except (OSError, RuntimeError):
         return False
-    return _index_tag(None, folder, target, env) == b"S"
+    tag = _index_tag(None, folder, target, env)
+    if tag is None:
+        return get_git_root(target.parent) is not None
+    return tag == b"S"
 
 
-def _kept_mark(path: Path) -> _CommitIndex | None:
-    """The commit in progress, when the index it keeps marks ``path`` skip-worktree (#1092).
+def _kept_mark_error(path: Path) -> SkipWorktreeKeptError | None:
+    """The error for ``path`` when the index of the commit in progress keeps its mark (#1092).
 
     In a ``pre-commit`` hook of ``git commit <path>`` or ``git commit -a``, git runs in the
     index of the commit in progress (``_commit_index``), so the mark could be lifted there
@@ -1152,10 +1178,16 @@ def _kept_mark(path: Path) -> _CommitIndex | None:
     ``kept``, or, for ``git commit <path>``, which does not tell its hooks which index it
     keeps, the hook's own index: git builds it from the index it keeps, marks included, and
     ``_lift_mark`` leaves such a mark there. But git builds it from HEAD, so it has no entry
-    for a file that is staged and was never committed: then ``.git/index`` (the hook's index's
-    folder holds both) is asked, the index git keeps unless GIT_INDEX_FILE named another for
-    the commit. An index git cannot read counts as marked. None when no commit is in
-    progress, or the index git keeps has no mark.
+    for a file that is staged and was never committed. Then the index git keeps is asked.
+    git refuses to start a commit of ``.git/index`` while ``.git/index.lock`` exists, and holds
+    that lock through the hooks, with the index it will keep in it. So with no ``index.lock``
+    next to the hook's index, git keeps an index of the user's own (GIT_INDEX_FILE), locked
+    under a name the hook cannot learn, and the mark is reported as unverified, even for a
+    file no index marks. With one there, both it and ``.git/index`` are asked. One case is
+    left: a commit with a GIT_INDEX_FILE of its own while a stale ``.git/index.lock``, or
+    another git's, is there; then the index git keeps is not the one asked. An index git
+    cannot read counts as marked. None when no commit is in progress, or the index git
+    keeps has no mark.
     """
     target = _written_file(path)
     try:
@@ -1167,8 +1199,14 @@ def _kept_mark(path: Path) -> _CommitIndex | None:
         return None
     tag = _index_tag(commit.kept or commit.index, folder, target, env)
     if commit.kept is None and tag == b"":
-        tag = _index_tag(commit.index.parent / "index", folder, target, env)
-    return commit if tag in (None, b"S") else None
+        git_dir = commit.index.parent
+        if not (git_dir / "index.lock").is_file():
+            return SkipWorktreeKeptError.unverified(path, commit.index)
+        tags = [_index_tag(git_dir / name, folder, target, env) for name in ("index.lock", "index")]
+        tag = None if None in tags else (b"S" if b"S" in tags else b"")
+    if tag in (None, b"S"):
+        return SkipWorktreeKeptError.for_file(path, commit.index)
+    return None
 
 
 def unprotected_reason(path: Path) -> str:

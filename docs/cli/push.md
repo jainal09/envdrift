@@ -108,11 +108,20 @@ fails (exit 1, no success banner) rather than report a false success:
   ciphertext: ...`, naming the index git gave the hook. Since the mark stays in the hook's
   index too, a hook that runs `push` again (`envdrift push || envdrift push`) fails again.
   That also holds for a file that is staged but was never committed: the hook's index of
-  `git commit <path>` has no entry for it, so `push` asks `.git/index`, the index git keeps
-  unless `GIT_INDEX_FILE` named another one for the commit.
+  `git commit <path>` has no entry for it, so `push` asks the index git keeps. In a commit of
+  `.git/index`, git holds that index locked as `.git/index.lock` meanwhile, and `push` asks
+  both. With no `.git/index.lock` there, `GIT_INDEX_FILE` named another index for the commit,
+  which the hook cannot read, so `push` exits 1 with `<file> is encrypted, but envdrift cannot
+  check ...`, even for a file that no index marks. With that `GIT_INDEX_FILE`, run
+  `envdrift push` outside the commit, then name the file in the commit too:
+  `git commit -- <file> <your paths>`. One case stays unchecked: a commit with a
+  `GIT_INDEX_FILE` of its own while a stale `.git/index.lock`, or another git's, is there;
+  `push` then asks `.git/index` and that lock instead.
   When no index marks the file, there is no mark to lift, and `push` passes in such a hook.
   Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
-  it (another git process holds the index lock, say), with `... git could not lift the mark`.
+  it, or cannot read its index (another git process holds the index lock, or the index is
+  damaged), with `... git could not lift the mark ...`. Outside every repository, or with no
+  git installed, there is no mark to lift, and `push` passes.
   The index git gave the hook is gone once the commit ends, so never set
   `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
   or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),
