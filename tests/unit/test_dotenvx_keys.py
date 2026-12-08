@@ -420,6 +420,88 @@ def test_rewrite_public_keys_keeps_a_line_python_dotenv_reads(header: str, tmp_p
         _plan(text, f"{NAME}={K1}\n", tmp_path)
 
 
+def _app_loads(text: str) -> list[dict[str, str]]:
+    """What python-dotenv loads from ``text``, the header aside: as ``dotenv_values``, then
+    as ``load_dotenv``.
+
+    ``dotenv_values`` lets a value set earlier in the file win over the environment, and
+    ``load_dotenv`` (``override=False``) the environment over the file. A name without a
+    value loads nothing.
+    """
+    import io
+
+    from dotenv.main import DotEnv
+
+    loads = []
+    for override in (True, False):
+        values = DotEnv(None, stream=io.StringIO(text), override=override).dict()
+        header = {_HEADER, f"{_HEADER}:"}
+        loads.append({k: v for k, v in values.items() if v is not None and k not in header})
+    return loads
+
+
+_HEADER = "DOTENV_PUBLIC_KEY_PRODUCTION"
+
+
+@pytest.mark.parametrize("in_environment", [False, True], ids=["unset", "set"])
+@pytest.mark.parametrize(
+    ("text", "rewritten"),
+    [
+        (
+            f"{_HEADER}=`\nAPI_KEY=secret\n`\nOTHER=${{API_KEY:-fallback}}\nAPI_KEY=secret\n",
+            f'{_HEADER}="{PUB1}"\nOTHER=${{API_KEY:-fallback}}\nAPI_KEY=secret\n',
+        ),
+        (
+            f"{_HEADER}=`\nAPI_KEY=secret\n`\nOTHER=${{API_KEY}}\nAPI_KEY=secret\n",
+            f'{_HEADER}="{PUB1}"\nOTHER=${{API_KEY}}\nAPI_KEY=secret\n',
+        ),
+        (
+            f"{_HEADER}=`\nAPI_KEY=secret\n`\nA=${{API_KEY}}\nB=x-${{A}}\nAPI_KEY=secret\n",
+            f'{_HEADER}="{PUB1}"\nA=${{API_KEY}}\nB=x-${{A}}\nAPI_KEY=secret\n',
+        ),
+        (
+            f"{_HEADER}:\nAPI_KEY\nOTHER=${{API_KEY:-fallback}}\n",
+            f'{_HEADER}: "{PUB1}"\nOTHER=${{API_KEY:-fallback}}\n',
+        ),
+        (
+            f"{_HEADER}=`02aa\nDOTENV_PUBLIC_KEY_OTHER=x`\nOTHER=1\n",
+            f'{_HEADER}="{PUB1}"\nOTHER=1\n',
+        ),
+        (
+            f"{_HEADER}=02aa\nKEY_COPY=${{{_HEADER}}}\n",
+            f'{_HEADER}="{PUB1}"\nKEY_COPY=${{{_HEADER}}}\n',
+        ),
+    ],
+    ids=[
+        "a-hidden-assignment-a-default-reads",
+        "a-reference-without-default",
+        "a-nested-reference",
+        "a-bare-name-a-default-reads",
+        "a-continuation-named-like-a-public-key",
+        "a-reference-to-the-header",
+    ],
+)
+def test_rewrite_public_keys_keeps_every_value_python_dotenv_loads(
+    text: str, rewritten: str, in_environment: bool, tmp_path: Path, monkeypatch
+):
+    """A rewrite must not change a value the app loads, in any environment (#1135).
+
+    Comparing the last value of each name, unexpanded, missed a dropped assignment that
+    an expansion reads before a later one hides it, a name with no value (which expands
+    to nothing), and a dropped line named like a public key. ``rewritten`` is the text
+    the rewrite would make; python-dotenv loads other values from it.
+    """
+    for name in ("API_KEY", "A", _HEADER):  # an app whose environment lacks them
+        monkeypatch.delenv(name, raising=False)
+    assert _app_loads(text) != _app_loads(rewritten)
+
+    if in_environment:  # what envdrift's own environment holds must not change the verdict
+        monkeypatch.setenv("API_KEY", "from-the-environment")
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
 # --- after dotenvx: the outcome check (#938) -----------------------------------
 
 

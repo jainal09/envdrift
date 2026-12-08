@@ -674,11 +674,16 @@ def get_platform_info() -> tuple[str, str]:
     return system, machine
 
 
-def get_venv_bin_dir() -> Path:
+def get_venv_bin_dir(create: bool = True) -> Path:
     """
     Determine the filesystem path to the current virtual environment's executable directory.
 
     Searches these locations in order: the VIRTUAL_ENV environment variable, candidate venv directories found on sys.path (including uv tool and pipx installs), a .venv directory in the current working directory, and finally falls back to user bin directories (~/.local/bin on Linux/macOS or %APPDATA%\\Python\\Scripts on Windows). Returns the venv's "bin" subdirectory on POSIX systems or "Scripts" on Windows.
+
+    Parameters:
+        create (bool): Create the user bin directory when it is the one found. A lookup
+            passes False, so it creates nothing in the user's home and cannot fail on a
+            home it cannot write (#1100).
 
     Returns:
         Path: Path to the virtual environment's bin directory (or Scripts on Windows).
@@ -745,12 +750,14 @@ def get_venv_bin_dir() -> Path:
         appdata = os.environ.get("APPDATA")
         if appdata:
             user_scripts = Path(appdata) / "Python" / "Scripts"
-            user_scripts.mkdir(parents=True, exist_ok=True)
+            if create:
+                user_scripts.mkdir(parents=True, exist_ok=True)
             return user_scripts
     else:
         # Linux/macOS: ~/.local/bin (standard user bin directory)
         user_bin = Path.home() / ".local" / "bin"
-        user_bin.mkdir(parents=True, exist_ok=True)
+        if create:
+            user_bin.mkdir(parents=True, exist_ok=True)
         return user_bin
 
     # Only reachable on Windows when APPDATA is not set
@@ -765,10 +772,13 @@ def get_dotenvx_path() -> Path:
     """
     Return the expected filesystem path of the dotenvx executable within the project's virtual environment.
 
+    It only looks, so it creates no folder: the install creates the one it writes to
+    (``atomic_install``).
+
     Returns:
         Path to the dotenvx binary inside the virtual environment's bin (or Scripts on Windows).
     """
-    bin_dir = get_venv_bin_dir()
+    bin_dir = get_venv_bin_dir(create=False)
     binary_name = "dotenvx.exe" if platform.system() == "Windows" else "dotenvx"
     return bin_dir / binary_name
 

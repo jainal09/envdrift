@@ -158,9 +158,13 @@ If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1
 instead of silently succeeding. Installed means where the check runs dotenvx
-from: envdrift's virtual environment, where envdrift installs it, then `PATH`.
-A dotenvx in a virtual environment that is not activated counts, so `sync` no
-longer refuses a check it can run. A test that cannot run dotenvx once sync has
+from. envdrift looks first in one bin folder, where its installer puts dotenvx:
+that of the virtual environment `VIRTUAL_ENV` names, else of the one envdrift
+runs from (a uv tool or pipx install included), else of a `.venv` in the
+current folder, else the user bin folder (`~/.local/bin`, or
+`%APPDATA%\Python\Scripts` on Windows). Then it looks on `PATH`. So a dotenvx
+in a virtual environment that is not activated counts, and `sync` no longer
+refuses a check it can run. Looking creates no folder. A test that cannot run dotenvx once sync has
 started (the binary was removed meanwhile, say) tested no key either, so its
 row says `Decryption: FAILED` and the run exits 1; it is never counted as skipped.
 

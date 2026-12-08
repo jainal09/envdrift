@@ -28,8 +28,10 @@ into a ``DotenvxError``, is left to the callers.
 
 from __future__ import annotations
 
+import io
 import os
 import re
+import secrets
 from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
@@ -695,12 +697,14 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     value spans lines is replaced whole on its starting line: its continuation
     lines go with it.
 
-    Unless python-dotenv, which the app loads the file with, reads one of those
-    lines as a variable of its own. It takes no backtick as a quote, so when a
-    header's backtick-quoted value goes on to a second line that reads
-    ``API_KEY=b``, that line is ``API_KEY`` to it, and dropping the line lost it
-    (#1135). ``text`` is then returned as it is, and the caller refuses the
-    header it still holds.
+    The rewrite is made only when python-dotenv, which the app loads the file
+    with, loads every value but the rewritten headers' own the same from it, in
+    any environment. Otherwise ``text`` is returned as it is, and the caller
+    refuses the header it still holds. python-dotenv takes no backtick as a
+    quote, so when a header's backtick-quoted value goes on to a second line
+    that reads ``API_KEY=b``, that line is ``API_KEY`` to it, and dropping the
+    line lost it (#1135); an expansion such as ``${API_KEY:-x}`` could read it
+    too, even when a later line sets the name again.
     """
     flat = text.replace("\r\n", "\n")
     breaks = _all_line_breaks(flat)
@@ -709,6 +713,7 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     endings = [*parts[1::2], ""]
     replacements: dict[int, str] = {}
     dropped: set[int] = set()
+    headers: set[str] = set()
     for match in _LINE_RE.finditer(flat):
         plan = _rewrite_public_key_match(flat, breaks, match, public_key)
         if plan is None:
@@ -716,30 +721,53 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
         start_line, end_line, line_text = plan
         replacements[start_line] = line_text + endings[end_line]
         dropped.update(range(start_line + 1, end_line + 1))
+        headers.add(match.group(1))
     rewritten = "".join(
         replacements[index] if index in replacements else line + endings[index]
         for index, line in enumerate(lines)
         if index not in dropped
     )
-    if dropped and _loaded_variables(rewritten) != _loaded_variables(text):
+    marker = secrets.token_hex(8)
+    if _loaded_values(rewritten, headers, marker) != _loaded_values(text, headers, marker):
         return text
     return rewritten
 
 
-def _loaded_variables(text: str) -> dict[str, str]:
-    """The variables python-dotenv loads from ``text``, its public keys left out.
+def _loaded_values(text: str, headers: set[str], marker: str) -> list[tuple[str, str, str]]:
+    """Each value python-dotenv loads from ``text``, in order, but those of ``headers``.
 
-    ``EnvParser`` reads the file as python-dotenv does; a name without a value
-    loads nothing.
+    python-dotenv reads the text and expands ``${NAME}`` and ``${NAME:-default}`` in
+    each value itself, as ``dotenv_values`` does: a value the file set earlier wins,
+    and a name the file left without a value expands to nothing. A name the file has
+    not set yet expands to ``marker`` and the name instead, standing for whatever the
+    environment holds, so two texts give the same list only when python-dotenv loads
+    the same values from them in every environment, with ``load_dotenv`` too. Each
+    entry keeps the value as written as well, so a dropped assignment counts even when
+    a later line sets the same name again.
     """
-    from envdrift.core.parser import EnvParser  # envdrift.core imports this module
+    from dotenv.parser import parse_stream
+    from dotenv.variables import Variable, parse_variables
 
-    parsed = EnvParser().parse_string(text, lenient=True, interpolate=False)
-    return {
-        name: variable.value
-        for name, variable in parsed.variables.items()
-        if not name.startswith(PUBLIC_KEY_PREFIX)
-    }
+    loaded: dict[str, str | None] = {}
+    values: list[tuple[str, str, str]] = []
+    for binding in parse_stream(io.StringIO(text)):
+        if binding.key is None:  # a comment, a blank line, or a line it cannot read
+            continue
+        if binding.value is None:  # a name without a value
+            loaded[binding.key] = None
+            continue
+        atoms = list(parse_variables(binding.value))
+        environment: dict[str, str | None] = {
+            atom.name: f"\x00{marker}:{atom.name}\x00"
+            for atom in atoms
+            if isinstance(atom, Variable)
+        }
+        environment.update(loaded)
+        value = "".join(atom.resolve(environment) for atom in atoms)
+        loaded[binding.key] = value
+        if binding.key.lstrip("\ufeff") not in headers:
+            values.append((binding.key, binding.value, value))
+    return values
 
 
 @dataclass(frozen=True)

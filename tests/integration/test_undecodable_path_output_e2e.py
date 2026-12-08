@@ -151,27 +151,32 @@ def test_encrypt_refuses_a_path_dotenvx_would_read_as_another_file(
     assert [path.name for path in folder.iterdir()] == [".env.production"]
 
 
+def _encrypted_into(folder: Path, tmp_path: Path, name: str) -> tuple[Path, Path]:
+    """``folder/name`` and its ``.env.keys``, encrypted by dotenvx in a folder it can open."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    _write_secret(clean / name)
+    encrypted = subprocess.run(  # nosec B603
+        [shutil.which("dotenvx") or "dotenvx", "encrypt", "-f", name, "-fk", ".env.keys"],
+        cwd=clean,
+        capture_output=True,
+        timeout=60,
+    )
+    assert encrypted.returncode == 0, encrypted.stderr
+    for moved in (name, ".env.keys"):
+        (clean / moved).rename(folder / moved)
+    assert b"API_KEY=encrypted:" in (folder / name).read_bytes()
+    return folder / name, folder / ".env.keys"
+
+
 @needs_dotenvx
 @pytest.mark.parametrize("inside", [False, True], ids=["from-its-parent", "from-the-folder"])
 def test_decrypt_refuses_a_path_dotenvx_would_read_as_another_file(
     folder: Path, tmp_path: Path, inside: bool
 ) -> None:
     """dotenvx could not read the keys file beside such a file, and said so as ENOENT."""
-    clean = tmp_path / "clean"
-    clean.mkdir()
-    _write_secret(clean / ".env.production")
-    encrypted = subprocess.run(  # nosec B603
-        [shutil.which("dotenvx") or "dotenvx", "encrypt", "-f", ".env.production"],
-        cwd=clean,
-        capture_output=True,
-        timeout=60,
-    )
-    assert encrypted.returncode == 0, encrypted.stderr
-    for name in (".env.production", ".env.keys"):
-        (clean / name).rename(folder / name)
-    env_file = folder / ".env.production"
-    before = env_file.read_bytes()
-    assert b"API_KEY=encrypted:" in before
+    env_file, keys_file = _encrypted_into(folder, tmp_path, ".env.production")
+    before, keys_before = env_file.read_bytes(), keys_file.read_bytes()
     cwd, target = _in(folder, inside, ".env.production")
 
     code, output = _envdrift(cwd, "decrypt", target)
@@ -180,4 +185,47 @@ def test_decrypt_refuses_a_path_dotenvx_would_read_as_another_file(
     assert code == 1, output
     assert _CAUSE in flat
     assert "ENOENT" not in flat
+    assert env_file.read_bytes() == before
+    assert keys_file.read_bytes() == keys_before
+    assert sorted(path.name for path in folder.iterdir()) == [".env.keys", ".env.production"]
+
+
+@needs_dotenvx
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_pull_partial_refuses_a_secret_file_dotenvx_would_read_as_another(
+    folder: Path, tmp_path: Path
+) -> None:
+    """pull-partial decrypts through the same wrapper. A config cannot name such a folder
+    (TOML is UTF-8), so the project itself is in it."""
+    secret, keys_file = _encrypted_into(folder, tmp_path, ".env.production.secret")
+    (folder / ".env.production.clear").write_text("APP_NAME=shop\n", encoding="utf-8")
+    (folder / "envdrift.toml").write_text(
+        "[partial_encryption]\nenabled = true\n\n[[partial_encryption.environments]]\n"
+        'name = "production"\nclear_file = ".env.production.clear"\n'
+        'secret_file = ".env.production.secret"\ncombined_file = ".env.production"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)  # nosec B603, B607
+    before, keys_before = secret.read_bytes(), keys_file.read_bytes()
+
+    code, output = _envdrift(folder, "pull-partial")
+
+    assert code == 1, output
+    assert _CAUSE in " ".join(output.split())
+    assert secret.read_bytes() == before
+    assert keys_file.read_bytes() == keys_before
+
+
+@needs_dotenvx
+def test_the_decrypt_vault_pull_runs_refuses_such_a_path(folder: Path, tmp_path: Path) -> None:
+    """vault-pull decrypts each mapped file with ``backend.decrypt(file, keys_file=...)``."""
+    from envdrift.encryption import EncryptionBackendError
+    from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
+
+    env_file, keys_file = _encrypted_into(folder, tmp_path, ".env.production")
+    before = env_file.read_bytes()
+
+    with pytest.raises(EncryptionBackendError, match="holds a byte that is not UTF-8"):
+        DotenvxEncryptionBackend().decrypt(env_file.resolve(), keys_file=keys_file.resolve())
+
     assert env_file.read_bytes() == before

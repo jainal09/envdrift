@@ -700,8 +700,8 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
             continue
 
         entry = gitignore_escape(relative_path.as_posix())
-        # Compared as the lines are: an escaped trailing space must not make every
-        # run append the entry again.
+        # Compared as the lines are, as git reads them, so the entry is found again on
+        # the next run, an escaped trailing space included.
         line = _pattern(_entry_bytes(entry))
         if line not in existing:
             new_entries.append(entry)
@@ -713,14 +713,20 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
 
 
 def _pattern(line: bytes) -> bytes:
-    """``line`` of a ``.gitignore`` as git reads it: without its trailing spaces.
+    """``line`` of a ``.gitignore`` as git reads it: without its unescaped trailing spaces.
 
     git keeps a leading space or tab, and a trailing tab, as part of the pattern, so
     ``partial/.env.keys`` is no entry for `` partial/.env.keys``. The lines were compared
     stripped of both, and the entry for a folder whose name starts with a space was never
-    added (#1118).
+    added (#1118). A trailing space after an odd number of backslashes is escaped and
+    kept too (``foo\\ `` ignores ``foo ``), so ``foo\\`` is no entry for it either.
     """
-    return line.rstrip(b" ")
+    while line.endswith(b" "):
+        before = line[:-1]
+        if (len(before) - len(before.rstrip(b"\\"))) % 2:  # escaped: git keeps it
+            break
+        line = before
+    return line
 
 
 def _entry_bytes(entry: str) -> bytes:
