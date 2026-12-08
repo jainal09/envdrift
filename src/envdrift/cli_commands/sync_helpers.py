@@ -17,6 +17,7 @@ from envdrift.output.rich import console, print_error, print_success, print_warn
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
+from .keys_gitignore import KeysFilesOutOfGit, mapped_keys_files
 from .sync_config_helpers import require_profile_mappings
 
 if TYPE_CHECKING:
@@ -256,93 +257,30 @@ def _ephemeral_key_from_service_result(
     return folder, (f"DOTENV_PRIVATE_KEY_{environment.upper()}", key_value)
 
 
-def keys_file_states(config: SyncConfig) -> dict[Path, bytes | str | None]:
-    """What each mapping's keys file holds before a key sync (``file_state``), by path."""
-    name = config.env_keys_filename or ".env.keys"
-    paths = dict.fromkeys(mapping.folder_path / name for mapping in config.mappings)
-    return {path: file_state(path) for path in paths}
-
-
-def file_state(path: Path) -> bytes | str | None:
-    """The bytes of the file ``path``; None when there is none, why when it cannot be read."""
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f"unreadable: {exc}"
-
-
-def written_keys_files(before: dict[Path, bytes | str | None]) -> list[Path]:
-    """The keys files of ``before`` (``keys_file_states``) that the key sync created or changed.
-
-    Read from the files, not from the result the sync returns, which a sync that stops early,
-    at a Ctrl-C while the vault answers, never does. One whose content is the same as before
-    is not the sync's.
-    """
-    return [path for path, content in before.items() if file_state(path) != content]
-
-
-def protect_written_keys_files(before: dict[Path, bytes | str | None]) -> bool:
-    """Make git ignore each keys file a key sync wrote; False when git would still stage one.
-
-    ``sync`` and ``pull`` write the vault key to the mapping's keys file, and nothing made
-    git ignore it: the command said it succeeded, and the next `git add -A` staged the
-    private key (#1096). This is encrypt's check (``protect_keys_file``), as lock runs it
-    (#1091): an entry goes in .gitignore, and a file git still does not ignore (it tracks it,
-    or a ``!`` rule re-includes it) is an error, printed here, that names the file and the
-    fix. ``before`` is what the keys files held before the sync (``keys_file_states``).
-    """
-    from envdrift.cli_commands.encryption import protect_keys_file, unwritable_gitignore_message
-
-    protected = True
-    for keys_file in written_keys_files(before):
-        try:
-            problem = protect_keys_file(keys_file)
-        except (OSError, UnicodeError) as exc:
-            problem = unwritable_gitignore_message(keys_file, exc)
-        if problem is not None:
-            print_error(problem)
-            protected = False
-    return protected
-
-
-def _run_pull_sync(engine: Any) -> Any:
-    """Sync the keys from the vault, and print each mapping's row and the summary."""
-    from envdrift.output.rich import print_service_sync_status, print_sync_result
-    from envdrift.sync.config import SyncConfigError
-
-    try:
-        sync_result = engine.sync_all()
-    except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
-        print_error(f"Sync failed: {exc}")
-        raise typer.Exit(code=1) from None
-
-    for service_result in sync_result.services:
-        print_service_sync_status(service_result)
-    print_sync_result(sync_result)
-    return sync_result
-
-
 def _sync_pull_keys(
     request: PullRequest, context: SyncCommandContext, engine: Any
 ) -> dict[Path, tuple[str, str]]:
+    from envdrift.output.rich import print_service_sync_status, print_sync_result
+    from envdrift.sync.config import SyncConfigError
+
     if request.skip_sync:
         console.print("[dim]Step 1: Skipped (--skip-sync)[/dim]")
         return {}
 
     console.print("[bold cyan]Step 1:[/bold cyan] Syncing keys from vault...")
     console.print()
-    before = keys_file_states(context.filtered_config)
-    try:
-        sync_result = _run_pull_sync(engine)
-    finally:
-        # Even when the sync failed or was stopped part way: a keys file it wrote holds a
-        # private key that `git add -A` would stage (#1096).
-        protected = protect_written_keys_files(before)
-    if not protected:
-        print_error("Setup incomplete: git would stage a private key, so nothing was decrypted")
-        raise typer.Exit(code=1)
+    # A keys file the sync writes holds a private key: git must not stage it (#1096).
+    stop = "Setup incomplete: git would stage a private key, so nothing was decrypted"
+    with KeysFilesOutOfGit(mapped_keys_files(context.filtered_config), stop):
+        try:
+            sync_result = engine.sync_all()
+        except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
+            print_error(f"Sync failed: {exc}")
+            raise typer.Exit(code=1) from None
+
+        for service_result in sync_result.services:
+            print_service_sync_status(service_result)
+        print_sync_result(sync_result)
     if sync_result.has_errors:
         print_error("Setup incomplete due to sync errors")
         raise typer.Exit(code=1)

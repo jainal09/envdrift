@@ -284,11 +284,13 @@ Common rule IDs:
 > guard scans), guard follows the link to the file git tracks, so the command names that
 > file in its own folder, `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a
 > link to `my svc/.env.keys`, never the path through the link. For a file
-> `guard --staged` scans, it names the staged file's folder. If git tracks the link too,
-> untrack it as well (`git --literal-pathspecs rm --cached <link>`): in a clone without
-> the key file the link is broken, and dotenvx replaces it with a file that holds a new
-> key, which `git commit -a` then commits. On Windows, a path that cmd.exe or PowerShell
-> would still change inside double quotes comes with a note (see
+> `guard --staged` scans, it names the staged file's folder, or, when that folder was
+> deleted after the file was staged, the nearest one that still exists and the path below
+> it. If git tracks the link too, untrack it as well
+> (`git --literal-pathspecs rm --cached <link>`): in a clone without the key file the link
+> is broken, and dotenvx replaces it with a file that holds a new key, which
+> `git commit -a` then commits. On Windows, a path that cmd.exe or PowerShell would still
+> change inside double quotes comes with a note (see
 > [Output Streams](../cli/index.md#output-streams)).
 
 ### Skipping Clear Files

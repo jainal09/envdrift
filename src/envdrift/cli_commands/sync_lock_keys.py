@@ -12,12 +12,8 @@ from envdrift.output.rich import console, print_error
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
-from .sync_helpers import (
-    SyncCommandContext,
-    _new_sync_engine,
-    keys_file_states,
-    written_keys_files,
-)
+from .keys_gitignore import keys_file_states, mapped_keys_files, written_keys_files
+from .sync_helpers import SyncCommandContext, _new_sync_engine
 
 if TYPE_CHECKING:
     from envdrift.sync.config import ServiceMapping
@@ -64,7 +60,7 @@ def _sync_lock_keys(
         verify_only=request.check_only,
         verify_skipped_secrets=True,
     )
-    before = keys_file_states(context.sync_config)
+    before = keys_file_states(mapped_keys_files(context.sync_config))
     try:
         sync_result = engine.sync_all()
     except (VaultError, SyncConfigError, SecretNotFoundError) as exc:

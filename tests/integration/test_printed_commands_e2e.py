@@ -244,6 +244,31 @@ def test_guard_untrack_advice_runs_in_a_submodule(
 
 
 @needs_git
+def test_guard_staged_untrack_advice_runs_after_its_folder_is_deleted(
+    project: Path, shell_env: dict[str, str]
+) -> None:
+    """The staged key file's folder is deleted since: ``git -C 'my svc'`` cannot enter it.
+
+    The command runs git in the nearest folder that still exists, so the key leaves the index.
+    """
+    _git(project, "init", "-q")
+    keys = project / "my svc" / ".env.keys"
+    keys.parent.mkdir()
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    _git(project, "add", "--force", "--", "my svc/.env.keys")
+    shutil.rmtree(keys.parent)
+
+    scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "--staged")
+    assert scan.returncode == 1, scan.stdout + scan.stderr
+    findings = {f["rule_id"]: f["description"] for f in json.loads(scan.stdout)["findings"]}
+    untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
+    untracked = _paste(untrack, shell_env, project)
+
+    assert untracked.returncode == 0, untracked.stdout + untracked.stderr
+    assert _git(project, "ls-files").stdout == ""
+
+
+@needs_git
 @pytest.mark.parametrize("folder", ["my svc", "."], ids=["in-a-folder", "at-the-root"])
 def test_guard_staged_untrack_advice_runs_on_the_staged_file(
     project: Path, shell_env: dict[str, str], folder: str

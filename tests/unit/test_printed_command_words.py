@@ -706,6 +706,30 @@ def test_guard_staged_untrack_advice_names_the_staged_file(
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+def test_guard_staged_untrack_advice_runs_after_its_folder_is_deleted(project: Path) -> None:
+    """A key file staged in a folder deleted since: git cannot enter that folder.
+
+    ``git -C 'my svc'`` failed (``cannot change to 'my svc'``) and the key stayed staged, so the
+    command runs git in the nearest folder that still exists and names the path below it.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = Path("my svc") / ".env.keys"
+    keys.parent.mkdir()
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", str(keys)], cwd=project, check=True)
+    shutil.rmtree(keys.parent)
+
+    findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
+    ran = run_printed(untrack, project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
 def test_guard_staged_untrack_advice_untracks_a_key_file_at_the_root(project: Path) -> None:
     """A staged key file in the working directory: git runs there, as it does for ``guard``."""
     subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)

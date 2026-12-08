@@ -333,12 +333,18 @@ def _remap_untrack(description: str, copy: Path, display: Path) -> str:
     The command runs git in the folder of the key file it names (``untrack_command``): for
     the copy ``guard --staged`` scanned, a folder of the mirror, which is deleted right after
     the scan. It runs git in the folder of the staged file, shown as ``display`` is, instead,
-    and the note that ends the description is the one that command needs (#1122).
+    and the note that ends the description is the one that command needs (#1122). A staged
+    file's folder can be gone from disk, deleted after the file was staged: git cannot enter
+    it, so the command failed and the key stayed staged. git then runs in the nearest folder
+    that still exists, and the command names the path below it.
     """
     copied = untrack_command(copy)
     if copied not in description:
         return description
-    staged = untrack_in(display.parent, display.name)
+    folder, name = display.parent, Path(display.name)
+    while not folder.is_dir() and folder != folder.parent:
+        folder, name = folder.parent, Path(folder.name) / name
+    staged = untrack_in(folder, str(name))
     return renamed_note(description.replace(copied, staged), copied, staged)
 
 
