@@ -91,15 +91,18 @@ Type validation mirrors what the real app does at startup:
   value, so the earlier field's nested input is not checked. Every field that reads that key
   (one field's name can be another's alias) gets the value of the field declared last that
   writes it, so an error there is judged on that field's inputs and reported under it,
-  whichever field raised it. Its encrypted keys excuse the error only when they would for
-  each field that reads the key, and an earlier field's encrypted value, written over,
-  excuses nothing.
+  whichever field raised it. A field reads the first of its alias choices the file sets, so
+  one whose earlier choice is set does not read the key. When the fields that read it share
+  the writer's type, the error is that field's own, union members included; otherwise its
+  encrypted keys excuse the error only when they would for each field that reads the key. An
+  earlier field's encrypted value, written over, excuses nothing.
 - A field read from inside a JSON value, by an `AliasPath` with more than one component such
   as `AliasPath("PAYLOAD", "token")`, is read the way pydantic-settings reads it. The value
-  of `PAYLOAD` is JSON-decoded, and one that is not JSON fails validation as it stops the
-  app, even when the field has a default (unless decoding is disabled or the field's union
-  takes the raw text). The field's type is checked on the value at the path, not on the JSON
-  text. Under `env_nested_delimiter`, nested variables such as `PAYLOAD__TOKEN=abc` are
+  of `PAYLOAD` is JSON-decoded, and a plaintext value that is not JSON fails validation as it
+  stops the app, even when the field has a default. Not when decoding is disabled, the value
+  is the schema's `env_parse_none_str` (which reaches the model as `None`), or the field's union
+  takes the raw text; an encrypted value is not checked. The field's type is checked on the
+  value at the path, not on the JSON text. Under `env_nested_delimiter`, nested variables such as `PAYLOAD__TOKEN=abc` are
   merged into that value when pydantic-settings reads the field by the path: by the first of
   its names the file sets, else by the last of its names, so not under
   `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` or `populate_by_name=True`. They are

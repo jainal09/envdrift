@@ -1742,6 +1742,30 @@ class _IntKeysReaderSettings(BaseSettings):
     other: dict[int, str] = Field(default_factory=dict, min_length=2, alias="db")
 
 
+class _PasswordDb(BaseModel):
+    password: str
+
+
+class _SocketDb(BaseModel):
+    socket: str
+
+
+# Both fields read ``db`` as the same union: the model reads them alike (#1171 review).
+class _SharedUnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _PasswordDb | _SocketDb
+    other: _PasswordDb | _SocketDb = Field(alias="db")
+
+
+# ``other`` reads ``legacy_db`` when the file sets it, and ``db`` only otherwise.
+class _InactiveReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices("legacy_db", "db")
+    )
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1755,6 +1779,17 @@ class _IntKeysReaderSettings(BaseSettings):
         _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__HOST={secret}"], "x", False),
         # Excused under ``db``'s ``str`` keys, the error is ``other``'s, under its ``int`` keys.
         _AppCase(_IntKeysReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", False),
+        # Readers of one type raise the same errors: one union member takes the value.
+        _AppCase(_SharedUnionSettings, ["DB__PASSWORD={secret}"], "pw", True),
+        # ``other`` reads its first choice, set in the file, so not ``db``.
+        _AppCase(
+            _InactiveReaderSettings,
+            ['LEGACY_DB={{"1":"x"}}', "DB__1=x", "DB__+1={secret}"],
+            "y",
+            True,
+        ),
+        # The source writes ``other``'s ``DB__*`` value under that first choice too.
+        _AppCase(_InactiveReaderSettings, ["DB__1=x", "DB__+1={secret}"], "y", True),
     ],
     ids=[
         "required",
@@ -1764,6 +1799,9 @@ class _IntKeysReaderSettings(BaseSettings):
         "min-length-short",
         "earlier-reader-missing",
         "every-reader-judges",
+        "same-union-readers",
+        "inactive-alias-choice",
+        "first-choice-written-from-nested",
     ],
 )
 def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
@@ -1776,6 +1814,7 @@ def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
     cover it (#1143). It is excused only when it is whichever field it came from, and is
     reported under ``db``.
     """
+    _without_env(monkeypatch, "LEGACY_DB")
     result = _app_case_result(monkeypatch, tmp_path, case)
 
     assert result.valid is case.app_loads, result.type_errors
@@ -2123,6 +2162,103 @@ def test_alias_path_value_is_decoded_and_merged_as_the_app_reads_it(
     result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
 
     assert result.valid is case.app_loads, (result.missing_required, result.type_errors)
+
+
+class _ForbidSocketDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    socket: str
+
+
+# A union member reads ``conn.port`` by a path.
+class _UnionPathMemberSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDb | _ForbidSocketDb
+
+
+class _LocByNameDb(BaseModel):
+    model_config = ConfigDict(loc_by_alias=False)
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _LocByNameSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LocByNameDb
+
+
+# Both fields read ``db``; only ``db`` has a length limit, and ``other`` reads ``int`` keys.
+class _LimitOnNamedReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(default_factory=dict, alias="db")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
+            marks=pytest.mark.xfail(
+                strict=False, reason="a union member's AliasPath is not judged (see #1182)"
+            ),
+            id="union-member-path",
+        ),
+        pytest.param(
+            _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
+            marks=pytest.mark.xfail(
+                strict=False,
+                reason="loc_by_alias=False puts a missing field at its name (see #1183)",
+            ),
+            id="loc-by-name",
+        ),
+        pytest.param(
+            _AppCase(
+                _LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True
+            ),
+            marks=pytest.mark.xfail(
+                strict=False,
+                reason="a reader whose type cannot raise an error judges it (see #1184)",
+            ),
+            id="reader-cannot-raise",
+        ),
+    ],
+)
+def test_alias_shapes_validate_still_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """Shapes the app loads that validate still fails, each filed (#1171 review)."""
+    _without_env(monkeypatch, "LEGACY_DB")
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _SensitivePathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    api_key: str = Field(
+        validation_alias=AliasPath("CONFIG", "value"), json_schema_extra={"sensitive": True}
+    )
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="a sensitive AliasPath field's nested variable is not sensitive (see #1180)",
+)
+def test_a_plaintext_secret_read_by_a_sensitive_path_field_is_sensitive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The app reads ``CONFIG__VALUE`` as the sensitive field: validate and diff must say so."""
+    _without_env(monkeypatch, "CONFIG")
+    env_file = tmp_path / ".env"
+    env_file.write_text("CONFIG__VALUE=s3cr3t-one\n", encoding="utf-8")
+    assert _SensitivePathSettings(_env_file=env_file).api_key == "s3cr3t-one"
+    schema = SchemaLoader().extract_metadata(_SensitivePathSettings)
+    one = EnvParser().parse_string("CONFIG__VALUE=s3cr3t-one\n")
+
+    result = Validator().validate(one, schema)
+    diff = DiffEngine().diff(one, EnvParser().parse_string("CONFIG__VALUE=s3cr3t-two\n"), schema)
+
+    assert "api_key" in result.unencrypted_secrets
+    assert [d.is_sensitive for d in diff.differences] == [True]
 
 
 def test_only_a_model_says_how_it_reads_a_field_the_file_does_not_set() -> None:

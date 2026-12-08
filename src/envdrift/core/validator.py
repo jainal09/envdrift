@@ -306,9 +306,9 @@ def _merged_nested_prefixes(
     check still counts it (``_all_nested_prefixes`` leaves it out).
     """
     prefixes = _nested_prefixes_for_field(fm, schema)
-    delim = schema.env_nested_delimiter
-    if prefixes or not delim or not _merges_into_path_value(fm, env_by_name, schema):
+    if prefixes or not _merges_into_path_value(fm, env_by_name, schema):
         return prefixes
+    delim = schema.env_nested_delimiter
     return tuple(
         f"{lookup_key}{delim}" for lookup_key in _primary_lookup_keys(fm, schema.case_sensitive)
     )
@@ -324,7 +324,7 @@ def _merges_into_path_value(
     path: under ``AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")`` it merges no
     ``PAYLOAD__TOKEN``, and the app reports ``token`` missing.
     """
-    if not fm.nested_binding_names:
+    if not (fm.nested_binding_names and schema.env_nested_delimiter):
         return False
     winner = _effective_field_binding(
         fm, env_by_name, schema.case_sensitive, ignore_empty=schema.env_ignore_empty
@@ -732,6 +732,21 @@ def _path_value_error(
     return None
 
 
+def _reads_inside_json(field_meta: FieldMetadata, effective: _EffectiveFieldBinding) -> bool:
+    """Whether the file binds ``field_meta`` by a name the field is read from inside of."""
+    return not effective.raw_only and effective.env_name in field_meta.nested_binding_names
+
+
+def _fail_or_defer(
+    error: str | None, field_name: str, result: ValidationResult, deferred: set[str]
+) -> None:
+    """Record ``error`` for the field, or, with none, leave its type to the model's build."""
+    if error:
+        result.type_errors[field_name] = error
+    else:
+        deferred.add(field_name)
+
+
 def _decode_json_or_not_fed(value: str, allow_failure: bool) -> Any:
     """JSON-decode ``value``, falling back to ``value`` or ``_NOT_FED`` on bad JSON."""
     try:
@@ -767,9 +782,9 @@ def _input_value(
         field_meta.field_type, field_meta.type_metadata
     )
     reads_inside = _nested_binding_for_input_key(field_meta, model_input_key) is not None
-    if not (is_complex or reads_inside) or decoding_disabled(
-        field_meta.type_metadata, schema.enable_decoding, field_meta.field_type
-    ):
+    if not (is_complex or reads_inside):
+        return value
+    if decoding_disabled(field_meta.type_metadata, schema.enable_decoding, field_meta.field_type):
         return value
     decoded = _decode_json_or_not_fed(value, allow_failure=allow_parse_failure)
     return _NOT_FED if decoded is None else decoded
@@ -1077,7 +1092,7 @@ def _on_path(
     The path's first key is matched as a model's key, the others as written (``_variable_keys``).
     """
     rest = rel_path[len(parent) :]
-    if rel_path[: len(parent)] != parent or not rest or len(rest) > len(path):
+    if rel_path[: len(parent)] != parent or not 0 < len(rest) <= len(path):
         return False
     return (
         rest[0] == _normalize_env_name(str(path[0]), case_sensitive)
@@ -2233,7 +2248,7 @@ def _forget_unread_nested_inputs(
 
 def _constraint_error_entry(
     schema: SchemaMetadata,
-    alias_to_field: dict[str, str],
+    alias_to_field: Mapping[str, str],
     err: Mapping[str, Any],
 ) -> tuple[str, str] | None:
     """Map one Pydantic error to its result key and display message."""
@@ -2913,32 +2928,66 @@ def _record_constraint_errors(
         missing_required=result.missing_required,
         schema=schema,
     )
+    writers = key_writers or {}
+    readers = _input_key_readers(schema, writers)
+    field_at = _fields_at_keys(schema, readers, writers)
+    shared = _shared_keys(schema, readers, writers)
+    errors = exc.errors()
+    unions = {name for name, fm in schema.fields.items() if _is_union_of_several(fm.field_type)}
+    # An error at a shared key may be any reader's: no one union's members judge it.
+    own = [err for err in errors if _error_key(err) not in shared]
+    passing = _unions_passing_with_encrypted_inputs(own, field_at, unions, ctx)
+    mapping = _ErrorMapping(field_at, shared, unions, passing)
+    for err in errors:
+        recorded = _recorded_error(err, schema, ctx, mapping)
+        if recorded is not None:
+            # Don't override a base-type message the heuristic already set.
+            result.type_errors.setdefault(*recorded)
+
+
+def _fields_at_keys(
+    schema: SchemaMetadata, readers: Mapping[str, list[str]], writers: Mapping[str, str]
+) -> dict[str, str]:
+    """The field an error at each input key is reported under.
+
+    The field that writes the value the model reads there, else the aliased field that reads
+    the key, else the field the key names.
+    """
     alias_to_field = {
         input_key: name
         for name, fm in schema.fields.items()
         if fm.alias is not None
         for input_key in _field_input_keys(fm)
     }
-    shared = _shared_keys(schema, key_writers or {})
-    field_at = {**alias_to_field, **{key: writer for key, (writer, _) in shared.items()}}
-    errors = exc.errors()
-    unions = {name for name, fm in schema.fields.items() if _is_union_of_several(fm.field_type)}
-    # An error at a shared key may be any reader's: no one union's members judge it.
-    own = [err for err in errors if _error_key(err) not in shared]
-    passing = _unions_passing_with_encrypted_inputs(own, field_at, unions, ctx)
-    for err in errors:
-        entry = _constraint_error_entry(schema, field_at, err)
-        if entry is None:
-            continue
-        key = _error_key(err)
-        if key in shared:
-            message = _shared_key_message(err, entry, ctx, shared[key])
-        else:
-            judged = _as_judged(err, entry, unions, passing)
-            message = None if judged is None else _constraint_message(judged, entry, ctx)
-        if message is not None:
-            # Don't override a base-type message the heuristic already set.
-            result.type_errors.setdefault(entry[0], message)
+    return {**alias_to_field, **{key: writers[key] for key in readers if key in writers}}
+
+
+class _ErrorMapping(NamedTuple):
+    """How the constraint pass judges an error by the input key it is at."""
+
+    field_at: Mapping[str, str]  # the field an error at each key is reported under
+    shared: Mapping[str, tuple[str, list[str]]]  # keys read with several types: writer, readers
+    unions: Collection[str]  # fields whose errors name a union member
+    passing: Collection[str]  # union fields a member of which passes with the encrypted inputs
+
+
+def _recorded_error(
+    err: Mapping[str, Any],
+    schema: SchemaMetadata,
+    ctx: _ConstraintErrorContext,
+    mapping: _ErrorMapping,
+) -> tuple[str, str] | None:
+    """The field and the message to record for ``err``, or None when nothing is recorded."""
+    entry = _constraint_error_entry(schema, mapping.field_at, err)
+    if entry is None:
+        return None
+    key = _error_key(err)
+    if key in mapping.shared:
+        message = _shared_key_message(err, entry, ctx, mapping.shared[key])
+    else:
+        judged = _as_judged(err, entry, mapping.unions, mapping.passing)
+        message = None if judged is None else _constraint_message(judged, entry, ctx)
+    return None if message is None else (entry[0], message)
 
 
 def _error_key(err: Mapping[str, Any]) -> str | None:
@@ -2947,22 +2996,43 @@ def _error_key(err: Mapping[str, Any]) -> str | None:
     return str(loc[0]) if loc else None
 
 
-def _shared_keys(
-    schema: SchemaMetadata, key_writers: Mapping[str, str]
-) -> dict[str, tuple[str, list[str]]]:
-    """Each input key several fields read and one writes: the writer, and the readers.
+def _input_key_readers(schema: SchemaMetadata, present: Collection[str]) -> dict[str, list[str]]:
+    """The fields that read each input key, given the keys the model's input holds.
 
-    One field's name can be another's alias (``db``, and ``other`` with ``alias="db"``).
+    pydantic reads a field by the first of its keys the input holds, so a field whose earlier
+    key is set does not read a later one: ``AliasChoices("legacy_db", "db")`` with
+    ``LEGACY_DB`` set reads no ``db`` (#1171 review). A key the field reads into by an
+    ``AliasPath`` may lack the path, and pydantic then tries the next one, so it stops nothing.
     """
     readers: dict[str, list[str]] = {}
     for name, fm in schema.fields.items():
         for key in dict.fromkeys(_field_input_keys(fm)):
             readers.setdefault(key, []).append(name)
+            if key in present and _nested_binding_for_input_key(fm, key) is None:
+                break
+    return readers
+
+
+def _shared_keys(
+    schema: SchemaMetadata, readers: Mapping[str, list[str]], writers: Mapping[str, str]
+) -> dict[str, tuple[str, list[str]]]:
+    """Each input key its readers read with several types: its writer, and its readers.
+
+    One field's name can be another's alias (``db``, and ``other`` with ``alias="db"``). Fields
+    that read a key as the writer's type raise the same errors on its value, so an error there
+    is the writer's own, judged as one field's, union members and all (#1171 review).
+    """
     return {
-        key: (key_writers[key], names)
+        key: (writers[key], names)
         for key, names in readers.items()
-        if len(names) > 1 and key in key_writers
+        if key in writers and not all(_read_alike(schema, name, writers[key]) for name in names)
     }
+
+
+def _read_alike(schema: SchemaMetadata, name: str, other: str) -> bool:
+    """Whether two fields read a value as one type, with the same constraints."""
+    first, second = schema.fields[name], schema.fields[other]
+    return first.field_type == second.field_type and first.type_metadata == second.type_metadata
 
 
 def _key_writers(
@@ -3180,35 +3250,63 @@ def _is_suppressed_nested_loc(
 ) -> bool:
     """Whether a nested ``loc`` (``len(loc) > 1``) is covered by an encrypted input.
 
+    A mapping assigned whole (``DB__OPTIONS={"y":"v"}``) still gains the encrypted keys
+    assigned after it, which ``_partition_nested_vars`` keeps.
+    """
+    norm_tail = tuple(_normalize_env_name(str(part), ctx.case_sensitive) for part in loc[1:])
+    return (
+        _covered_by_inputs(field_name, _location_keys(field_name, loc, ns, ctx), ns, ctx)
+        or _read_by_another_choice(err, field_name, loc, ns, ctx)
+        or _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.schema)
+    )
+
+
+def _location_keys(
+    field_name: str, loc: tuple[Any, ...], ns: _NestedConstraintState, ctx: _ConstraintErrorContext
+) -> tuple[Any, ...]:
+    """A nested location's keys below its field, as the field's nested variables give them.
+
     A path field's keys are matched as written: an ``AliasPath`` reads ``0`` as an index, and
     ``Token`` as itself, which the variable's key ``token`` never is (#1133). So are the keys
     a nested model's ``AliasPath`` reads after its first (``_variable_keys``, #1141).
     """
-    norm_tail = tuple(_normalize_env_name(str(part), ctx.case_sensitive) for part in loc[1:])
     if field_name in ns.path_fields:
-        keys = tuple(loc[1:])
-    else:
-        keys = _variable_keys(_field_type(ctx.schema, field_name), loc[1:], ctx.case_sensitive)
+        return tuple(loc[1:])
+    return _variable_keys(_field_type(ctx.schema, field_name), loc[1:], ctx.case_sensitive)
+
+
+def _covered_by_inputs(
+    field_name: str, keys: tuple[Any, ...], ns: _NestedConstraintState, ctx: _ConstraintErrorContext
+) -> bool:
+    """Whether an encrypted input covers ``keys``: the last nested input at or above them.
+
+    With none there, the field's own value covers them when it is left out (encrypted, or
+    failed already).
+    """
     covering = [
         is_enc
         for f_name, rel_path, is_enc in ns.nested_var_order
         if f_name == field_name and keys[: len(rel_path)] == rel_path
     ]
-    if covering and covering[-1]:
-        return True
-    if not covering and field_name in ctx.left_out:
-        return True
-    if _read_by_another_choice(err, field_name, loc, ns, ctx):
-        return True
-    # A mapping assigned whole (``DB__OPTIONS={"y":"v"}``) still gains the encrypted keys
-    # assigned after it, which ``_partition_nested_vars`` keeps.
-    return _encrypted_children_cover_too_short(err, field_name, norm_tail, ns, ctx.schema)
+    return covering[-1] if covering else field_name in ctx.left_out
 
 
 def _field_type(schema: SchemaMetadata | None, field_name: str) -> Any:
     """The type of the schema's field ``field_name``, or None."""
     fm = schema.fields.get(field_name) if schema is not None else None
     return fm.field_type if fm is not None else None
+
+
+class _EncryptedKeys(NamedTuple):
+    """A field's encrypted nested variables that a nested model at ``parent`` may read."""
+
+    parent: tuple[str, ...]  # the model's place in the field's value, as variables name it
+    paths: Collection[tuple[str, ...]]  # each encrypted variable's keys below the field
+    case_sensitive: bool
+
+    def give(self, path: tuple[Any, ...]) -> bool:
+        """Whether one of them gives what the model reads by ``path`` (``_on_path``)."""
+        return any(_on_path(rel, self.parent, path, self.case_sensitive) for rel in self.paths)
 
 
 def _read_by_another_choice(
@@ -3243,27 +3341,29 @@ def _read_by_another_choice(
 def _missing_field_reads_encrypted(
     tp: Any, tail: tuple[Any, ...], encrypted: Collection[tuple[str, ...]], case_sensitive: bool
 ) -> bool:
-    """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key.
+    """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key."""
+    for depth in range(len(tail)):
+        model = _model_at(tp, tail[:depth], case_sensitive)
+        parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:depth])
+        keys = _EncryptedKeys(parent, encrypted, case_sensitive)
+        if model is not None and _each_missing_reads(model, tuple(tail[depth:]), keys):
+            return True
+    return False
+
+
+def _each_missing_reads(
+    model: type[pydantic.BaseModel], at: tuple[Any, ...], keys: _EncryptedKeys
+) -> bool:
+    """Whether each field of ``model`` that pydantic reports missing at ``at`` reads ``keys``.
 
     Fields whose first choice is the same key are missing at the same location, so an
     encrypted key one of them reads excuses the error only when it excuses theirs all.
     """
-    for depth in range(len(tail)):
-        model = _model_at(tp, tail[:depth], case_sensitive)
-        if model is None:
-            continue
-        parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:depth])
-        choices = [
-            _choice_paths(name, info, model.model_config)
-            for name, info in model.model_fields.items()
-        ]
-        missing = [paths for paths in choices if paths[0] == tail[depth:]]
-        if missing and all(
-            any(_on_path(rel, parent, path, case_sensitive) for rel in encrypted for path in paths)
-            for paths in missing
-        ):
-            return True
-    return False
+    choices = [
+        _choice_paths(name, info, model.model_config) for name, info in model.model_fields.items()
+    ]
+    missing = [paths for paths in choices if paths[0] == at]
+    return bool(missing) and all(any(keys.give(path) for path in paths) for paths in missing)
 
 
 def _extra_key_read_by_path(
@@ -3279,24 +3379,36 @@ def _extra_key_read_by_path(
     encrypted, comes before it among the field's choices.
     """
     model = _model_at(tp, tail[:-1], case_sensitive)
-    parent = tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:-1])
-    at = _mapping_at(given, parent, case_sensitive)
+    keys = _EncryptedKeys(
+        tuple(_normalize_env_name(str(key), case_sensitive) for key in tail[:-1]),
+        encrypted,
+        case_sensitive,
+    )
+    at = _mapping_at(given, keys.parent, case_sensitive)
     if model is None or at is None:
         return False
     key = _normalize_env_name(str(tail[-1]), case_sensitive)
-    for name, info in model.model_fields.items():
-        paths = _choice_paths(name, info, model.model_config)
-        for index, path in enumerate(paths):
-            if len(path) < 2 or _normalize_env_name(str(path[0]), case_sensitive) != key:
-                continue
-            if any(
-                _path_finds(at, earlier)
-                or any(_on_path(rel, parent, earlier, case_sensitive) for rel in encrypted)
-                for earlier in paths[:index]
-            ):
-                break  # the field reads an earlier choice, so not this path
-            if any(_on_path(rel, parent, path, case_sensitive) for rel in encrypted):
-                return True
+    return any(
+        _reads_path_through(_choice_paths(name, info, model.model_config), key, at, keys)
+        for name, info in model.model_fields.items()
+    )
+
+
+def _reads_path_through(
+    paths: list[tuple[Any, ...]], key: str, at: Mapping[str, Any], keys: _EncryptedKeys
+) -> bool:
+    """Whether a field read by ``paths`` reads ``keys`` by a path through ``key``.
+
+    It reads the first of its choices that ``at``, the model's input, holds or ``keys`` give:
+    a path through ``key`` after that one is unused.
+    """
+    for index, path in enumerate(paths):
+        if len(path) < 2 or _normalize_env_name(str(path[0]), keys.case_sensitive) != key:
+            continue
+        if any(_path_finds(at, earlier) or keys.give(earlier) for earlier in paths[:index]):
+            return False
+        if keys.give(path):
+            return True
     return False
 
 
@@ -3674,13 +3786,9 @@ class Validator:
                 if has_nested and _nested_env_vars_for_field(field_meta, env_by_name, schema):
                     deferred.add(field_name)
                 continue
-            if not effective.raw_only and effective.env_name in field_meta.nested_binding_names:
-                # The field is read from inside this JSON value: the model checks it (#1133).
-                path_error = _path_value_error(field_meta, effective.env_var, schema)
-                if path_error:
-                    result.type_errors[field_name] = path_error
-                else:
-                    deferred.add(field_name)
+            if _reads_inside_json(field_meta, effective):  # the model checks it (#1133)
+                error = _path_value_error(field_meta, effective.env_var, schema)
+                _fail_or_defer(error, field_name, result, deferred)
                 continue
             if (
                 not effective.raw_only
