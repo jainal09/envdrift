@@ -40,12 +40,14 @@ def folder(tmp_path: Path) -> Path:
     return folder
 
 
-def _envdrift(cwd: Path, *args: str) -> tuple[int, str]:
-    """Run the CLI with a strict stdout; return its exit code and its output.
+def _envdrift(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run the CLI with a strict stdout, and ``env`` added; return its exit code and output.
 
     The output is decoded as strict UTF-8, so a raw byte that is not UTF-8 fails the test.
     """
+    extra = env or {}
     env = {k: v for k, v in os.environ.items() if k != "FORCE_COLOR"}
+    env.update(extra)
     env.update(PYTHONIOENCODING="utf-8:strict", NO_COLOR="1", COLUMNS="200")
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")  # a source checkout
     result = subprocess.run(  # nosec B603
@@ -217,15 +219,38 @@ def test_pull_partial_refuses_a_secret_file_dotenvx_would_read_as_another(
 
 
 @needs_dotenvx
-def test_the_decrypt_vault_pull_runs_refuses_such_a_path(folder: Path, tmp_path: Path) -> None:
-    """vault-pull decrypts each mapped file with ``backend.decrypt(file, keys_file=...)``."""
-    from envdrift.encryption import EncryptionBackendError
-    from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
+def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path) -> None:
+    """vault-pull decrypts each file it pulls the key for, so it refuses the same way.
 
-    env_file, keys_file = _encrypted_into(folder, tmp_path, ".env.production")
-    before = env_file.read_bytes()
+    The vault is the KV-v2 stand-in the real ``hvac`` client talks to (as in the key-reuse
+    tests). It holds the key the folder already holds, so vault-pull leaves the keys file
+    as it is and goes on to decrypt. The project is in the folder, as a path given to the
+    command could not leave the byte out of the full path.
+    """
+    pytest.importorskip("hvac")
+    from tests.integration.kv2_standin import TOKEN, KV2StandIn
 
-    with pytest.raises(EncryptionBackendError, match="holds a byte that is not UTF-8"):
-        DotenvxEncryptionBackend().decrypt(env_file.resolve(), keys_file=keys_file.resolve())
+    from envdrift.integrations.dotenvx_keys import assignment_values
 
+    svc = folder / "svc"
+    svc.mkdir()
+    env_file, keys_file = _encrypted_into(svc, tmp_path, ".env.production")
+    keys_text = keys_file.read_text(encoding="utf-8")
+    (key,) = assignment_values(keys_text, "DOTENV_PRIVATE_KEY_PRODUCTION")
+    before, keys_before = env_file.read_bytes(), keys_file.read_bytes()
+    no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
+
+    with KV2StandIn() as vault:
+        vault.put("app-key", {"value": f"DOTENV_PRIVATE_KEY_PRODUCTION={key}"})
+        code, output = _envdrift(
+            folder,
+            *("vault-pull", "svc", "app-key", "--env", "production", "-p", "hashicorp"),
+            *("--vault-url", vault.url),
+            env={"VAULT_TOKEN": TOKEN, "NO_PROXY": no_proxy, "no_proxy": no_proxy},
+        )
+
+    assert code == 1, output
+    assert _CAUSE in " ".join(output.split())
     assert env_file.read_bytes() == before
+    assert keys_file.read_bytes() == keys_before
+    assert sorted(path.name for path in svc.iterdir()) == [".env.keys", ".env.production"]

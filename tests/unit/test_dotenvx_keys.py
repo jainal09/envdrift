@@ -425,22 +425,47 @@ def _app_loads(text: str) -> list[dict[str, str]]:
     as ``load_dotenv``.
 
     ``dotenv_values`` lets a value set earlier in the file win over the environment, and
-    ``load_dotenv`` (``override=False``) the environment over the file. A name without a
-    value loads nothing.
+    ``load_dotenv`` (``override=False``) the environment over the file: it leaves a
+    variable the environment already holds as it is. A name without a value loads nothing.
     """
     import io
+    import os
 
     from dotenv.main import DotEnv
 
     loads = []
     for override in (True, False):
         values = DotEnv(None, stream=io.StringIO(text), override=override).dict()
+        if not override:
+            values = {name: os.environ.get(name, value) for name, value in values.items()}
         header = {_HEADER, f"{_HEADER}:"}
         loads.append({k: v for k, v in values.items() if v is not None and k not in header})
     return loads
 
 
 _HEADER = "DOTENV_PUBLIC_KEY_PRODUCTION"
+
+
+def test_app_loads_reads_what_load_dotenv_leaves_in_the_environment(monkeypatch):
+    """``load_dotenv`` (``override=False``) keeps a variable the environment already holds.
+
+    ``DotEnv(...).dict()`` gives the file's value for it all the same, so the helper reads
+    the environment's value there, as the app does. Checked against the real ``load_dotenv``.
+    """
+    import io
+    import os
+
+    from dotenv import load_dotenv
+
+    text = "API_KEY=from-the-file\nOTHER=${API_KEY:-fallback}\n"
+    monkeypatch.setenv("API_KEY", "from-the-environment")
+    monkeypatch.setenv("OTHER", "set")  # so that monkeypatch puts OTHER back as it was
+    monkeypatch.delenv("OTHER")
+    as_load_dotenv = _app_loads(text)[1]
+
+    load_dotenv(stream=io.StringIO(text), override=False)
+
+    assert as_load_dotenv == {name: os.environ[name] for name in ("API_KEY", "OTHER")}
 
 
 @pytest.mark.parametrize("in_environment", [False, True], ids=["unset", "set"])
@@ -497,6 +522,20 @@ def test_rewrite_public_keys_keeps_every_value_python_dotenv_loads(
 
     if in_environment:  # what envdrift's own environment holds must not change the verdict
         monkeypatch.setenv("API_KEY", "from-the-environment")
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
+def test_rewrite_public_keys_keeps_an_assignment_a_later_line_sets_again(tmp_path: Path):
+    """Each assignment python-dotenv reads counts, not only the last value of each name.
+
+    Here the app would load ``API_KEY=two`` either way, but the dropped ``API_KEY`` line is
+    still refused: the check fails closed, as the encrypt docs say.
+    """
+    text = f"{_HEADER}=`02aa\nAPI_KEY=one`\nAPI_KEY=two\n"
+    assert _app_loads(text) == _app_loads(f'{_HEADER}="{PUB1}"\nAPI_KEY=two\n')
+
     assert rewrite_public_keys(text, PUB1) == text
     with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
         _plan(text, f"{NAME}={K1}\n", tmp_path)

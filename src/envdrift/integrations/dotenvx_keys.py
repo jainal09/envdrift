@@ -698,7 +698,8 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     lines go with it.
 
     The rewrite is made only when python-dotenv, which the app loads the file
-    with, loads every value but the rewritten headers' own the same from it, in
+    with, reads every assignment but the rewritten headers' own the same from it
+    (one a later line sets again included) and loads every value the same, in
     any environment. Otherwise ``text`` is returned as it is, and the caller
     refuses the header it still holds. python-dotenv takes no backtick as a
     quote, so when a header's backtick-quoted value goes on to a second line

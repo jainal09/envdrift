@@ -149,9 +149,10 @@ exit code (dotenvx can exit `0` without encrypting):
   and writes that key's public key into the header, exactly as dotenvx itself would.
   A header for another key is corrected while the file holds no encrypted value yet,
   unless correcting it would change a value python-dotenv loads, other than the header's
-  own, in any environment: dotenvx reads a backtick-quoted header value across lines,
-  python-dotenv takes no backtick as a quote, so the line after it can be a variable the
-  app loads, or one an expansion such as `${API_KEY:-x}` reads. Then the command refuses
+  own, in any environment, or drop an assignment python-dotenv reads, even one a later line
+  sets again: dotenvx reads a backtick-quoted header value across lines, python-dotenv takes
+  no backtick as a quote, so the line after it can be a variable the app loads, or one an
+  expansion such as `${API_KEY:-x}` reads. Then the command refuses
   (`could not rewrite it safely`) and changes nothing.
   The command refuses, with both files left as they were, when that name holds more
   than one different key, when the value is not a key dotenvx can use (`is not a valid
