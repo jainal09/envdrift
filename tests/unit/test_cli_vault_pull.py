@@ -68,7 +68,8 @@ class _PullCheckCase(NamedTuple):
     """A backend, the file the pull decrypts, and whether the check must refuse.
 
     ``text`` is the file's (None: the file is a symlink to itself), at ``env_file`` when the
-    pull names one.
+    pull names one. The default file then holds a ciphertext as well, so a check that fell
+    back to it from that ``env_file`` would refuse.
     """
 
     provider: EncryptionProvider
@@ -121,6 +122,8 @@ def test_the_pull_check_refuses_only_what_the_decrypt_refuses(
     from envdrift.cli_commands.vault_keys import _refuse_a_decrypt_dotenvx_cannot_open
 
     mock_resolve_backend.return_value = (DummyEncryptionBackend(), case.provider, None)
+    if case.env_file is not None:
+        (latin1_folder / ".env.production").write_text("SECRET=encrypted:xyz\n", encoding="utf-8")
     env_file = latin1_folder / (case.env_file or ".env.production")
     if case.text is None:
         env_file.symlink_to(env_file)
