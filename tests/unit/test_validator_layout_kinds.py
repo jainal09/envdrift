@@ -130,6 +130,7 @@ class _TwoTypesOneSpotSettings(BaseSettings):
 
 @pytest.mark.xfail(
     strict=False,
+    raises=AssertionError,
     reason="the fields that read one encrypted value are judged one by one (see #1188)",
 )
 def test_two_fields_no_one_value_serves_fail_the_file(
