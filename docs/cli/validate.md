@@ -188,15 +188,18 @@ Type validation mirrors what the real app does at startup:
   other check. A model-level rejection appears as a `Model validation` type error instead
   of a false pass.
 - A field the file leaves unset is checked with the default the app gives it at startup,
-  even when the schema has no other check: a `default_factory` runs, and its value is
-  validated, and under `validate_default` (on in `BaseSettings`) so is a plain default. A
-  factory that raises, reads an unset variable or makes a value the field's type rejects
-  fails the file, as does a default its type rejects (`API_URL: str = None`). A default of
-  exactly its field's plain type needs no model build. When the file holds an encrypted
-  value for a field, directly or in a nested variable, the field's factory never runs: the
-  app reads the decrypted value instead, so the ciphertext (or, for a nested one, the
-  container it sits in) takes the factory's place in the build, unjudged. The factory of a
-  field the file leaves unset still runs.
+  even when the schema has no other check: its `default_factory` runs, and the value the
+  factory makes, or a plain default, is validated when the effective `validate_default`
+  says so (on in `BaseSettings`, and settable per field), as in the app. A factory that
+  raises or reads an unset variable fails the file whatever `validate_default` says. A
+  value the field's type rejects fails it only when the default is validated: a factory's
+  `"eighty"` for an `int`, or `API_URL: str = None`. A default of exactly its field's plain
+  type needs no model build. When the file holds an encrypted value for a field, directly,
+  in a nested variable or inside the JSON value an `AliasPath` reads, the field's factory
+  never runs: the app reads the decrypted value instead, so the ciphertext (or, for a
+  nested one, the container it sits in) takes the factory's place in the build, at the end
+  of the `AliasPath` for one, unjudged. The factory of a field the file leaves unset still
+  runs.
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays

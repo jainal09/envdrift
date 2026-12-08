@@ -9,15 +9,15 @@ the plaintext and never calls the factory, so validate must not run it either.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
-from pydantic import BaseModel, Field, create_model
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, ValidationError, create_model
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
-from envdrift.core.validator import MODEL_ERROR_KEY, Validator
+from envdrift.core.validator import _UNSET, MODEL_ERROR_KEY, Validator, _placed
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
 _CALLS: list[str] = []
@@ -129,3 +129,147 @@ def test_an_encrypted_nested_leaf_keeps_the_default_factory_from_running(
     result = Validator().validate(env, schema, False)
 
     assert (_CALLS, result.type_errors, result.valid) == ([], {}, True)
+
+
+class _PathSettings(BaseSettings):
+    token: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _IndexSettings(BaseSettings):
+    token: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 1))
+
+
+class _FirstChoicePathSettings(BaseSettings):
+    token: str = Field(
+        default_factory=_no_source,
+        validation_alias=AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN"),
+    )
+
+
+class _SharedHeadSettings(BaseSettings):
+    first: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a"))
+    second: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "b"))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "plaintext"),
+    [
+        (_PathSettings, '{"token": "x"}'),
+        (_IndexSettings, '["a", "b"]'),
+        (_FirstChoicePathSettings, '{"token": "x"}'),
+        (_SharedHeadSettings, '{"a": "1", "b": "2"}'),
+    ],
+    ids=["path-key", "path-index", "first-choice-path", "two-fields-one-head"],
+)
+def test_an_encrypted_alias_path_value_keeps_the_default_factory_from_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    plaintext: str,
+) -> None:
+    """The ciphertext goes where the field's ``AliasPath`` reads, so the factory runs in neither.
+
+    It went under ``PAYLOAD`` itself, where ``AliasPath("PAYLOAD", "token")`` finds no
+    ``token``: the factory ran, and one that raised failed a file the app loads (#1098 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD", "TOKEN")
+    _CALLS.clear()
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text(f"PAYLOAD={plaintext}\n", encoding="utf-8")
+    settings_cls(_env_file=decrypted)  # the app loads the file with its value decrypted
+    assert _CALLS == []
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    result = Validator().validate(env, schema, False)
+
+    assert (_CALLS, result.type_errors, result.valid) == ([], {}, True)
+
+
+def _eighty() -> Any:
+    """A factory's value that an ``int`` field rejects when it is validated."""
+    return "eighty"
+
+
+class _FieldUncheckedSettings(BaseSettings):
+    PORT: int = Field(default_factory=_eighty, validate_default=False)
+
+
+class _ModelUncheckedSettings(BaseSettings):
+    model_config = SettingsConfigDict(validate_default=False)
+    PORT: int = Field(default_factory=_eighty)
+
+
+class _UncheckedRaisingSettings(BaseSettings):
+    model_config = SettingsConfigDict(validate_default=False)
+    PORT: int = Field(default_factory=_no_source)
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "valid"),
+    [
+        (_FieldUncheckedSettings, True),
+        (_ModelUncheckedSettings, True),
+        (_UncheckedRaisingSettings, False),
+    ],
+    ids=["off-on-the-field", "off-on-the-model", "off-but-the-factory-raises"],
+)
+def test_validate_default_decides_whether_a_factorys_value_is_checked(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], valid: bool
+) -> None:
+    """Under ``validate_default=False`` the app takes a factory's value unchecked.
+
+    validate builds the model as the app does, so a value its type rejects passes both, while
+    a factory that raises fails both: the setting skips the check, not the call (#1098 review).
+    """
+    _without_env(monkeypatch, "PORT")
+    try:
+        settings_cls()
+        app_starts = True
+    except (ValidationError, RuntimeError):
+        app_starts = False
+    assert app_starts is valid
+    schema = SchemaLoader().extract_metadata(settings_cls)
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert result.valid is valid, result.type_errors
+
+
+@pytest.mark.parametrize(
+    ("existing", "tail", "placed"),
+    [
+        (_UNSET, (), "C"),
+        ("kept", (), "kept"),
+        (_UNSET, ("token",), {"token": "C"}),
+        ({"a": "1"}, ("b",), {"a": "1", "b": "C"}),
+        ({"token": "kept"}, ("token",), {"token": "kept"}),
+        (_UNSET, (1,), [None, "C"]),
+        (["a"], (2,), ["a", None, "C"]),
+        (["a", "b"], (-1,), ["a", "b"]),
+        (["a"], (-3,), ["C", None, "a"]),
+        ("plain", ("token",), "plain"),
+        (_UNSET, ("x", 0, "y"), {"x": [{"y": "C"}]}),
+    ],
+    ids=[
+        "direct",
+        "direct-kept",
+        "key",
+        "key-beside-another",
+        "key-kept",
+        "index",
+        "index-past-the-end",
+        "index-from-the-end-kept",
+        "index-from-the-end-padded",
+        "into-a-plain-value",
+        "mixed-path",
+    ],
+)
+def test_a_ciphertext_goes_where_an_alias_path_reads(
+    existing: object, tail: tuple[object, ...], placed: object
+) -> None:
+    """``_placed`` makes the containers on the path and keeps every value already there."""
+    before = repr(existing)
+
+    assert _placed(existing, tail, "C") == placed
+    assert repr(existing) == before  # copied, not changed: another input may hold it too

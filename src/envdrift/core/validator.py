@@ -2438,15 +2438,62 @@ def _add_factory_ciphertexts(
     its factory ran where the app, which reads the decrypted value, never calls it: a factory
     that raised failed a file the app loads (#1098 review). The ciphertext keeps the factory
     from running. What the field makes of it is dropped with the field's other errors, as it
-    stays left out. A key that holds a value already keeps it. An encrypted nested leaf needs
-    none of this: its field's key holds the container seeded for it
+    stays left out. It goes where the field reads it: for a key that heads the field's
+    ``AliasPath``, at the end of the path (``{"token": ...}`` under ``PAYLOAD`` for
+    ``AliasPath("PAYLOAD", "token")``), since under ``PAYLOAD`` itself the path found nothing
+    and the factory ran. A value already there is kept. An encrypted nested leaf needs none
+    of this: its field's key holds the container seeded for it
     (``_store_nested_field_value``), so its factory does not run either.
     """
     served = {name for name, fm in schema.fields.items() if fm.default_factory is not None}
     served.difference_update(stand_ins)
     for field_name, (input_key, ciphertext) in ciphertext_fields.items():
         if field_name in served:
-            values.setdefault(input_key, ciphertext)
+            tail = _alias_path_tail(schema, field_name, input_key)
+            values[input_key] = _placed(values.get(input_key, _UNSET), tail, ciphertext)
+
+
+def _alias_path_tail(schema: SchemaMetadata, field_name: str, input_key: str) -> tuple[Any, ...]:
+    """What follows ``input_key`` in the ``AliasPath`` the field reads it by, or ``()``.
+
+    Empty for a key the field reads whole: its name, a plain alias, or a path of one name.
+    """
+    field_meta = schema.fields[field_name]
+    if schema.model_class is None or _nested_binding_for_input_key(field_meta, input_key) is None:
+        return ()
+    info = schema.model_class.model_fields[field_name]
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    choices = alias.choices if isinstance(alias, pydantic.AliasChoices) else [alias]
+    paths = (c.path for c in choices if isinstance(c, pydantic.AliasPath))
+    return next((tuple(path[1:]) for path in paths if path[0] == input_key), ())
+
+
+_UNSET = object()
+
+
+def _placed(existing: Any, tail: tuple[Any, ...], leaf: Any) -> Any:
+    """``existing`` with ``leaf`` at ``tail`` inside it, every value already there kept.
+
+    ``existing`` is ``_UNSET`` where nothing is. A container missing on the way is made, a
+    dict for a key and a list for an index, padded with JSON nulls up to the index (in
+    front for one counted from the end). A value the path cannot go into is kept as it is.
+    A container on the way is copied, not changed: another input may hold it too.
+    """
+    if not tail:
+        return leaf if existing is _UNSET else existing
+    part, rest = tail[0], tail[1:]
+    if existing is _UNSET:
+        existing = [] if isinstance(part, int) else {}
+    if isinstance(part, str) and isinstance(existing, dict):
+        return {**existing, part: _placed(existing.get(part, _UNSET), rest, leaf)}
+    if isinstance(part, int) and isinstance(existing, list):
+        missing = (part + 1 if part >= 0 else -part) - len(existing)
+        slot = existing[part] if missing <= 0 else _UNSET
+        pad = [None] * max(missing, 0)
+        copied = [*existing, *pad] if part >= 0 else [*pad, *existing]
+        copied[part] = _placed(slot, rest, leaf)
+        return copied
+    return existing
 
 
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:

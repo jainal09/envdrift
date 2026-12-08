@@ -340,12 +340,14 @@ def _field_needs_validation(
 def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_default: bool) -> bool:
     """Whether the app runs model code on the field's default that only a model build runs.
 
-    A ``default_factory`` runs when the file leaves its field unset, and what it makes is
-    validated. Under ``validate_default`` (on in ``BaseSettings``) a plain default is
-    validated too. Without a build, a factory that raised, read an unset variable or made a
-    value its type rejects, and a default its type rejects (``url: str = None``), passed a
-    file the app cannot load (#1098 review). A default of exactly its field's plain type
-    passes that unchanged. The build is the only place envdrift calls a factory.
+    A ``default_factory`` runs when the file leaves its field unset, whatever
+    ``validate_default`` says, so a factory always asks for the build. Under
+    ``validate_default`` (on in ``BaseSettings``) what the factory makes, or a plain default,
+    is validated too, which the build leaves to pydantic, as the app does. Without a build, a
+    factory that raised, read an unset variable or made a value its type rejects, and a
+    default its type rejects (``url: str = None``), passed a file the app cannot load (#1098
+    review). A default of exactly its field's plain type passes that unchanged. The build is
+    the only place envdrift calls a factory.
     """
     if field_info.default_factory is not None:
         return True
