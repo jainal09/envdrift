@@ -186,7 +186,10 @@ envdrift lock --check
 Include partial encryption files in the locking process. When set:
 
 1. **No longer skips combined files** - Partial encryption combined files (e.g., `.env.production`) get encrypted like regular files
-2. **Encrypts `.secret` files** - Ensures partial encryption secret files are also locked
+2. **Encrypts `.secret` files** - Ensures partial encryption secret files are also locked, and lifts the
+   `skip-worktree` mark `pull-partial` set, as `push` does. Run from a `pre-commit` hook of `git commit <path>` or
+   `git commit -a`, the index git keeps may keep that mark: lock then names the file and exits 1
+   (see [push](push.md#safety-guarantees))
 3. **Deletes combined files** - Removes the merged combined files after locking
 
 This is useful when you want to lock everything and clean up generated files before committing.

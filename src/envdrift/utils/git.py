@@ -26,11 +26,15 @@ GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COM
 # configuration. A hook of ``git push`` (pre-receive, update) gets GIT_OBJECT_DIRECTORY and
 # GIT_ALTERNATE_OBJECT_DIRECTORIES with GIT_DIR. Inherited, they had git look for another
 # repository's objects among the hook repository's: it found no HEAD commit there, and no file.
+# git before 2.40 lists GIT_INTERNAL_SUPER_PREFIX too, and refuses it in rev-parse, ls-files and
+# check-ignore ("doesn't support --super-prefix"), so with it inherited each lookup failed
+# (#1124). Later git ignores it.
 _OTHER_REPOSITORY_VARIABLES = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
     "GIT_GRAFT_FILE",
     "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INTERNAL_SUPER_PREFIX",
     "GIT_NO_REPLACE_OBJECTS",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
