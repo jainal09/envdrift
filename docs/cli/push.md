@@ -123,8 +123,9 @@ fails (exit 1, no success banner) rather than report a false success:
   always in the hook's index, and `push` passes when no index marks it.
   Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
   it, or cannot say whether it does (another git process holds the index lock, the index is
-  damaged, or git timed out), with `... git could not lift the mark ...`. Only when git says
-  there is no repository, or no git is installed, is there no mark to lift, and `push` passes.
+  damaged, or git timed out), with `... git could not lift the mark ...`. After a failed lift,
+  `push` passes only when git reads the index and finds no mark there (as for an untracked
+  file), says there is no repository, or is not installed.
   The index git gave the hook is gone once the commit ends, so never set
   `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
   or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),
