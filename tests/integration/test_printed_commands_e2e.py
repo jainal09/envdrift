@@ -244,45 +244,28 @@ def test_guard_untrack_advice_runs_in_a_submodule(
 
 
 @needs_git
-def test_guard_staged_untrack_advice_runs_after_its_folder_is_deleted(
-    project: Path, shell_env: dict[str, str]
-) -> None:
-    """The staged key file's folder is deleted since: ``git -C 'my svc'`` cannot enter it.
-
-    The command runs git in the nearest folder that still exists, so the key leaves the index.
-    """
-    _git(project, "init", "-q")
-    keys = project / "my svc" / ".env.keys"
-    keys.parent.mkdir()
-    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
-    _git(project, "add", "--force", "--", "my svc/.env.keys")
-    shutil.rmtree(keys.parent)
-
-    scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "--staged")
-    assert scan.returncode == 1, scan.stdout + scan.stderr
-    findings = {f["rule_id"]: f["description"] for f in json.loads(scan.stdout)["findings"]}
-    untrack = _between(findings["committed-private-key"], "remove it from git (", "),")
-    untracked = _paste(untrack, shell_env, project)
-
-    assert untracked.returncode == 0, untracked.stdout + untracked.stderr
-    assert _git(project, "ls-files").stdout == ""
-
-
-@needs_git
-@pytest.mark.parametrize("folder", ["my svc", "."], ids=["in-a-folder", "at-the-root"])
+@pytest.mark.parametrize(
+    ("folder", "deleted"),
+    [("my svc", False), (".", False), ("my svc", True)],
+    ids=["in-a-folder", "at-the-root", "folder-deleted-since"],
+)
 def test_guard_staged_untrack_advice_runs_on_the_staged_file(
-    project: Path, shell_env: dict[str, str], folder: str
+    project: Path, shell_env: dict[str, str], folder: str, deleted: bool
 ) -> None:
     """``guard --staged`` scans a copy of the staged key file in a temporary folder.
 
     That folder is deleted after the scan, so the command runs git in the staged file's
-    folder, never in the copy's (#1122).
+    folder, never in the copy's (#1122). A staged file's own folder can be deleted after the
+    file was staged, and ``git -C 'my svc'`` cannot enter it either: git then runs in the
+    nearest folder that still exists.
     """
     _git(project, "init", "-q")
     keys = project / folder / ".env.keys"
     keys.parent.mkdir(exist_ok=True)
     keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
     _git(project, "add", "--force", "--", (Path(folder) / ".env.keys").as_posix())
+    if deleted:
+        shutil.rmtree(keys.parent)
 
     scan = _envdrift(shell_env, project, "guard", "--native-only", "--json", "--staged")
     assert scan.returncode == 1, scan.stdout + scan.stderr
@@ -292,7 +275,7 @@ def test_guard_staged_untrack_advice_runs_on_the_staged_file(
 
     assert untracked.returncode == 0, untracked.stdout + untracked.stderr
     assert _git(project, "ls-files").stdout == ""
-    assert keys.exists()
+    assert keys.exists() is not deleted
 
 
 def test_init_next_command_validates_the_new_schema(
