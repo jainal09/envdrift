@@ -2484,25 +2484,44 @@ _UNSET = object()
 def _layout(placements: list[_Placement]) -> Any:
     """A JSON value with each placement's ciphertext where the app's decrypted JSON can have it.
 
-    Every placement reaches this spot. A path that ends here takes the spot when its field
-    cannot hold an object, or when no path goes on: the app's JSON then has a scalar here,
-    the paths that go on miss, and their factories run, in the app too. Else the spot is a
-    container, which the fields ending here read whole: a mapping for paths that go on by key
-    (``_keyed_layout``), a list for those that go on by index (``_indexed_layout``). A spot
-    paths go on through both ways is only one kind in the app's JSON: the kind more of them
-    need, a mapping on a tie, and the other paths miss. Fields whose paths end at one spot
-    read one value, as they read one ciphertext. Nothing here depends on the order of
-    ``placements``.
+    Every placement reaches this spot, which is a leaf (``_leaf_here``) or a container that
+    the fields ending here read whole (``_container_layout``). Nothing here depends on the
+    order of ``placements``.
     """
-    scalars = [leaf for tail, leaf, holds_object in placements if not tail and not holds_object]
     going_on = [placement for placement in placements if placement[0]]
-    if scalars or not going_on:
-        return min(scalars or [leaf for _, leaf, _ in placements])
+    leaf = _leaf_here(placements, going_on)
+    if leaf is not None:
+        return leaf
+    return _container_layout(going_on)
+
+
+def _leaf_here(placements: list[_Placement], going_on: list[_Placement]) -> str | None:
+    """The ciphertext this spot holds when a path that ends here takes it, or None.
+
+    One does when its field cannot hold an object, or when no path goes on: the app's JSON
+    then has a scalar here, the paths that go on miss, and their factories run, in the app
+    too. Fields whose paths end at one spot read one value, as they read one ciphertext.
+    """
+    scalars = [leaf for tail, leaf, holds_object in placements if not (tail or holds_object)]
+    if scalars:
+        return min(scalars)
+    if going_on:
+        return None
+    return min(leaf for _, leaf, _ in placements)
+
+
+def _container_layout(going_on: list[_Placement]) -> dict[str, Any] | list[Any]:
+    """The mapping or the list that the paths going on through this spot need.
+
+    A mapping for paths that go on by key (``_keyed_layout``), a list for those that go on by
+    index (``_indexed_layout``). A spot paths go on through both ways is one kind in the app's
+    JSON: the kind more of them need, a mapping on a tie, and the other paths miss.
+    """
     by_index = [placement for placement in going_on if isinstance(placement[0][0], int)]
     by_key = [placement for placement in going_on if not isinstance(placement[0][0], int)]
-    if len(by_key) >= len(by_index):
-        return _keyed_layout(by_key)
-    return _indexed_layout(by_index)
+    if len(by_index) > len(by_key):
+        return _indexed_layout(by_index)
+    return _keyed_layout(by_key)
 
 
 def _keyed_layout(placements: list[_Placement]) -> dict[str, Any]:

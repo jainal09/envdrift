@@ -489,6 +489,50 @@ def _one_slot_each(paths: tuple[tuple[Any, ...], ...]) -> bool:
     return True
 
 
+def _laid_out_in_order(paths: tuple[tuple[Any, ...], ...], order: tuple[int, ...]) -> Any:
+    """What ``PAYLOAD`` holds after placement when field ``f{i}`` reads ``paths[i]``.
+
+    The fields are declared in ``order``, each with a ``default_factory``, and each gets the
+    ciphertext ``C-f{i}``.
+    """
+    fields: dict[str, Any] = {
+        f"f{i}": (
+            str,
+            Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", *paths[i])),
+        )
+        for i in order
+    }
+    schema = SchemaLoader().extract_metadata(
+        create_model("Settings", __base__=BaseSettings, **fields)
+    )
+    values: dict[str, Any] = {}
+    encrypted = {name: ("PAYLOAD", f"C-{name}") for name in schema.fields}
+    _add_factory_ciphertexts(schema, values, encrypted, set())
+    return values["PAYLOAD"]
+
+
+def _read_by_pydantic(paths: tuple[tuple[Any, ...], ...], laid_out: Any) -> dict[str, Any]:
+    """What pydantic's own ``AliasPath`` lookup reads for field ``f{i}`` at ``paths[i]``."""
+    reading: dict[str, Any] = {
+        f"f{i}": (Any, Field(None, validation_alias=AliasPath("PAYLOAD", *path)))
+        for i, path in enumerate(paths)
+    }
+    return create_model("Reader", **reading).model_validate({"PAYLOAD": laid_out}).model_dump()
+
+
+def _check_every_declaration_order(paths: tuple[tuple[Any, ...], ...]) -> None:
+    """The layout is the same for every order, and pydantic reads each field's own ciphertext.
+
+    The second holds wherever some JSON value gives each path a slot of its own.
+    """
+    orders = itertools.permutations(range(len(paths)))
+    layouts = [_laid_out_in_order(paths, order) for order in orders]
+    assert all(layout == layouts[0] for layout in layouts), (paths, layouts)
+    if _one_slot_each(paths):
+        expected = {f"f{i}": f"C-f{i}" for i in range(len(paths))}
+        assert _read_by_pydantic(paths, layouts[0]) == expected, (paths, layouts[0])
+
+
 def test_every_set_of_paths_is_laid_out_alike_in_every_declaration_order() -> None:
     """Each set of up to three paths in ``_PATHS``, declared in every order, on one key.
 
@@ -499,32 +543,4 @@ def test_every_set_of_paths_is_laid_out_alike_in_every_declaration_order() -> No
     """
     for count in (1, 2, 3):
         for paths in itertools.combinations(_PATHS, count):
-            names = [f"f{i}" for i in range(count)]
-            layouts = []
-            for order in itertools.permutations(range(count)):
-                fields: dict[str, Any] = {
-                    names[i]: (
-                        str,
-                        Field(
-                            default_factory=_no_source,
-                            validation_alias=AliasPath("PAYLOAD", *paths[i]),
-                        ),
-                    )
-                    for i in order
-                }
-                settings = create_model("Settings", __base__=BaseSettings, **fields)
-                schema = SchemaLoader().extract_metadata(settings)
-                values: dict[str, Any] = {}
-                encrypted = {name: ("PAYLOAD", f"C-{name}") for name in schema.fields}
-                _add_factory_ciphertexts(schema, values, encrypted, set())
-                layouts.append(values["PAYLOAD"])
-            assert all(layout == layouts[0] for layout in layouts), (paths, layouts)
-            if not _one_slot_each(paths):
-                continue
-            reading: dict[str, Any] = {
-                names[i]: (Any, Field(None, validation_alias=AliasPath("PAYLOAD", *paths[i])))
-                for i in range(count)
-            }
-            reader = create_model("Reader", **reading)
-            read = reader.model_validate({"PAYLOAD": layouts[0]}).model_dump()
-            assert read == {name: f"C-{name}" for name in names}, (paths, layouts[0])
+            _check_every_declaration_order(paths)
