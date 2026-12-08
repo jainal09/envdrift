@@ -25,7 +25,7 @@ from envdrift.integrations.dotenvx_keys import (
     written_assignments,
 )
 from envdrift.sync.operations import atomic_write
-from envdrift.utils.git import get_git_root, git_location_for, literal_pathspec_env
+from envdrift.utils.git import git_location_for, literal_pathspec_env, without_git_location
 from envdrift.utils.shell import expansion_note, path_word
 
 if TYPE_CHECKING:
@@ -1153,20 +1153,43 @@ def _still_marked(path: Path) -> bool:
     """Whether git may still hide ``path`` after a lift that failed.
 
     True when the index git uses for it (``git_location_for``, the one
-    ``_run_git_update_index`` ran git in) marks it skip-worktree, and when git cannot read
-    that index in a repository: damaged, unreadable, or git timed out. False when that index
-    does not mark it, and when git cannot say because there is no repository, or no git to
-    run: then no git hides the file.
+    ``_run_git_update_index`` ran git in) marks it skip-worktree, and whenever git cannot
+    say: the index is damaged or unreadable, or git timed out. False when that index does
+    not mark it, and when git says there is no repository, or there is no git to run
+    (``_outside_git``): then no git hides the file.
     """
     target = _written_file(path)
     try:
         folder, env = git_location_for(target)
-    except (OSError, RuntimeError):
-        return False
+    except (OSError, RuntimeError):  # the lift failed here too: git cannot say
+        return True
     tag = _index_tag(None, folder, target, env)
     if tag is None:
-        return get_git_root(target.parent) is not None
+        return not _outside_git(target.parent)
     return tag == b"S"
+
+
+def _outside_git(folder: Path) -> bool:
+    """Whether no git can hide a file in ``folder``: git says it is in no repository, or there
+    is no git to run.
+
+    A timeout, or any other failure, says neither, so ``_still_marked`` takes it for a
+    repository. ``get_git_root`` returns None for those as it does outside every repository,
+    which here would call a file that git may still hide visible.
+    """
+    try:
+        result = subprocess.run(  # nosec B603, B607
+            ["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            timeout=10,
+            # git's own words, in any locale: only "not a git repository" settles it
+            env={**without_git_location(), "LC_ALL": "C", "LANGUAGE": "C"},
+        )
+    except FileNotFoundError:  # no git to run
+        return True
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode != 0 and b"not a git repository" in result.stderr
 
 
 def _kept_mark_error(path: Path) -> SkipWorktreeKeptError | None:

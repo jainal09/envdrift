@@ -122,9 +122,9 @@ fails (exit 1, no success banner) rather than report a false success:
   own index, which no commit holds, so it never gets this error. A file that is in HEAD is
   always in the hook's index, and `push` passes when no index marks it.
   Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
-  it, or cannot read its index (another git process holds the index lock, or the index is
-  damaged), with `... git could not lift the mark ...`. Outside every repository, or with no
-  git installed, there is no mark to lift, and `push` passes.
+  it, or cannot say whether it does (another git process holds the index lock, the index is
+  damaged, or git timed out), with `... git could not lift the mark ...`. Only when git says
+  there is no repository, or no git is installed, is there no mark to lift, and `push` passes.
   The index git gave the hook is gone once the commit ends, so never set
   `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
   or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),

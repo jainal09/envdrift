@@ -9,6 +9,7 @@ the repositories and helpers of test_partial_hook_environment.py.
 from __future__ import annotations
 
 import shutil
+import subprocess  # nosec B404
 from pathlib import Path
 from typing import Any
 
@@ -235,6 +236,24 @@ def test_push_in_a_partial_commits_hook_cannot_check_a_file_until_the_commit_nam
     push_partial_encryption(environment)
 
 
+def test_push_in_a_commit_a_hook_passes_for_an_untracked_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``git commit -a`` gives its hooks ``index.lock``, git's lock on the index it keeps, so
+    push checks that index itself. An untracked file has no mark there, and push passes:
+    only a hook of ``git commit <path>`` cannot check a file its index does not list."""
+    repo = _repo_tracking_a_secret(tmp_path)
+    folder = repo / "new"
+    folder.mkdir()
+    (folder / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    environment = _environment(folder)
+    _in_a_commits_hook(repo, "index.lock", monkeypatch)
+
+    push_partial_encryption(environment)
+
+    assert _git(repo, "ls-files", "--", "new/.env.secret").strip() == ""
+
+
 def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -346,6 +365,29 @@ def test_push_names_a_mark_in_an_index_git_cannot_read(
 
     with pytest.raises(SkipWorktreeKeptError, match="git could not lift the mark"):
         push_partial_encryption(_environment(repo / "config"))
+
+
+def test_push_fails_when_git_times_out_on_the_lift_and_on_every_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git hangs: the lift times out, and so do reading the index and asking for the
+    repository's root. get_git_root returns None on a timeout as it does outside every
+    repository, and push took that for no repository and passed, while git may still hide
+    the file. A timeout says nothing, so push now fails closed."""
+    repo = _repo_tracking_a_secret(tmp_path)
+    (repo / "config" / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    environment = _environment(repo / "config")
+    monkeypatch.chdir(repo)
+
+    def hangs(args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 10))
+
+    monkeypatch.setattr(subprocess, "run", hangs)  # every git envdrift runs here hangs
+    monkeypatch.setattr("envdrift.utils.git.run_tool", hangs)
+
+    with pytest.raises(SkipWorktreeKeptError, match="git could not lift the mark"):
+        push_partial_encryption(environment)
 
 
 def test_push_outside_every_repository_passes(
