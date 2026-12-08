@@ -119,7 +119,10 @@ Type validation mirrors what the real app does at startup:
   never writes.
 - A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
   encrypted value, and a field validator sees one for each encrypted field declared before
-  its own, the fields `info.data` holds. No check can read a stand-in, since envdrift does not
+  its own, the fields `info.data` holds. So does a `default_factory` that takes the validated
+  data (`default_factory=lambda data: ...`): left out, an encrypted field before it failed on
+  its ciphertext, pydantic then did not call the factory, and the file failed although the
+  app loads it. No check can read a stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
   encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
   validation error from them is not used. One that takes `info` can read the fields declared
@@ -201,14 +204,30 @@ Type validation mirrors what the real app does at startup:
   of the `AliasPath` for one, unjudged. The factory of a field the file leaves unset still
   runs. All the `AliasPath`s that read one encrypted variable are laid out together, as
   one JSON value the decrypted one can be, whatever order the fields are declared in.
-  Indices counted from the start and from the end get slots of their own. Where no JSON
-  value suits every path, the layout is one the decrypted JSON can be, and the paths it
-  leaves out miss, so their factories run, as they do in the app with that JSON:
+  Indices counted from the start and from the end get slots of their own. A field that
+  reads a container (a `list`, a `dict`, a model) where its path ends gets an empty one of
+  its kind there, not the ciphertext, so a container read whole above it sees what it
+  reads. Where no JSON value suits every path, the layout is one the decrypted JSON can be,
+  and the paths it leaves out miss, so their factories run, as they do in the app with that
+  JSON. The likeliest layout comes first:
   - a field that reads a plain scalar (`str`, `int`, ...) keeps its spot, and a longer path
     through that spot misses; a field that can hold an object there reads the one the
     longer path needs;
   - a spot read both by key and by index is a mapping or a list, whichever more paths
     need (a mapping on a tie).
+
+  When the model does not load the likeliest layout, the model is built on the other shapes
+  the decrypted JSON can take: at each spot a scalar, a mapping or a list, and under a
+  container a field reads whole, the same container without a key a path goes on by. The
+  file passes when the model loads any of them, as the app loads it when its JSON has that
+  shape: with a factory for `PAYLOAD.k` that raises and factories for `PAYLOAD[0]` and
+  `PAYLOAD[1]` that make values, a mapping holds `k`. An error against a shape a layout
+  made up is not dropped with the field's other errors: a `list[str]` read whole at a spot
+  laid out as a mapping for a longer path, a model that forbids a key laid out for another
+  path, or one that needs a key a layout left out. When no shape loads, the file fails with
+  the likeliest layout's errors, and such an error says no shape `validate` tried serves
+  every field that reads the value. Past 64 shapes, none of which loads, the file fails, as
+  `validate` cannot judge it.
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
@@ -545,7 +564,7 @@ else:
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
 | Unexpected model-build exception   | Error         | A validator, `model_post_init` or `default_factory` raised; only the exception type is reported |
-| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
+| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, none reaches its field, or more shapes of an encrypted JSON value than `validate` tries could serve the fields that read it |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

@@ -9,15 +9,19 @@ the plaintext and never calls the factory, so validate must not run it either.
 from __future__ import annotations
 
 import itertools
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import pytest
 from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    ConfigDict,
     Field,
+    RootModel,
     ValidationError,
     create_model,
     model_validator,
@@ -30,9 +34,12 @@ from envdrift.core.validator import (
     _UNSET,
     MODEL_ERROR_KEY,
     Validator,
-    _add_factory_ciphertexts,
+    _container_kind,
+    _factory_inputs,
+    _factory_placements,
     _kept_over,
-    _layout,
+    _layouts,
+    _without_none,
 )
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
@@ -309,6 +316,313 @@ def test_overlapping_alias_paths_are_judged_as_the_app_judges_them(
     assert result.valid is valid, result.type_errors
 
 
+def _raise_error() -> NoReturn:
+    """A factory that raises, as the app's does when no source has the value."""
+    raise RuntimeError("no default source")
+
+
+def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, payload: str) -> bool:
+    """Whether the app loads its settings from a file whose ``PAYLOAD`` decrypts to ``payload``."""
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text(f"PAYLOAD={payload}\n", encoding="utf-8")
+    try:
+        settings_cls(_env_file=decrypted)
+    except (ValidationError, RuntimeError):
+        return False
+    return True
+
+
+def _encrypted_payload_result(settings_cls: type[BaseSettings]) -> Any:
+    """What validate makes of a file whose ``PAYLOAD`` is encrypted."""
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+    return Validator().validate(env, schema, False)
+
+
+class _KeyAndIndicesSettings(BaseSettings):
+    k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k"))
+    first: str = Field(default_factory=lambda: "d0", validation_alias=AliasPath("PAYLOAD", 0))
+    second: str = Field(default_factory=lambda: "d1", validation_alias=AliasPath("PAYLOAD", 1))
+
+
+def test_a_spot_read_by_key_and_by_index_takes_the_shape_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``PAYLOAD.k`` raises when it misses; ``PAYLOAD[0]`` and ``PAYLOAD[1]`` make defaults.
+
+    The app loads the decrypted ``{"k": "ok"}``. Two paths by index against one by key made
+    ``PAYLOAD`` a list, ``k`` missed, its factory raised, and validate failed the file (#1160
+    review). The model is built on another shape when it cannot load the likeliest.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_KeyAndIndicesSettings, tmp_path, '{"k": "ok"}')
+
+    result = _encrypted_payload_result(_KeyAndIndicesSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _WholeListAndInnerSettings(BaseSettings):
+    whole: list[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+    inner: str = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a", "b")
+    )
+
+
+class _WholeListAndMadeInnerSettings(BaseSettings):
+    whole: list[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+    inner: str = Field(default_factory=_made, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+
+
+def test_a_list_read_whole_fails_where_no_json_serves_the_path_through_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``whole`` reads ``PAYLOAD.a`` as a list and ``inner`` reads ``PAYLOAD.a.b``.
+
+    A mapping at ``a`` fails ``whole``, and any other JSON makes ``inner`` miss, so its
+    factory raises: the app loads no decrypted ``PAYLOAD``. ``whole``'s error on the mapping
+    laid out for ``inner`` was dropped with its other errors, and validate passed the file
+    (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    shapes = ('{"a": {"b": "x"}}', '{"a": ["x"]}', '{"a": "x"}', "{}")
+    assert not any(_app_loads(_WholeListAndInnerSettings, tmp_path, shape) for shape in shapes)
+
+    result = _encrypted_payload_result(_WholeListAndInnerSettings)
+
+    assert result.valid is False
+    assert list(result.type_errors.values()) == [
+        "a: Input should be a valid list (no shape validate tried for the encrypted value's "
+        "JSON serves every field that reads it)"
+    ]
+
+
+def test_a_list_read_whole_passes_when_the_path_through_it_may_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With a factory for ``inner`` that makes its value, a list at ``a`` serves both."""
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_WholeListAndMadeInnerSettings, tmp_path, '{"a": ["x"]}')
+
+    result = _encrypted_payload_result(_WholeListAndMadeInnerSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _Pair(BaseModel):
+    a: str
+
+
+class _PairWithDefault(BaseModel):
+    a: str = "made"
+
+
+class _ModelNeedsAnOmittedKeySettings(BaseSettings):
+    pair: _Pair = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "p"))
+    items: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", "p", "a"))
+
+
+class _ModelSparesAnOmittedKeySettings(BaseSettings):
+    pair: _PairWithDefault = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "p")
+    )
+    items: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", "p", "a"))
+
+
+class _Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    x: str = "made"
+
+
+class _ClosedModelAndRaisingKeySettings(BaseSettings):
+    closed: _Closed = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "s")
+    )
+    y: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "s", "y"))
+
+
+class _ClosedModelAndMadeKeySettings(BaseSettings):
+    closed: _Closed = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "s")
+    )
+    y: str = Field(default_factory=_made, validation_alias=AliasPath("PAYLOAD", "s", "y"))
+
+
+class _TupleNeedsAnOmittedIndexSettings(BaseSettings):
+    whole: tuple[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    first: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", "t", 0))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "tails", "valid"),
+    [
+        (_ModelNeedsAnOmittedKeySettings, [("p",), ("p", "a")], False),
+        (_ModelSparesAnOmittedKeySettings, [("p",), ("p", "a")], True),
+        (_ClosedModelAndRaisingKeySettings, [("s",), ("s", "y")], False),
+        (_ClosedModelAndMadeKeySettings, [("s",), ("s", "y")], True),
+        (_TupleNeedsAnOmittedIndexSettings, [("t",), ("t", 0)], False),
+    ],
+    ids=[
+        "a-model-needs-the-key-a-list-reads",
+        "a-model-spares-the-key-a-list-reads",
+        "a-closed-model-and-a-key-that-must-be-there",
+        "a-closed-model-and-a-key-that-may-miss",
+        "a-tuple-needs-the-index-a-list-reads",
+    ],
+)
+def test_what_a_container_read_whole_wants_back_from_a_layout_fails_it(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_cls: type[BaseSettings],
+    tails: list[tuple[Any, ...]],
+    valid: bool,
+) -> None:
+    """A container read whole that needs what a layout left out, or refuses what it made up.
+
+    The decrypted JSON can add a key a model is missing, unless a path through that key must
+    miss: there the key a list field reads holds a string for ``pair``. A closed model refuses
+    a key another field needs. Each error was dropped with the field's other errors, and
+    validate passed a file the app cannot load. ``tails`` are the paths the fields read,
+    for the oracle (``_some_payload_loads``).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _some_payload_loads(settings_cls, tails) is valid
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is valid, result.type_errors
+
+
+def test_too_many_shapes_to_try_fail_the_file() -> None:
+    """Past 64 shapes, none of which loads, validate fails the file it cannot judge.
+
+    ``k0`` reads ``PAYLOAD.k0`` as an ``int`` and seven fields read ``PAYLOAD.k{i}.v``: each
+    ``k{i}`` can be a leaf or a mapping, more shapes than validate tries.
+    """
+    fields: dict[str, Any] = {
+        f"f{i}": (
+            str,
+            Field(
+                default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", f"k{i}", "v")
+            ),
+        )
+        for i in range(7)
+    }
+    fields["k0"] = (
+        int,
+        Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k0")),
+    )
+
+    result = _encrypted_payload_result(create_model("Settings", __base__=BaseSettings, **fields))
+
+    assert result.type_errors == {
+        MODEL_ERROR_KEY: "the fields with a default_factory that read the encrypted PAYLOAD can "
+        "find their values in more than 64 shapes of its JSON, and the model loads none of "
+        "those validate tried, so it could not judge this file"
+    }
+
+
+@dataclass
+class _Point:
+    x: int
+
+
+@pytest.mark.parametrize(
+    ("annotation", "kind"),
+    [
+        (list[str], "list"),
+        (tuple[str, ...], "list"),
+        (frozenset[str], "list"),
+        (dict[str, int], "mapping"),
+        (_Pair, "mapping"),
+        (_Point, "mapping"),
+        (list[str] | None, "list"),
+        (Annotated[dict[str, str], "meta"] | None, "mapping"),
+        (list[str] | dict[str, str], "object"),
+        (RootModel[list[str]], "object"),
+    ],
+    ids=[
+        "list",
+        "tuple",
+        "frozenset",
+        "dict",
+        "model",
+        "dataclass",
+        "optional",
+        "optional-annotated",
+        "a-union",
+        "a-root-model",
+    ],
+)
+def test_the_container_a_field_reads_where_its_path_ends(annotation: Any, kind: str) -> None:
+    """The JSON the app reads for a field that holds an object: a mapping, a list, or either."""
+    assert _container_kind(_without_none(annotation)) == kind
+
+
+def _no_tokens() -> list[str]:
+    raise RuntimeError("no token source")
+
+
+class _DataFactorySettings(BaseSettings):
+    tokens: list[str] = Field(default_factory=_no_tokens)
+    label: str = Field(default_factory=lambda data: "ok")
+
+
+class _DataReadingFactorySettings(BaseSettings):
+    tokens: list[str] = Field(default_factory=_no_tokens)
+    label: str = Field(default_factory=lambda data: ",".join(data["tokens"]))
+
+
+def test_a_factory_that_takes_the_data_runs_beside_an_encrypted_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``label``'s factory takes the validated data; ``tokens`` is encrypted.
+
+    The app loads the decrypted ``["t"]``. ``tokens`` failed on its ciphertext, pydantic then
+    refused to call ``label``'s factory, and validate failed the file for ``label`` (#1160
+    review). ``tokens`` gets a stand-in, as for a field validator. A file that leaves
+    ``TOKENS`` unset still fails: ``tokens``'s own factory raises.
+    """
+    _without_env(monkeypatch, "TOKENS")
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text('TOKENS=["t"]\n', encoding="utf-8")
+    assert _DataFactorySettings(_env_file=decrypted).label == "ok"
+    schema = SchemaLoader().extract_metadata(_DataFactorySettings)
+    encrypted = EnvParser().parse_string(f"TOKENS={_dotenvx_ciphertext(8)}\n")
+
+    result = Validator().validate(encrypted, schema, False)
+    unset = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+    assert unset.type_errors == {
+        MODEL_ERROR_KEY: "building the model from this file raised RuntimeError and did "
+        "not finish (re-run the model directly for details)"
+    }
+
+
+def test_a_factory_that_reads_an_encrypted_field_fails_the_file() -> None:
+    """A factory that reads the encrypted ``tokens`` from the data cannot be judged."""
+    schema = SchemaLoader().extract_metadata(_DataReadingFactorySettings)
+    env = EnvParser().parse_string(f"TOKENS={_dotenvx_ciphertext(8)}\n")
+
+    result = Validator().validate(env, schema, False)
+
+    assert result.type_errors == {
+        MODEL_ERROR_KEY: "a check read the encrypted tokens, which envdrift cannot decrypt, so "
+        "the model's own validators could not judge this file"
+    }
+
+
+def _likeliest_input(schema: Any, encrypted: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """The model input that holds the likeliest layout of the factory fields' ciphertexts."""
+    return next(_factory_inputs({}, _factory_placements(schema, encrypted, set())))
+
+
 def test_a_padded_list_takes_every_index_in_either_order() -> None:
     """Padding is not a value: the index placed second fills the slot the first one padded.
 
@@ -322,13 +636,10 @@ def test_a_padded_list_takes_every_index_in_either_order() -> None:
         first: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0))
 
     schema = SchemaLoader().extract_metadata(Settings)
-    values: dict[str, Any] = {}
 
-    _add_factory_ciphertexts(
-        schema, values, {"later": ("PAYLOAD", "C2"), "first": ("PAYLOAD", "C0")}, set()
-    )
+    laid_out = _likeliest_input(schema, {"later": ("PAYLOAD", "C2"), "first": ("PAYLOAD", "C0")})
 
-    assert values == {"PAYLOAD": ["C0", None, "C2"]}
+    assert laid_out == {"PAYLOAD": ["C0", None, "C2"]}
 
 
 class _StandInUnderAPathHeadSettings(BaseSettings):
@@ -410,18 +721,24 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
 @pytest.mark.parametrize(
     ("placements", "laid_out"),
     [
-        ([((), "C", False)], "C"),
-        ([(("token",), "C", False)], {"token": "C"}),
-        ([((1,), "C", False)], [None, "C"]),
-        ([((0,), "A", False), ((-1,), "B", False)], ["A", "B"]),
-        ([((-2,), "B", False), ((1,), "A", False)], [None, "A", "B", None]),
-        ([(("a",), "A", False), (("a", "b"), "B", False)], {"a": "A"}),
-        ([(("a",), "A", True), (("a", "b"), "B", False)], {"a": {"b": "B"}}),
-        ([(("a",), "A", False), ((0,), "B", False)], {"a": "A"}),
-        ([(("a",), "A", False), ((0,), "B", False), ((1,), "C", False)], ["B", "C"]),
+        ([((), "C", "scalar")], "C"),
+        ([((), "C", "list")], []),
+        ([((), "C", "mapping")], {}),
+        ([((), "C", "object")], "C"),
+        ([(("token",), "C", "scalar")], {"token": "C"}),
+        ([((1,), "C", "scalar")], [None, "C"]),
+        ([((0,), "A", "scalar"), ((-1,), "B", "scalar")], ["A", "B"]),
+        ([((-2,), "B", "scalar"), ((1,), "A", "scalar")], [None, "A", "B", None]),
+        ([(("a",), "A", "scalar"), (("a", "b"), "B", "scalar")], {"a": "A"}),
+        ([(("a",), "A", "mapping"), (("a", "b"), "B", "scalar")], {"a": {"b": "B"}}),
+        ([(("a",), "A", "scalar"), ((0,), "B", "scalar")], {"a": "A"}),
+        ([(("a",), "A", "scalar"), ((0,), "B", "scalar"), ((1,), "C", "scalar")], ["B", "C"]),
     ],
     ids=[
         "direct",
+        "a-list-read-whole",
+        "a-mapping-read-whole",
+        "an-object-of-another-kind",
         "key",
         "index",
         "index-from-each-end",
@@ -432,9 +749,9 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
         "more-indices-than-keys",
     ],
 )
-def test_the_layout_of_one_key(placements: list[Any], laid_out: object) -> None:
-    """How ``_layout`` settles each case, the ones no JSON value fully satisfies included."""
-    assert _layout(placements) == laid_out
+def test_the_likeliest_layout_of_one_key(placements: list[Any], laid_out: object) -> None:
+    """The layout the model is built on first, the ones no JSON value fully satisfies too."""
+    assert next(_layouts(placements)) == laid_out
 
 
 @pytest.mark.parametrize(
@@ -505,10 +822,8 @@ def _laid_out_in_order(paths: tuple[tuple[Any, ...], ...], order: tuple[int, ...
     schema = SchemaLoader().extract_metadata(
         create_model("Settings", __base__=BaseSettings, **fields)
     )
-    values: dict[str, Any] = {}
     encrypted = {name: ("PAYLOAD", f"C-{name}") for name in schema.fields}
-    _add_factory_ciphertexts(schema, values, encrypted, set())
-    return values["PAYLOAD"]
+    return _likeliest_input(schema, encrypted)["PAYLOAD"]
 
 
 def _read_by_pydantic(paths: tuple[tuple[Any, ...], ...], laid_out: Any) -> dict[str, Any]:
@@ -544,3 +859,153 @@ def test_every_set_of_paths_is_laid_out_alike_in_every_declaration_order() -> No
     for count in (1, 2, 3):
         for paths in itertools.combinations(_PATHS, count):
             _check_every_declaration_order(paths)
+
+
+# What fields read in ``PAYLOAD``, by the rest of the path and the type: a spot read by key
+# and by index, and containers read whole that other paths go on through (``()`` reads
+# ``PAYLOAD`` whole). Fields that read one spot read one value, which validate judges for each
+# field, as it judges any encrypted variable two fields read, so no two here read one spot.
+_READS: list[tuple[tuple[Any, ...], Any]] = [
+    ((), list[str]),
+    ((), dict[str, str]),
+    (("a",), str),
+    (("a",), list[str]),
+    (("a",), dict[str, str]),
+    (("a", "b"), str),
+    (("a", 0), str),
+    (("k",), str),
+    ((0,), str),
+    ((1,), str),
+    ((-1,), str),
+]
+
+# A factory that makes a value of each type: the other kind raises (``_raise_error``).
+_MAKES: dict[Any, Any] = {str: _made, list[str]: list, dict[str, str]: dict}
+
+_ABSENT = object()
+
+
+def _read_sets() -> Iterator[tuple[tuple[tuple[tuple[Any, ...], Any], ...], tuple[bool, ...]]]:
+    """Each set of up to three reads of different spots, and which of their factories raise."""
+    for count in (1, 2, 3):
+        for reads in itertools.combinations(_READS, count):
+            if len({path for path, _ in reads}) == count:
+                for raising in itertools.product((True, False), repeat=count):
+                    yield reads, raising
+
+
+class _JudgedAlone(BaseModel):
+    """A model judged by pydantic alone, with the config ``BaseSettings`` gives its fields.
+
+    ``BaseSettings`` builds its values from its sources even in ``model_validate``, the
+    process environment among them.
+    """
+
+    model_config = ConfigDict(extra="forbid", validate_default=True)
+
+
+def _model_reading(
+    reads: tuple[tuple[tuple[Any, ...], Any], ...],
+    raising: tuple[bool, ...],
+    base: type[BaseModel],
+) -> Any:
+    """A model whose field ``f{i}`` reads ``reads[i]`` with a factory that raises or makes."""
+    fields: dict[str, Any] = {}
+    for i, ((path, annotation), raises) in enumerate(zip(reads, raising, strict=True)):
+        factory = _raise_error if raises else _MAKES[annotation]
+        alias = AliasPath("PAYLOAD", *path) if path else "PAYLOAD"
+        fields[f"f{i}"] = (annotation, Field(default_factory=factory, validation_alias=alias))
+    return create_model("Settings", __base__=base, **fields)
+
+
+def _payloads(tails: list[tuple[Any, ...]], top: bool = False) -> Iterator[Any]:
+    """Each small JSON value at a spot the paths ``tails`` reach: absent (but at the top), a
+    scalar, a mapping or a list, which holds such a value where a path goes on.
+    """
+    if not top:
+        yield _ABSENT
+    yield "x"
+    yield from _mapping_payloads(tails)
+    yield from _list_payloads(tails)
+
+
+def _first_steps(tails: list[tuple[Any, ...]], kind: type) -> list[Any]:
+    """The first steps of ``kind`` (keys or indices) the paths ``tails`` go on by, sorted."""
+    return sorted({tail[0] for tail in tails if tail and isinstance(tail[0], kind)})
+
+
+def _going_on_by(tails: list[tuple[Any, ...]], key: str) -> list[tuple[Any, ...]]:
+    """What is left of the paths ``tails`` that go on by ``key``."""
+    return [tail[1:] for tail in tails if tail[:1] == (key,)]
+
+
+def _mapping_payloads(tails: list[tuple[Any, ...]]) -> Iterator[dict[str, Any]]:
+    """Each mapping with a small value, or none, under every key a path goes on by."""
+    keys = _first_steps(tails, str)
+    held = [list(_payloads(_going_on_by(tails, key))) for key in keys]
+    for values in itertools.product(*held):
+        yield {key: value for key, value in zip(keys, values, strict=True) if value is not _ABSENT}
+
+
+def _list_payloads(tails: list[tuple[Any, ...]]) -> Iterator[list[Any]]:
+    """Each list long enough for no item, one, or each index a path goes on by to reach."""
+    indices = _first_steps(tails, int)
+    first = max((index + 1 for index in indices if index >= 0), default=0)
+    longest = first + max((-index for index in indices if index < 0), default=0)
+    for length in range(max(longest, 1) + 1):
+        yield from _lists_of(length, tails)
+
+
+def _lists_of(length: int, tails: list[tuple[Any, ...]]) -> Iterator[list[Any]]:
+    """Each list of ``length`` items: a small value where a path reaches, else a scalar."""
+    held = []
+    for slot in range(length):
+        held.append(_item_payloads([tail[1:] for tail in tails if _reaches(tail, slot, length)]))
+    for values in itertools.product(*held):
+        yield list(values)
+
+
+def _item_payloads(tails: list[tuple[Any, ...]]) -> list[Any]:
+    """Each small value a list item the paths ``tails`` reach holds; a scalar where none does."""
+    if not tails:
+        return ["x"]
+    return [value for value in _payloads(tails) if value is not _ABSENT]
+
+
+def _reaches(tail: tuple[Any, ...], slot: int, length: int) -> bool:
+    """Whether a path goes on through item ``slot`` of a list of ``length`` items."""
+    if not tail or not isinstance(tail[0], int):
+        return False
+    return (tail[0] + length if tail[0] < 0 else tail[0]) == slot
+
+
+def _some_payload_loads(model: type[BaseModel], tails: list[tuple[Any, ...]]) -> bool:
+    """Whether pydantic loads ``model`` from some small JSON ``PAYLOAD`` decrypts to.
+
+    It gets the JSON as the app's dotenv source hands it over, decoded.
+    """
+    for payload in _payloads(tails, top=True):
+        try:
+            model.model_validate({"PAYLOAD": payload})
+        except (ValidationError, RuntimeError):
+            continue
+        return True
+    return False
+
+
+def test_validate_passes_exactly_when_some_small_payload_loads() -> None:
+    """Each set of up to three reads in ``_READS``, each factory raising or making a value.
+
+    validate must pass the encrypted ``PAYLOAD`` exactly when pydantic loads the model from
+    some small JSON it can decrypt to. One layout alone failed a file the app loads in
+    another shape, and an error against a shape the layout made up was dropped, which passed
+    a file no JSON serves (#1160 review).
+    """
+    verdicts = set()
+    for reads, raising in _read_sets():
+        alone = _model_reading(reads, raising, _JudgedAlone)
+        loads = _some_payload_loads(alone, [path for path, _ in reads])
+        result = _encrypted_payload_result(_model_reading(reads, raising, BaseSettings))
+        assert result.valid is loads, (reads, raising, result.type_errors)
+        verdicts.add(loads)
+    assert verdicts == {True, False}

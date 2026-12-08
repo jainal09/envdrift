@@ -637,11 +637,30 @@ class SchemaMetadata:
 
     @property
     def has_own_checks(self) -> bool:
-        """Whether the model has checks of its own: model-level ones or a field validator."""
-        if self.has_model_checks or self.has_field_checks:
+        """Whether the model has checks of its own.
+
+        Model-level ones, a field validator, or a ``default_factory`` that takes the data
+        validated before it (``has_data_factories``).
+        """
+        if self.has_model_checks or self.has_field_checks or self.has_data_factories:
             return True
         root = getattr(self.model_class, "__pydantic_core_schema__", None)
         return _schema_has(root, _runs_a_user_check, _definitions_by_ref(root))
+
+    @property
+    def has_data_factories(self) -> bool:
+        """Whether a field's ``default_factory`` takes the data validated before it.
+
+        It reads the fields declared before its own, as a field validator can through
+        ``info.data``, so an encrypted value among them needs a stand-in. Left out, an
+        encrypted ``tokens: list[str]`` failed on its ciphertext, pydantic then refused to
+        call ``label``'s ``default_factory=lambda data: "ok"``, and validate failed a file the
+        app loads (#1160 review). pydantic before 2.10 calls a factory with no data.
+        """
+        fields = getattr(self.model_class, "model_fields", None) or {}
+        return any(
+            getattr(info, "default_factory_takes_validated_data", False) for info in fields.values()
+        )
 
     @property
     def has_field_checks(self) -> bool:
