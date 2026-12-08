@@ -127,6 +127,77 @@ def test_push_run_again_in_the_same_commits_hook_names_the_mark_again(
     assert _flag(repo, "config/.env.secret") == "S"
 
 
+def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The secret file is staged but was never committed, and ``.git/index`` marks it.
+
+    git builds the hook's index of ``git commit <path>`` from HEAD, so that index has no
+    entry for the file. push took the missing entry for a missing mark, its lift failed
+    there, and push passed, while ``.git/index`` went on hiding the new ciphertext.
+    """
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-qm", "init")
+    (repo / "config" / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    _git(repo, "add", "config/.env.secret")
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    hook_index = repo / ".git" / "next-index-4242.lock"
+    _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(hook_index)})
+    monkeypatch.setenv("GIT_INDEX_FILE", str(hook_index))
+    monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
+
+    with pytest.raises(SkipWorktreeKeptError, match=r"\(next-index-4242\.lock\)"):
+        push_partial_encryption(_environment(repo / "config"))
+
+    assert _flag(repo, "config/.env.secret") == "S"
+
+
+def test_push_in_a_partial_commits_hook_passes_for_a_staged_file_with_no_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staged but not committed, and not marked: nothing hides the file, and push passes."""
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-qm", "init")
+    (repo / "config" / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    _git(repo, "add", "config/.env.secret")
+    hook_index = repo / ".git" / "next-index-4242.lock"
+    _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(hook_index)})
+    monkeypatch.setenv("GIT_INDEX_FILE", str(hook_index))
+    monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
+
+    push_partial_encryption(_environment(repo / "config"))
+
+    assert _flag(repo, "config/.env.secret") == "H"
+
+
+def test_push_names_a_mark_git_could_not_lift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside any hook, another git holds the index lock, so git cannot lift the mark.
+
+    push ignored the failed lift and passed, while the mark stayed and git did not see the
+    new ciphertext. It now names the file whenever the index git uses still marks it.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    (repo / "config" / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    (repo / ".git" / "index.lock").write_text("", encoding="utf-8")  # another git holds it
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(SkipWorktreeKeptError, match="git could not lift the mark"):
+        push_partial_encryption(_environment(repo / "config"))
+
+    assert _flag(repo, "config/.env.secret") == "S"
+
+
 def test_push_lifts_a_mark_only_the_hooks_index_lock_has(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

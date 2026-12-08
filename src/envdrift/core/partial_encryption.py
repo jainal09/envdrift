@@ -334,6 +334,17 @@ class SkipWorktreeKeptError(PartialEncryptionError):
             + expansion_note(git, name)
         )
 
+    @classmethod
+    def not_lifted(cls, path: Path) -> SkipWorktreeKeptError:
+        """Create the error for ``path``, whose mark git did not lift and still has."""
+        git, name = _git_for_written_file(path)
+        return cls(
+            f"{path} is encrypted, but git may not see its new ciphertext: git still marks the "
+            "file skip-worktree, and git could not lift the mark (another git process may hold "
+            f"the index lock). Once it is done, run `{git} update-index --no-skip-worktree "
+            f"{name}`, then commit the file." + expansion_note(git, name)
+        )
+
 
 class SecretsOnlyPullError(PartialEncryptionError):
     """A secrets-only pull stopped at a file it could not decrypt (#948).
@@ -1045,11 +1056,14 @@ def _index_marks(
     return index is not None and _index_tag(index, folder, target, env) == b"S"
 
 
-def _index_tag(index: Path, folder: Path, target: Path, env: dict[str, str] | None) -> bytes | None:
+def _index_tag(
+    index: Path | None, folder: Path, target: Path, env: dict[str, str] | None
+) -> bytes | None:
     """The tag ``git ls-files -t`` gives ``target`` in the index file ``index``.
 
     ``b"S"`` when that index marks it skip-worktree, ``b""`` when it does not list it, and
-    None when git cannot read it. git runs as ``_index_marks`` says.
+    None when git cannot read it. git runs as ``_index_marks`` says; with ``index`` None, it
+    reads the index it uses itself with ``env``.
     """
     try:
         listed = subprocess.run(  # nosec B603, B607
@@ -1064,7 +1078,10 @@ def _index_tag(index: Path, folder: Path, target: Path, env: dict[str, str] | No
             ],
             capture_output=True,
             timeout=10,
-            env={**literal_pathspec_env(env), "GIT_INDEX_FILE": str(index)},
+            env={
+                **literal_pathspec_env(env),
+                **({} if index is None else {"GIT_INDEX_FILE": str(index)}),
+            },
         )
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return None
@@ -1097,13 +1114,31 @@ def _lift_mark(path: Path) -> None:
     run again in the same hook (``envdrift push || envdrift push``), which then read an
     index with no mark and passed, while the index git keeps still hid the file.
 
+    A lift that fails is an error only while git still has the mark: an untracked file, or
+    one outside any repository, has none to lift (``_still_marked``).
+
     Raises:
         SkipWorktreeKeptError: git keeps the mark. The file is encrypted.
     """
     commit = _kept_mark(path)
     if commit is not None:
         raise SkipWorktreeKeptError.for_file(path, commit.index)
-    _git_unskip_worktree(path)
+    if not _git_unskip_worktree(path) and _still_marked(path):
+        raise SkipWorktreeKeptError.not_lifted(path)
+
+
+def _still_marked(path: Path) -> bool:
+    """Whether the index git uses for ``path`` marks it skip-worktree, as git says.
+
+    That is the index ``_run_git_update_index`` runs git in (``git_location_for``). False
+    when git cannot say, as when it is not installed: then no git hides the file.
+    """
+    target = _written_file(path)
+    try:
+        folder, env = git_location_for(target)
+    except (OSError, RuntimeError):
+        return False
+    return _index_tag(None, folder, target, env) == b"S"
 
 
 def _kept_mark(path: Path) -> _CommitIndex | None:
@@ -1116,8 +1151,11 @@ def _kept_mark(path: Path) -> _CommitIndex | None:
     mark, and ``git status`` and ``git add`` go on skipping the file. That index is
     ``kept``, or, for ``git commit <path>``, which does not tell its hooks which index it
     keeps, the hook's own index: git builds it from the index it keeps, marks included, and
-    ``_lift_mark`` leaves such a mark there. An index git cannot read counts as marked. None
-    when no commit is in progress, or the index git keeps has no mark.
+    ``_lift_mark`` leaves such a mark there. But git builds it from HEAD, so it has no entry
+    for a file that is staged and was never committed: then ``.git/index`` (the hook's index's
+    folder holds both) is asked, the index git keeps unless GIT_INDEX_FILE named another for
+    the commit. An index git cannot read counts as marked. None when no commit is in
+    progress, or the index git keeps has no mark.
     """
     target = _written_file(path)
     try:
@@ -1128,6 +1166,8 @@ def _kept_mark(path: Path) -> _CommitIndex | None:
     if commit is None:
         return None
     tag = _index_tag(commit.kept or commit.index, folder, target, env)
+    if commit.kept is None and tag == b"":
+        tag = _index_tag(commit.index.parent / "index", folder, target, env)
     return commit if tag in (None, b"S") else None
 
 

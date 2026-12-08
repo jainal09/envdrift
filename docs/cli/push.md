@@ -107,7 +107,12 @@ fails (exit 1, no success banner) rather than report a false success:
   (which stops the commit) with `<file> is encrypted, but git may not see its new
   ciphertext: ...`, naming the index git gave the hook. Since the mark stays in the hook's
   index too, a hook that runs `push` again (`envdrift push || envdrift push`) fails again.
+  That also holds for a file that is staged but was never committed: the hook's index of
+  `git commit <path>` has no entry for it, so `push` asks `.git/index`, the index git keeps
+  unless `GIT_INDEX_FILE` named another one for the commit.
   When no index marks the file, there is no mark to lift, and `push` passes in such a hook.
+  Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
+  it (another git process holds the index lock, say), with `... git could not lift the mark`.
   The index git gave the hook is gone once the commit ends, so never set
   `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
   or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),

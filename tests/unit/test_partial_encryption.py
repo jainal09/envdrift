@@ -1106,6 +1106,8 @@ def test_encrypt_secret_file_calls_unskip_worktree(tmp_path: Path):
         # Honest mock (#471): the simulated encrypt must leave no plaintext,
         # or the post-encrypt read-back (rightly) keeps the protection on.
         mock_cls.return_value.encrypt.side_effect = _honest_encrypt_in_place
+        # git lifts the mark: a lift that fails is checked again (#1092)
+        mock_run.return_value.returncode = 0
         encrypt_secret_file(config)
 
     args = mock_run.call_args[0][0]
@@ -1171,6 +1173,8 @@ def test_encrypt_secret_file_unskips_when_already_encrypted(tmp_path: Path):
         patch("envdrift.core.partial_encryption.DotenvxWrapper") as mock_dotenvx_cls,
         patch("envdrift.core.partial_encryption.subprocess.run") as mock_run,
     ):
+        # git lifts the mark: a lift that fails is checked again (#1092)
+        mock_run.return_value.returncode = 0
         encrypt_secret_file(config)
 
     mock_dotenvx_cls.return_value.encrypt.assert_not_called()  # early return, no encrypt
@@ -1226,6 +1230,8 @@ def test_push_secrets_only_unskips_encrypted_files(secrets_only_config, secrets_
         # Honest mock (#471): the simulated encrypt must leave no plaintext,
         # or the post-encrypt read-back (rightly) keeps the protection on.
         mock_cls.return_value.encrypt.side_effect = _honest_encrypt_in_place
+        # git lifts the marks: a lift that fails is checked again (#1092)
+        mock_run.return_value.returncode = 0
         push_secrets_only(secrets_only_config)
 
     calls = [call.args[0] for call in mock_run.call_args_list]

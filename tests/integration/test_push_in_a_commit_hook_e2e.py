@@ -281,6 +281,49 @@ def test_push_in_a_plain_commits_hook_lifts_the_mark(
     assert f" M {secret}" in _git(git_repo, env, "status", "--porcelain").stdout
 
 
+def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
+    git_repo: Path, integration_env: dict[str, str]
+) -> None:
+    """The secret file is staged but was never committed, and ``.git/index`` marks it.
+
+    git builds the hook's index of ``git commit <path>`` from HEAD, so that index has no
+    entry for the file, and push took the missing entry for a missing mark. The lift failed
+    there, push said "Push complete!", the commit went through, and ``.git/index`` went on
+    hiding the new ciphertext behind the staged, older one.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    (git_repo / "config").mkdir()
+    (git_repo / "config" / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
+    (git_repo / "envdrift.toml").write_text(_COMBINE_CONFIG, encoding="utf-8")
+    (git_repo / _SECRET).write_text(f"JWT_SECRET={_JWT_VALUE}\n", encoding="utf-8")
+    push = _run(["envdrift", "push"], git_repo, env)
+    assert push.returncode == 0, push.stdout + push.stderr
+    (git_repo / "a.txt").write_text("a\n", encoding="utf-8")
+    clear = "config/.env.production.clear"
+    _git(git_repo, env, "add", "envdrift.toml", ".gitignore", "a.txt", clear)
+    _git(git_repo, env, "commit", "-q", "-m", "no secret yet")
+    _git(git_repo, env, "add", _SECRET)  # staged, never committed
+    pull = _run(["envdrift", "pull-partial"], git_repo, env)
+    assert pull.returncode == 0, pull.stdout + pull.stderr
+    assert _flag(git_repo, env, _SECRET) == "S"
+    with (git_repo / _SECRET).open("a", encoding="utf-8") as handle:
+        handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
+    write_hook(git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift push\n")
+    (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+    head = _git(git_repo, env, "rev-parse", "HEAD").stdout
+
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "a.txt"], git_repo, env
+    )
+
+    out = _out(commit)
+    assert commit.returncode != 0, out
+    assert "Push complete" not in out, out
+    assert _git(git_repo, env, "rev-parse", "HEAD").stdout == head, "the commit went through"
+    _assert_names_the_kept_mark(out, _SECRET, "next-index-")
+    assert _flag(git_repo, env, _SECRET) == "S"
+
+
 def test_push_in_a_partial_commits_hook_with_no_mark_to_lift_passes(
     git_repo: Path, integration_env: dict[str, str]
 ) -> None:
