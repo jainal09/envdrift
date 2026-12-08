@@ -1781,59 +1781,6 @@ NEW_FEATURE_FLAG=enabled
         assert result.warnings == []
         assert sentinel not in str(result)
 
-    def test_a_crashing_default_factory_runs_only_in_the_model_build(self):
-        """A factory that raises fails a file that leaves its field unset (#1098 review).
-
-        The model went unbuilt for a plain ``str`` field with no other check, so the file
-        passed although the app raises at startup. The factory runs only where the app runs
-        it: in the build, for a file that leaves its field unset.
-        """
-        calls: list[str] = []
-
-        def make_token() -> str:
-            calls.append("called")
-            raise RuntimeError("no token source")
-
-        class Settings(BaseSettings):
-            TOKEN: str = Field(default_factory=make_token)
-
-        schema = SchemaLoader().extract_metadata(Settings)
-        given = Validator().validate(EnvParser().parse_string("TOKEN=set\n"), schema, False)
-        assert (calls, given.valid) == ([], True)
-
-        unset = Validator().validate(EnvParser().parse_string(""), schema, False)
-
-        assert calls == ["called"]
-        assert unset.type_errors == {
-            MODEL_ERROR_KEY: "building the model from this file raised RuntimeError and did "
-            "not finish (re-run the model directly for details)"
-        }
-
-    @pytest.mark.parametrize("annotation", [str, list[str]], ids=["plain", "complex"])
-    def test_an_encrypted_fields_default_factory_never_runs(self, annotation):
-        """The app reads an encrypted field's plaintext and never calls its factory (#1098 review).
-
-        Left out of the model build, the field took its default there, so a factory that
-        raised failed a file the app loads.
-        """
-        from pydantic import create_model
-
-        calls: list[str] = []
-
-        def no_source():
-            calls.append("called")
-            raise RuntimeError("no default source")
-
-        settings = create_model(
-            "Settings", __base__=BaseSettings, TOKEN=(annotation, Field(default_factory=no_source))
-        )
-        schema = SchemaLoader().extract_metadata(settings)
-        env = EnvParser().parse_string(f"TOKEN={_dotenvx_ciphertext(8)}\n")
-
-        result = Validator().validate(env, schema, False)
-
-        assert (calls, result.type_errors, result.valid) == ([], {}, True)
-
     def test_validate_constraint_pass_keeps_base_type_message(self, tmp_path):
         """A field failing both the base-type check and Pydantic keeps the
         base-type message — the constraint pass must not override it.

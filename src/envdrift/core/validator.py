@@ -2438,13 +2438,15 @@ def _add_factory_ciphertexts(
     its factory ran where the app, which reads the decrypted value, never calls it: a factory
     that raised failed a file the app loads (#1098 review). The ciphertext keeps the factory
     from running. What the field makes of it is dropped with the field's other errors, as it
-    stays left out. A key that holds a value already keeps it.
+    stays left out. A key that holds a value already keeps it. An encrypted nested leaf needs
+    none of this: its field's key holds the container seeded for it
+    (``_store_nested_field_value``), so its factory does not run either.
     """
+    served = {name for name, fm in schema.fields.items() if fm.default_factory is not None}
+    served.difference_update(stand_ins)
     for field_name, (input_key, ciphertext) in ciphertext_fields.items():
-        field_meta = schema.fields.get(field_name)
-        if field_name in stand_ins or field_meta is None or field_meta.default_factory is None:
-            continue
-        values.setdefault(input_key, ciphertext)
+        if field_name in served:
+            values.setdefault(input_key, ciphertext)
 
 
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:

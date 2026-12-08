@@ -122,15 +122,11 @@ class Settings(BaseSettings):
 
 
 @pytest.mark.parametrize(
-    ("annotation", "plaintext"),
-    [("str", "set-by-hand"), ("list[str]", '["set-by-hand"]')],
-    ids=["plain", "complex"],
+    "value", [("str", "set-by-hand"), ("list[str]", '["set-by-hand"]')], ids=["plain", "complex"]
 )
-@pytest.mark.parametrize(
-    ("encrypted", "exit_code"), [(True, 0), (False, 1)], ids=["encrypted", "unset"]
-)
+@pytest.mark.parametrize("outcome", [(True, 0), (False, 1)], ids=["encrypted", "unset"])
 def test_validate_ci_fails_on_a_default_factory_only_where_the_app_calls_it(
-    cli: Cli, annotation: str, plaintext: str, encrypted: bool, exit_code: int
+    cli: Cli, value: tuple[str, str], outcome: tuple[bool, int]
 ) -> None:
     """A raising ``default_factory`` fails the file the app calls it for, and no other.
 
@@ -140,6 +136,8 @@ def test_validate_ci_fails_on_a_default_factory_only_where_the_app_calls_it(
     out of the model it built, so the factory ran there and failed a file the app loads
     (#1098 review). The app runs under ``dotenvx run``, which gives it the plaintext.
     """
+    annotation, plaintext = value
+    encrypted, exit_code = outcome
     schema = _FACTORY_SCHEMA.format(annotation=annotation)
     (cli.cwd / "settings_e2e.py").write_text(schema, encoding="utf-8")
     env_file = cli.cwd / ".env"

@@ -166,7 +166,7 @@ class TestValidateCiParity:
         assert "by zero" not in out, out
 
     @pytest.mark.parametrize(
-        ("field", "exported", "expected_exit"),
+        "case",
         [
             ("TOKEN: str = Field(default_factory=make_token)", {}, 1),
             ("TOKEN: str = Field(default_factory=lambda: os.environ['ED1098_SOURCE'])", {}, 1),
@@ -189,7 +189,7 @@ class TestValidateCiParity:
         ],
     )
     def test_a_default_made_or_checked_at_startup_fails_like_app_startup(
-        self, tmp_path, integration_env, field, exported, expected_exit
+        self, tmp_path, integration_env, case
     ):
         """#1098 review: the app makes a factory's default, and checks each default, at startup.
 
@@ -198,6 +198,7 @@ class TestValidateCiParity:
         cannot load, as did a default its type rejects (``validate_default`` is on in
         ``BaseSettings``). Each runs in the same environment as the app.
         """
+        field, exported, expected_exit = case
         _write_schema(
             tmp_path,
             f"""

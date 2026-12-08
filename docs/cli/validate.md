@@ -192,9 +192,11 @@ Type validation mirrors what the real app does at startup:
   validated, and under `validate_default` (on in `BaseSettings`) so is a plain default. A
   factory that raises, reads an unset variable or makes a value the field's type rejects
   fails the file, as does a default its type rejects (`API_URL: str = None`). A default of
-  exactly its field's plain type needs no model build. An encrypted field's factory never
-  runs: the app reads the decrypted value instead, so its ciphertext takes the factory's
-  place in the build, unjudged.
+  exactly its field's plain type needs no model build. When the file holds an encrypted
+  value for a field, directly or in a nested variable, the field's factory never runs: the
+  app reads the decrypted value instead, so the ciphertext (or, for a nested one, the
+  container it sits in) takes the factory's place in the build, unjudged. The factory of a
+  field the file leaves unset still runs.
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
