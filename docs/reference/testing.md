@@ -29,8 +29,8 @@ Some integration tests require Docker containers (moto for AWS, HashiCorp Vault,
 # the compose file no longer defines, such as a pre-moto `localstack` holding port 4566)
 make test-integration-up
 
-# Run integration tests
-uv run pytest tests/integration/ -v
+# Run integration tests (all of them: some live outside tests/integration/)
+uv run pytest -m integration -v
 
 # Stop containers when done (removes their volumes and any orphans too)
 make test-integration-down
@@ -136,6 +136,9 @@ instead of the marker contract.
 - Every file under `tests/integration/` carries `pytest.mark.integration` — the `-m` selectors decide lanes, not directory layout.
 - Real-binary `Test*Integration` classes (e.g. in `tests/scanner/`) are marked `integration` and skip-gate on the binary, so each
   runs in exactly one lane.
+- The Integration Tests workflow, which installs dotenvx, sops and the secret scanners, selects with `-m integration`
+  across the whole tree, not `tests/integration/`, so an integration test outside that directory runs where its binary is
+  installed ([#1121](https://github.com/jainal09/envdrift/issues/1121)).
 - Mock-SDK fixtures that `importlib.reload()` a vault provider module must reload it again on teardown so the real SDK bindings are
   restored for later tests in the same process. Never reload the `envdrift.vault` package module itself.
 - No unconditional `pytest.mark.skip` without a tracking-issue reference (`#NNN`) in the reason — use a conditional `skipif` gate
@@ -157,7 +160,11 @@ Runs on every PR with full Docker support:
 
 - Python 3.11, 3.12, 3.13, 3.14 matrix
 - Service containers: moto server, HashiCorp Vault, Lowkey Vault (no repository secrets, so fork PRs run them too)
-- Full integration test suite
+- Every test marked `integration`, wherever it lives (`-m integration`, [#1121](https://github.com/jainal09/envdrift/issues/1121))
+- dotenvx, sops, gitleaks, trufflehog, Talisman, Trivy and Infisical at the versions pinned in `src/envdrift/constants.json`, from
+  envdrift's own installers, each only once its download matches the checksums file of its release
+- git-secrets, built from the commit pinned there, and detect-secrets, from PyPI at its pinned version
+- Not Kingfisher, whose releases publish no checksums ([#931](https://github.com/jainal09/envdrift/issues/931))
 - Coverage reporting to Codecov
 
 ## Writing New Tests
