@@ -93,9 +93,10 @@ Type validation mirrors what the real app does at startup:
   writes it, so an error there is judged on that field's inputs and reported under it,
   whichever field raised it. A field reads the first of its alias choices the file sets, so
   one whose earlier choice is set does not read the key. When the fields that read it share
-  the writer's type, the error is that field's own, union members included; otherwise its
-  encrypted keys excuse the error only when they would for each field that reads the key. An
-  earlier field's encrypted value, written over, excuses nothing.
+  the writer's type and its field metadata (the same constraints), the error is that field's
+  own, union members included; otherwise its encrypted keys excuse the error only when they
+  would for each field that reads the key. An earlier field's encrypted value, written over,
+  excuses nothing.
 - A field read from inside a JSON value, by an `AliasPath` with more than one component such
   as `AliasPath("PAYLOAD", "token")`, is read the way pydantic-settings reads it. The value
   of `PAYLOAD` is JSON-decoded, and a plaintext value that is not JSON fails validation as it

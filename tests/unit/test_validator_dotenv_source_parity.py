@@ -1838,7 +1838,7 @@ def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
 
 def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
     """The helpers find nothing where a path leaves mappings, or names no field."""
-    from envdrift.core.validator import _mapping_at, _model_input_keys
+    from envdrift.core.alias_paths import _mapping_at, _model_input_keys
 
     # A path's first key heads it; a key that names the whole field does not.
     path_field = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
@@ -1853,7 +1853,7 @@ def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
     pydantic tries a field's alias choices, then its name; a variable's key is a string in
     the variable's case (#1141).
     """
-    from envdrift.core.validator import (
+    from envdrift.core.alias_paths import (
         _choice_paths,
         _extra_key_read_by_path,
         _model_at,
