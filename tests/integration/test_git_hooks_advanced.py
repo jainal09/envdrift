@@ -540,9 +540,14 @@ def test_hook_pre_push_lock_check(git_hook_env):
     assert "encrypted:" in shown.lower(), shown
 
 
+class _PlaintextCommitPushedError(AssertionError):
+    """The pre-push hook let a commit that holds a plaintext secret through (#1168)."""
+
+
 @pytest.mark.integration
 @pytest.mark.xfail(
     strict=False,
+    raises=_PlaintextCommitPushedError,
     reason="the pre-push hook checks the working tree, not the commits it pushes (see #1168)",
 )
 def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_env):
@@ -550,7 +555,8 @@ def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_e
 
     The pre-push hook runs lock --check, which reads the working tree only: once a later
     commit encrypted the file again, the push went through, and the remote had the
-    plaintext secret in its history (#1168).
+    plaintext secret in its history (#1168). Only that push is the expected failure
+    (``raises``): a failure anywhere else, in the setup say, fails the test.
     """
     work_dir = git_hook_env["work_dir"]
     env = git_hook_env["env"]
@@ -563,8 +569,9 @@ def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_e
 
     result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
 
-    out = " ".join((result.stdout + result.stderr).split())
-    assert result.returncode != 0, f"the plaintext commit was pushed: {out}"
+    if result.returncode == 0:
+        out = " ".join((result.stdout + result.stderr).split())
+        raise _PlaintextCommitPushedError(f"the plaintext commit was pushed: {out}")
     assert _remote_has(remote_dir, current_branch).returncode != 0, "the remote has the branch"
 
 

@@ -64,6 +64,10 @@ def _super_prefixes_git_received(events: Path) -> list[str]:
     return [value for name, value in received if name == "GIT_INTERNAL_SUPER_PREFIX"]
 
 
+class _SuperPrefixReachedGitError(AssertionError):
+    """A git that a lookup ran got GIT_INTERNAL_SUPER_PREFIX (#1169)."""
+
+
 class TestHookGitVariables:
     """The repository lookups answer for the path's repository, whatever a git hook exported.
 
@@ -144,6 +148,7 @@ class TestHookGitVariables:
     @_needs_git
     @pytest.mark.xfail(
         strict=False,
+        raises=_SuperPrefixReachedGitError,
         reason="_hook_env passes GIT_INTERNAL_SUPER_PREFIX on to git (see #1169)",
     )
     @pytest.mark.parametrize(
@@ -160,12 +165,15 @@ class TestHookGitVariables:
     ):
         """With no location variable set, ``_hook_env`` gives the git these lookups run this
         process's own environment, GIT_INTERNAL_SUPER_PREFIX included, and git < 2.40 refuses
-        it in commands such as status and show (#1169)."""
+        it in commands such as status and show (#1169). Only a super prefix that reached git
+        is the expected failure (``raises``): a failure anywhere else fails the test."""
         repo, events = _traced_repository(tmp_path, monkeypatch)
 
         lookup(repo)
 
-        assert _super_prefixes_git_received(events) == []
+        received = _super_prefixes_git_received(events)
+        if received:
+            raise _SuperPrefixReachedGitError(f"git received GIT_INTERNAL_SUPER_PREFIX {received}")
 
     @_needs_git
     def test_lookups_answer_for_another_repository_from_a_push_hook(
