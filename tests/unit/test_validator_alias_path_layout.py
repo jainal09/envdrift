@@ -553,3 +553,46 @@ def test_indices_from_both_ends_can_share_one_item(
     result = _encrypted_payload_result(_BothEndsOfATupleSettings)
 
     assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _ThreeItemTupleSettings(BaseSettings):
+    t: tuple[str, str, str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    a: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0))
+
+
+class _ThreeItemListSettings(BaseSettings):
+    t: list[str] = Field(
+        default_factory=_raise_error, min_length=3, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    a: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0))
+
+
+class _ThreeItemTupleFromTheEndSettings(BaseSettings):
+    t: tuple[str, str, str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    a: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", -1))
+
+
+@pytest.mark.parametrize(
+    "settings_cls",
+    [_ThreeItemTupleSettings, _ThreeItemListSettings, _ThreeItemTupleFromTheEndSettings],
+    ids=["a-three-item-tuple", "a-list-of-at-least-three", "a-tuple-read-from-the-end"],
+)
+def test_a_list_read_whole_may_want_more_items_than_the_paths_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """``t`` read whole wants three items, while ``t[0]`` (or ``t[-1]``) reaches one.
+
+    The app loads ``{"t": ["x", "y", "z"]}``. The list laid out for the path is shorter than
+    ``t`` wants, and its ``missing`` or ``too_short`` error asks only for items the decrypted
+    JSON can add, so no longer list needs trying (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(settings_cls, tmp_path, '{"t": ["x", "y", "z"]}')
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert (result.type_errors, result.valid) == ({}, True)

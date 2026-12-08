@@ -197,8 +197,9 @@ Type validation mirrors what the real app does at startup:
   raises or reads an unset variable fails the file whatever `validate_default` says. A
   value the field's type rejects fails it only when the default is validated: a factory's
   `"eighty"` for an `int`, `API_URL: str = None`, or `float("inf")` under
-  `allow_inf_nan=False`. A default of exactly its field's plain
-  type needs no model build. When the file holds an encrypted value for a field, directly,
+  `allow_inf_nan=False`. A default of exactly its field's plain type needs no model build
+  of its own, but a model-level option such as `allow_inf_nan=False` still asks for one,
+  which judges that default too. When the file holds an encrypted value for a field, directly,
   in a nested variable or inside the JSON value an `AliasPath` reads, the field's factory
   never runs: the app reads the decrypted value instead, so the ciphertext (or, for a
   nested one, the container it sits in) takes the factory's place in the build, at the end
