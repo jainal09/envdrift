@@ -99,13 +99,16 @@ fails (exit 1, no success banner) rather than report a false success:
   `skip-worktree`, so that `git add .` skips it, and `push` lifts the mark once the file is
   encrypted. Run from a `pre-commit` hook of `git commit <path>` or `git commit -a`, git
   gives the hook the index of the commit in progress (`next-index-<pid>.lock`, or
-  `index.lock`), and the mark is lifted there only: git deletes the first when the commit
-  ends, and the second when a later hook aborts the commit. The index git keeps
+  `index.lock`), and the mark could be lifted there only: git deletes the first when the
+  commit ends, and the second when a later hook aborts the commit. The index git keeps
   (`.git/index`, or the one you named with `GIT_INDEX_FILE`) is locked meanwhile and keeps
   its mark, so `git status` would show nothing and the new ciphertext would never be
-  committed. So when that index marks the file, `push` exits 1 (which stops the commit)
-  with `<file> is encrypted, but git may not see its new ciphertext: ...`, naming the
-  index git gave the hook. That index is gone once the commit ends, so never set
+  committed. So when that index marks the file, `push` lifts the mark nowhere and exits 1
+  (which stops the commit) with `<file> is encrypted, but git may not see its new
+  ciphertext: ...`, naming the index git gave the hook. Since the mark stays in the hook's
+  index too, a hook that runs `push` again (`envdrift push || envdrift push`) fails again.
+  When no index marks the file, there is no mark to lift, and `push` passes in such a hook.
+  The index git gave the hook is gone once the commit ends, so never set
   `GIT_INDEX_FILE` to it. Run `envdrift push` outside the commit, without `GIT_INDEX_FILE`,
   or with the one you set yourself for the commit (`GIT_INDEX_FILE=<your index> git commit`),
   if you did. Or lift the mark before you commit with

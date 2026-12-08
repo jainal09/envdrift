@@ -734,6 +734,30 @@ def test_push_in_a_commits_hook_with_no_mark_to_lift_passes(
     assert _flag(repo, "config/.env.secret") == "H"
 
 
+@pytest.mark.parametrize("name", _HOOK_INDEXES)
+def test_push_run_again_in_the_same_commits_hook_names_the_mark_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A hook that runs push again when it fails (``envdrift push || envdrift push``).
+
+    push lifted the mark in the hook's index before it raised. For next-index-<pid>.lock,
+    which names no index git keeps, the second push then found no mark there and passed,
+    while the index git keeps still hid the file. A mark git keeps is now left in every
+    index, and each push names it.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    (repo / "config" / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    _git(repo, "update-index", "--skip-worktree", "--", "config/.env.secret")
+    index = _in_a_commits_hook(repo, name, monkeypatch)
+
+    for _ in range(2):
+        with pytest.raises(SkipWorktreeKeptError):
+            push_partial_encryption(_environment(repo / "config"))
+
+    assert _flag(repo, "config/.env.secret", index=index) == "S"
+    assert _flag(repo, "config/.env.secret") == "S"
+
+
 def test_push_lifts_a_mark_only_the_hooks_index_lock_has(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

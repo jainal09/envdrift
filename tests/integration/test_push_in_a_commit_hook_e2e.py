@@ -210,6 +210,35 @@ def test_lock_in_a_partial_commits_hook_names_the_file_git_keeps_marked(
     assert "encryption failed" not in out, out
 
 
+def test_push_run_again_in_a_partial_commits_hook_still_stops_the_commit(
+    git_repo: Path, integration_env: dict[str, str]
+) -> None:
+    """A hook that runs push again when it fails: ``envdrift push || envdrift push``.
+
+    The first push lifted the mark in the hook's index before it failed. The second one read
+    that index, found no mark, said "Push complete!", and the commit went through, while
+    ``.git/index`` still marked the file and git never saw the new ciphertext. A mark git
+    keeps is now left in the hook's index too, so the second push stops the commit as well.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    secret = _commit_the_encrypted_secret(git_repo, env)
+    write_hook(
+        git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nenvdrift push || envdrift push\n"
+    )
+    head = _git(git_repo, env, "rev-parse", "HEAD").stdout
+
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "a.txt"], git_repo, env
+    )
+
+    out = _out(commit)
+    assert commit.returncode != 0, out
+    assert "Push complete" not in out, out
+    assert _git(git_repo, env, "rev-parse", "HEAD").stdout == head, "the commit went through"
+    assert out.count("is encrypted, but git may not see its new ciphertext") >= 2, out
+    assert _flag(git_repo, env, secret) == "S"
+
+
 def test_push_in_a_commit_a_hook_names_the_file_git_keeps_marked(
     git_repo: Path, integration_env: dict[str, str]
 ) -> None:

@@ -1093,29 +1093,31 @@ def _lift_mark(path: Path) -> None:
     """Lift ``path``'s skip-worktree mark now it is encrypted, so git sees the new ciphertext.
 
     Best-effort as ``_git_unskip_worktree``, but for a mark git keeps (``_kept_mark``).
+    That one is left in every index, the hook's too: lifted there, it was gone for a push
+    run again in the same hook (``envdrift push || envdrift push``), which then read an
+    index with no mark and passed, while the index git keeps still hid the file.
 
     Raises:
         SkipWorktreeKeptError: git keeps the mark. The file is encrypted.
     """
-    # Asked before the lift, which takes the mark from the hook's index.
     commit = _kept_mark(path)
-    _git_unskip_worktree(path)
     if commit is not None:
         raise SkipWorktreeKeptError.for_file(path, commit.index)
+    _git_unskip_worktree(path)
 
 
 def _kept_mark(path: Path) -> _CommitIndex | None:
     """The commit in progress, when the index it keeps marks ``path`` skip-worktree (#1092).
 
     In a ``pre-commit`` hook of ``git commit <path>`` or ``git commit -a``, git runs in the
-    index of the commit in progress (``_commit_index``), so the mark is lifted there only:
-    git deletes ``next-index-<pid>.lock`` after the commit, and ``index.lock`` when a later
-    hook aborts it. The index git keeps, which git holds locked meanwhile, keeps its mark,
-    and ``git status`` and ``git add`` go on skipping the file. That index is ``kept``, or,
-    for ``git commit <path>``, which does not tell its hooks which index it keeps, the
-    hook's own index before the lift: git builds it from the index it keeps, marks
-    included. An index git cannot read counts as marked. None when no commit is in
-    progress, or the index git keeps has no mark.
+    index of the commit in progress (``_commit_index``), so the mark could be lifted there
+    only: git deletes ``next-index-<pid>.lock`` after the commit, and ``index.lock`` when a
+    later hook aborts it. The index git keeps, which git holds locked meanwhile, keeps its
+    mark, and ``git status`` and ``git add`` go on skipping the file. That index is
+    ``kept``, or, for ``git commit <path>``, which does not tell its hooks which index it
+    keeps, the hook's own index: git builds it from the index it keeps, marks included, and
+    ``_lift_mark`` leaves such a mark there. An index git cannot read counts as marked. None
+    when no commit is in progress, or the index git keeps has no mark.
     """
     target = _written_file(path)
     try:
