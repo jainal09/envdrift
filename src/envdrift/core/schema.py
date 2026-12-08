@@ -642,7 +642,9 @@ class SchemaMetadata:
         Model-level ones, a field validator, or a ``default_factory`` that takes the data
         validated before it (``has_data_factories``).
         """
-        if self.has_model_checks or self.has_field_checks or self.has_data_factories:
+        if self.has_model_checks or self.has_field_checks:
+            return True
+        if self.has_data_factories:
             return True
         root = getattr(self.model_class, "__pydantic_core_schema__", None)
         return _schema_has(root, _runs_a_user_check, _definitions_by_ref(root))

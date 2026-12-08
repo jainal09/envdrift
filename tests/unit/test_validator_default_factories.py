@@ -864,7 +864,8 @@ def test_every_set_of_paths_is_laid_out_alike_in_every_declaration_order() -> No
 # What fields read in ``PAYLOAD``, by the rest of the path and the type: a spot read by key
 # and by index, and containers read whole that other paths go on through (``()`` reads
 # ``PAYLOAD`` whole). Fields that read one spot read one value, which validate judges for each
-# field, as it judges any encrypted variable two fields read, so no two here read one spot.
+# field, as it judges any encrypted variable two fields read, so no two here read one spot
+# (#1188).
 _READS: list[tuple[tuple[Any, ...], Any]] = [
     ((), list[str]),
     ((), dict[str, str]),
@@ -887,11 +888,11 @@ _ABSENT = object()
 
 def _read_sets() -> Iterator[tuple[tuple[tuple[tuple[Any, ...], Any], ...], tuple[bool, ...]]]:
     """Each set of up to three reads of different spots, and which of their factories raise."""
-    for count in (1, 2, 3):
-        for reads in itertools.combinations(_READS, count):
-            if len({path for path, _ in reads}) == count:
-                for raising in itertools.product((True, False), repeat=count):
-                    yield reads, raising
+    every = itertools.chain.from_iterable(itertools.combinations(_READS, n) for n in (1, 2, 3))
+    apart = [reads for reads in every if len({path for path, _ in reads}) == len(reads)]
+    for reads in apart:
+        raisings = itertools.product((True, False), repeat=len(reads))
+        yield from ((reads, raising) for raising in raisings)
 
 
 class _JudgedAlone(BaseModel):
@@ -1009,3 +1010,57 @@ def test_validate_passes_exactly_when_some_small_payload_loads() -> None:
         assert result.valid is loads, (reads, raising, result.type_errors)
         verdicts.add(loads)
     assert verdicts == {True, False}
+
+
+class _UnionAboveALongerPathSettings(BaseSettings):
+    u: dict[str, int] | list[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "u")
+    )
+    k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "u", "k"))
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="a union read whole fails on a member the layout does not fit (see #1187)",
+)
+def test_a_union_read_whole_above_a_longer_path_passes_when_a_member_fits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``u`` reads ``PAYLOAD.u`` as ``dict[str, int] | list[str]``; ``k`` reads ``PAYLOAD.u.k``.
+
+    The app loads the decrypted ``{"u": {"k": "5"}}``. The ``list[str]`` member's error on the
+    mapping laid out for ``k`` fails the layout, although the ``dict[str, int]`` member fails
+    only on the ciphertext, which says nothing of the plaintext.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_UnionAboveALongerPathSettings, tmp_path, '{"u": {"k": "5"}}')
+
+    result = _encrypted_payload_result(_UnionAboveALongerPathSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _TwoTypesOneSpotSettings(BaseSettings):
+    port: int = Field(validation_alias=AliasPath("PAYLOAD", "x"))
+    hosts: list[str] = Field(validation_alias=AliasPath("PAYLOAD", "x"))
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="the fields that read one encrypted value are judged one by one (see #1188)",
+)
+def test_two_fields_no_one_value_serves_fail_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``port: int`` and ``hosts: list[str]`` both read ``PAYLOAD.x``: no plaintext serves both.
+
+    validate drops each field's errors on the encrypted value one by one, so it never sees
+    that no one value fits both types, and passes a file the app cannot load.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    shapes = ('{"x": 5}', '{"x": ["a"]}', "{}")
+    assert not any(_app_loads(_TwoTypesOneSpotSettings, tmp_path, shape) for shape in shapes)
+
+    result = _encrypted_payload_result(_TwoTypesOneSpotSettings)
+
+    assert result.valid is False

@@ -2983,6 +2983,30 @@ def _checks_that_find_none(
     return {}
 
 
+def _unjudged(exc: Exception, model_class: type[BaseSettings], placed: Collection[str]) -> str:
+    """Why the model's own validators could not judge the file, when its build raised ``exc``.
+
+    ``exc`` is a ``_ModelNotBuiltFromFileError``, an ``_EncryptedValueReadError`` or a
+    ``_StandInMonitoringUnavailableError``.
+    """
+    if isinstance(exc, _ModelNotBuiltFromFileError):
+        return (
+            f"{model_class.__name__}.__init__ does not build the model from only the "
+            "pydantic-settings sources envdrift gives it, so the model's own validators "
+            "could not judge this file"
+        )
+    if isinstance(exc, _EncryptedValueReadError):
+        return (
+            f"a check read the encrypted {exc}, which envdrift cannot decrypt, so the "
+            "model's own validators could not judge this file"
+        )
+    return (
+        "all Python sys.monitoring tool IDs are in use, so envdrift could not guard "
+        f"encrypted stand-ins ({', '.join(sorted(placed))}) while running the model's "
+        "own validators"
+    )
+
+
 def _record_unfinished_checks(
     exc: Exception,
     placed: Collection[str],
@@ -3814,26 +3838,12 @@ class Validator:
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
             _record_constraint_errors(schema, exc, result, left_out, stand_ins, nested_state)
-        except _ModelNotBuiltFromFileError:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"{model_class.__name__}.__init__ does not build the model from only the "
-                "pydantic-settings sources envdrift gives it, so the model's own validators "
-                "could not judge this file",
-            )
-        except _EncryptedValueReadError as exc:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"a check read the encrypted {exc}, which envdrift cannot decrypt, so the "
-                "model's own validators could not judge this file",
-            )
-        except _StandInMonitoringUnavailableError:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                "all Python sys.monitoring tool IDs are in use, so envdrift could not guard "
-                f"encrypted stand-ins ({', '.join(sorted(placed))}) while running the model's "
-                "own validators",
-            )
+        except (
+            _ModelNotBuiltFromFileError,
+            _EncryptedValueReadError,
+            _StandInMonitoringUnavailableError,
+        ) as exc:
+            result.type_errors.setdefault(MODEL_ERROR_KEY, _unjudged(exc, model_class, placed))
         except Exception as exc:
             _record_unfinished_checks(exc, placed, deferred_fields, result)
         else:  # a field that lost its stand-in already fails the file
