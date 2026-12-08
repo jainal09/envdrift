@@ -593,6 +593,59 @@ def test_rewrite_public_keys_drops_a_bare_name_nothing_else_names(tmp_path: Path
     assert _plan(text, f"{NAME}={K1}\n", tmp_path).env_text == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{_HEADER}=`02aa\n{_HEADER}=other`\nOTHER=1\n",
+        f"A=`x\n{_HEADER}=kept`\n{_HEADER}=`02aa\n{_HEADER}=other`\nOTHER=1\n",
+        f"DOTENV_PUBLIC_KEY_CI=02bb\n{_HEADER}=`02aa\nDOTENV_PUBLIC_KEY_CI=other`\n",
+        f"{_HEADER}=`02aa\r\n{_HEADER}=other`\r\nOTHER=1\r\n",
+    ],
+    ids=["the-header-s-own-name", "after-a-line-it-keeps", "another-header-s-name", "crlf"],
+)
+def test_rewrite_public_keys_keeps_a_dropped_line_that_binds_a_header_name(
+    text: str, tmp_path: Path
+):
+    """A line the rewrite drops is compared even when it binds a header's name.
+
+    python-dotenv takes no backtick as a quote, so the second line of a backtick-quoted
+    header value is an assignment of its own to it, here of a header's name. Leaving
+    every binding of a header's name out of the comparison left that line out too, and
+    the rewrite dropped it: python-dotenv loaded the new key where it loaded ``other``.
+    Only each header's own binding, where dotenvx reads the header, is left out now.
+    """
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"A=`x\n{_HEADER}=kept`\n{_HEADER}=02aa\nB=1\n",
+        f"A=`x\r\n{_HEADER}=kept`\r\n{_HEADER}=02aa\r\nB=1\r\n",
+        f"{BOM}A=1\n{_HEADER}=02aa\nB=1\n",
+        f"A=1\n{BOM}{_HEADER}=02aa\nB=1\n",
+        f"A=1\n\n\n  export {_HEADER} = 02aa # note\nB=1\n",
+    ],
+    ids=[
+        "a-line-it-keeps-binds-the-name",
+        "crlf",
+        "a-bom-the-file-starts-with",
+        "a-bom-before-the-header",
+        "blank-lines-export-and-a-comment",
+    ],
+)
+def test_rewrite_public_keys_leaves_out_only_the_header_s_own_binding(text: str):
+    """Each header's own binding is the one python-dotenv reads where dotenvx reads it.
+
+    A line binding the header's name that the rewrite keeps compares equal, and whatever
+    comes before the name (line ends, a BOM, blank lines, ``export``), python-dotenv's
+    binding of the header is found where dotenvx reads the header.
+    """
+    assert rewrite_public_keys(text, PUB1) == text.replace("02aa", f'"{PUB1}"')
+
+
 # --- after dotenvx: the outcome check (#938) -----------------------------------
 
 

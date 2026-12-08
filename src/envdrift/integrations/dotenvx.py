@@ -250,16 +250,23 @@ def _dotenvx_path(path: Path | str, cwd: Path | str | None) -> str:
     if not resolved.is_absolute():
         resolved = Path(cwd or os.curdir).resolve() / resolved
     full = os.path.normpath(resolved)  # as Node's path.resolve does
-    try:
-        full.encode("utf-8")
-    except UnicodeEncodeError:
+    if not _is_utf8(full):
         raise DotenvxError(
-            f"dotenvx cannot open {full}: the path holds a byte that is not UTF-8 (a folder "
-            "named in another encoding, such as Latin-1), and dotenvx reads paths as UTF-8, "
-            "so it would open another file. Rename the folder or file whose name holds it. "
-            "Nothing was changed."
-        ) from None
+            f"dotenvx cannot open {full}: the path holds a byte that is not UTF-8 (a file or "
+            "folder named in another encoding, such as Latin-1), and dotenvx reads paths as "
+            "UTF-8, so it would open another file. Rename the folder or file whose name holds "
+            "it. Nothing was changed."
+        )
     return _dash_safe_path(path)
+
+
+def _is_utf8(path: str) -> bool:
+    """Whether dotenvx, which reads ``path`` as UTF-8, reads it as it is."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _sibling_env_keys_file(env_file: Path, env_keys_file: Path | str | None) -> Path | str:
@@ -291,6 +298,52 @@ def _decrypt_copy_name(env_file: Path) -> str:
     return re.sub(r"[\s\ufeff]+\Z", "", env_file.name) or ".env"
 
 
+def _decrypt_keys_arg(env_file: Path, keys_file: Path | str, cwd: Path | str | None) -> str:
+    """Return the ``-fk`` argument a decrypt of ``env_file`` hands dotenvx, or refuse (#1102).
+
+    A decrypt hands dotenvx a copy of the file in the temp folder, named as the file is
+    (``_decrypt_copy_name``), and the keys file: a path of either that dotenvx would read
+    as another file is refused before it runs. A refusal names a path of the user's, never
+    the copy: the file when its own name holds the byte, else the keys file or temp folder.
+
+    Raises:
+        DotenvxError: If dotenvx would read one of the paths as another file.
+    """
+    if not _is_utf8(_decrypt_copy_name(env_file)):
+        raise DotenvxError(
+            f"dotenvx cannot decrypt {env_file}: its name holds a byte that is not UTF-8 (a "
+            "file named in another encoding, such as Latin-1), and dotenvx reads paths as "
+            "UTF-8, so it would open another file. Rename the file. Nothing was changed."
+        )
+    keys_arg = _dotenvx_path(keys_file, cwd)
+    folder = tempfile.gettempdir()
+    if not _is_utf8(folder):
+        raise DotenvxError(
+            f"dotenvx cannot decrypt {env_file}: the temp folder {folder}, where dotenvx is "
+            "handed a copy of it, holds a byte that is not UTF-8, and dotenvx reads paths as "
+            "UTF-8. Set TMPDIR to a folder whose path is UTF-8. Nothing was changed."
+        )
+    return keys_arg
+
+
+def _decrypt_hands_dotenvx(env_file: Path) -> bool:
+    """Whether a decrypt of ``env_file`` hands dotenvx a ciphertext, and so any path.
+
+    The backend decrypts only a file ``is_file_encrypted`` finds a ciphertext in, and
+    reports nothing to decrypt in any other; the wrapper then hands dotenvx the
+    ``ciphertext_values`` of the file's text, if it has any. A file it cannot read, or not
+    as UTF-8 text, it refuses for that before dotenvx runs: no path of it reaches dotenvx.
+    """
+    from envdrift.core.partial_encryption import is_file_encrypted
+
+    try:
+        return is_file_encrypted(env_file) and bool(
+            ciphertext_values(DotenvxWrapper._decryptable_text(env_file)[1])
+        )
+    except (OSError, DotenvxError):
+        return False
+
+
 def refuse_a_decrypt_dotenvx_cannot_open(
     env_file: Path | str, env_keys_file: Path | str | None = None, cwd: Path | str | None = None
 ) -> None:
@@ -298,11 +351,14 @@ def refuse_a_decrypt_dotenvx_cannot_open(
     dotenvx would read one of its paths as another file (#1102); else do nothing.
 
     For a command that writes something before it decrypts: vault-pull wrote the key it
-    fetched, and the refused decrypt left it on disk. It asks first instead.
+    fetched, and the refused decrypt left it on disk. It asks first instead, what the
+    decrypt asks: whether it hands dotenvx any ciphertext (``_decrypt_hands_dotenvx``), so
+    a file with none is not refused whatever its path, and then whether dotenvx opens the
+    paths it hands it (``_decrypt_keys_arg``).
     """
-    keys_file = _sibling_env_keys_file(Path(env_file), env_keys_file)
-    _dotenvx_path(keys_file, cwd)
-    _dotenvx_path(Path(tempfile.gettempdir()) / _decrypt_copy_name(Path(env_file)), cwd)
+    env_file = Path(env_file)
+    if _decrypt_hands_dotenvx(env_file):
+        _decrypt_keys_arg(env_file, _sibling_env_keys_file(env_file, env_keys_file), cwd)
 
 
 # The status line dotenvx ends a run with: "◇ decrypted <file> (...) via .env.keys"
@@ -1852,7 +1908,7 @@ class DotenvxWrapper:
         # Paths dotenvx opens as these very files: a leading dash is ./-prefixed, or its
         # commander CLI misparses it as flags (#474), and a path it would read as another
         # file is refused (#1102).
-        keys_arg = _dotenvx_path(keys_file, cwd)
+        keys_arg = _decrypt_keys_arg(env_file, keys_file, cwd)
         try:
             with tempfile.TemporaryDirectory(prefix="envdrift-decrypt-") as folder:
                 copy = Path(folder) / _decrypt_copy_name(env_file)

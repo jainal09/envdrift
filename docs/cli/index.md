@@ -112,10 +112,12 @@ dotenvx cannot open such a file at all: it reads its arguments and its working d
 as UTF-8, so the byte becomes another character and dotenvx opens a path that does not
 exist, from inside the folder too. The commands that run dotenvx (`encrypt`, `decrypt`,
 `lock`, `pull`, `pull-partial`, `push`, `vault-pull`, `vault-push`,
-`sync --check-decryption`) refuse a file whose full path holds such a byte before dotenvx
-runs, say so (`the path holds a byte that is not UTF-8`), and change nothing. `vault-pull`
-refuses before it writes the key it fetched, so a refused pull leaves no new key on disk.
-Give the folder a UTF-8 name to encrypt or decrypt the file.
+`sync --check-decryption`) refuse a path that holds such a byte before dotenvx runs, say
+so (`holds a byte that is not UTF-8`, naming the file or folder that holds it), and change
+nothing. A decrypt hands dotenvx no path for a file with no encrypted value, so such a
+file is left as it is, as anywhere else. `vault-pull` refuses before it writes the key it
+fetched, so a refused pull leaves no new key on disk, and it pulls the key for a file with
+nothing to decrypt. Give the folder or file a UTF-8 name to encrypt or decrypt the file.
 
 ## Quick Examples
 

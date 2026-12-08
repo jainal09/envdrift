@@ -223,15 +223,11 @@ def test_pull_partial_refuses_a_secret_file_dotenvx_would_read_as_another(
 def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path, held: bool) -> None:
     """vault-pull decrypts each file it pulls the key for, so it refuses the same way.
 
-    The vault is the KV-v2 stand-in the real ``hvac`` client talks to (as in the key-reuse
-    tests), and holds the file's key. With no keys file there yet, vault-pull wrote the key
-    and only then had the decrypt refuse the path, so a refused pull left the secret on
-    disk; it refuses before it writes anything now. The project is in the folder, as a
-    path given to the command could not leave the byte out of the full path.
+    With no keys file there yet, vault-pull wrote the key and only then had the decrypt
+    refuse the path, so a refused pull left the secret on disk; it refuses before it
+    writes anything now. The project is in the folder, as a path given to the command
+    could not leave the byte out of the full path.
     """
-    pytest.importorskip("hvac")
-    from tests.integration.kv2_standin import TOKEN, KV2StandIn
-
     from envdrift.integrations.dotenvx_keys import assignment_values
 
     svc = folder / "svc"
@@ -243,19 +239,83 @@ def test_vault_pull_decrypt_refuses_such_a_path(folder: Path, tmp_path: Path, he
         keys_file.unlink()
     listing = sorted(path.name for path in svc.iterdir())
     before, keys_before = env_file.read_bytes(), (keys_text.encode() if held else None)
-    no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
 
-    with KV2StandIn() as vault:
-        vault.put("app-key", {"value": f"DOTENV_PRIVATE_KEY_PRODUCTION={key}"})
-        code, output = _envdrift(
-            folder,
-            *("vault-pull", "svc", "app-key", "--env", "production", "-p", "hashicorp"),
-            *("--vault-url", vault.url),
-            env={"VAULT_TOKEN": TOKEN, "NO_PROXY": no_proxy, "no_proxy": no_proxy},
-        )
+    code, output = _vault_pull(folder, key)
 
     assert code == 1, output
     assert _CAUSE in " ".join(output.split())
     assert env_file.read_bytes() == before
     assert (keys_file.read_bytes() if keys_file.exists() else None) == keys_before
     assert sorted(path.name for path in svc.iterdir()) == listing
+
+
+def _vault_pull(folder: Path, key: str) -> tuple[int, str]:
+    """Run ``envdrift vault-pull svc`` in ``folder`` for the production key, ``key``.
+
+    The vault is the KV-v2 stand-in the real ``hvac`` client talks to (as in the key-reuse
+    tests), and holds the key.
+    """
+    pytest.importorskip("hvac")
+    from tests.integration.kv2_standin import TOKEN, KV2StandIn
+
+    no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
+    with KV2StandIn() as vault:
+        vault.put("app-key", {"value": f"DOTENV_PRIVATE_KEY_PRODUCTION={key}"})
+        return _envdrift(
+            folder,
+            *("vault-pull", "svc", "app-key", "--env", "production", "-p", "hashicorp"),
+            *("--vault-url", vault.url),
+            env={"VAULT_TOKEN": TOKEN, "NO_PROXY": no_proxy, "no_proxy": no_proxy},
+        )
+
+
+@needs_dotenvx
+def test_vault_pull_pulls_a_file_with_nothing_to_decrypt_in_such_a_folder(folder: Path) -> None:
+    """The decrypt hands dotenvx no path for a file without ciphertext, so none is refused.
+
+    The check vault-pull now runs before it writes the key refused such a file all the
+    same, though the decrypt reports nothing to decrypt in it, and the pull went on as
+    before (#1102 review). It writes the key, and the file is left as it is.
+    """
+    from tests.helpers import DOTENVX_KEY_PAIRS
+
+    from envdrift.integrations.dotenvx_keys import assignment_values
+
+    svc = folder / "svc"
+    svc.mkdir()
+    env_file = svc / ".env.production"
+    env_file.write_text("APP_NAME=shop\n", encoding="utf-8")
+    key = DOTENVX_KEY_PAIRS[0][0]
+
+    code, output = _vault_pull(folder, key)
+
+    assert code == 0, output
+    assert "written to" in " ".join(output.split())
+    keys_text = (svc / ".env.keys").read_text(encoding="utf-8")
+    assert assignment_values(keys_text, "DOTENV_PRIVATE_KEY_PRODUCTION") == [key]
+    assert env_file.read_text(encoding="utf-8") == "APP_NAME=shop\n"
+
+
+@needs_dotenvx
+def test_decrypt_names_a_file_whose_own_name_dotenvx_cannot_open(tmp_path: Path) -> None:
+    """A decrypt hands dotenvx a temp copy named as the file is. The refusal named the copy
+    and blamed a folder; it names the file, whose name holds the byte (#1102 review)."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    encrypted, keys_file = _encrypted_into(plain, tmp_path, ".env.production")
+    env_file = encrypted.with_name(".env.production" + _FOLDER[-1])
+    try:
+        encrypted.rename(env_file)
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("this file system refuses a file name that is not UTF-8")
+    before, keys_before = env_file.read_bytes(), keys_file.read_bytes()
+
+    code, output = _envdrift(plain, "decrypt", env_file.name)
+
+    flat = " ".join(output.split())
+    assert code == 1, output
+    assert "its name holds a byte that is not UTF-8" in flat
+    assert ".env.production\\udce9" in flat
+    assert "envdrift-decrypt-" not in flat
+    assert env_file.read_bytes() == before
+    assert keys_file.read_bytes() == keys_before

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
@@ -64,37 +65,75 @@ def test_vault_pull_refuses_a_path_dotenvx_cannot_open_before_writing_the_key(
 
 
 class _PullCheckCase(NamedTuple):
-    """A backend, whether the pull decrypts, and whether the check must refuse."""
+    """A backend, the file the pull decrypts, and whether the check must refuse.
+
+    ``text`` is the file's (None: the file is a symlink to itself), at ``env_file`` when the
+    pull names one.
+    """
 
     provider: EncryptionProvider
-    no_decrypt: bool
     refused: bool
+    text: str | None = "SECRET=encrypted:xyz\n"
+    no_decrypt: bool = False
+    env_file: str | None = None
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        _PullCheckCase(EncryptionProvider.DOTENVX, no_decrypt=False, refused=True),
-        _PullCheckCase(EncryptionProvider.SOPS, no_decrypt=False, refused=False),
-        _PullCheckCase(EncryptionProvider.DOTENVX, no_decrypt=True, refused=False),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=True),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=True, env_file="custom.env"),
+        _PullCheckCase(EncryptionProvider.SOPS, refused=False),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=False, no_decrypt=True),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=False, text="APP_NAME=shop\n"),
+        _PullCheckCase(
+            EncryptionProvider.DOTENVX,
+            refused=False,
+            text="SECRET=ENC[AES256_GCM,data:eHl6,iv:aXY=,tag:dGFn,type:str]\n",
+        ),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=False, env_file="../outside.env"),
+        _PullCheckCase(EncryptionProvider.DOTENVX, refused=False, text=None),
     ],
-    ids=["dotenvx", "sops-opens-such-a-path", "no-decrypt-only-writes-the-key"],
+    ids=[
+        "dotenvx",
+        "an-env-file",
+        "sops-opens-such-a-path",
+        "no-decrypt-only-writes-the-key",
+        "nothing-to-decrypt",
+        "no-ciphertext-dotenvx-decrypts",
+        "an-invalid-env-file-is-reported-after",
+        "a-symlink-loop-is-no-file",
+    ],
 )
 @patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
-def test_the_pull_check_refuses_only_a_dotenvx_decrypt(
+def test_the_pull_check_refuses_only_what_the_decrypt_refuses(
     mock_resolve_backend, latin1_folder, case: _PullCheckCase
 ):
-    """Only a decrypt by dotenvx refuses such a path: sops opens it, and --no-decrypt runs none."""
+    """Only a decrypt by dotenvx refuses such a path, and only of a file it hands dotenvx.
+
+    sops opens the path, --no-decrypt runs no decrypt, and the decrypt hands dotenvx no
+    path for a file without a ciphertext it decrypts: it reports nothing to decrypt, so the
+    pull goes on as it did. The check refused every such file (#1102 review).
+    """
     import typer
 
     from envdrift.cli_commands.vault_helpers import VaultConnectionOptions, VaultPullRequest
     from envdrift.cli_commands.vault_keys import _refuse_a_decrypt_dotenvx_cannot_open
 
     mock_resolve_backend.return_value = (DummyEncryptionBackend(), case.provider, None)
-    (latin1_folder / ".env.production").write_text("SECRET=encrypted:xyz", encoding="utf-8")
+    env_file = latin1_folder / (case.env_file or ".env.production")
+    if case.text is None:
+        env_file.symlink_to(env_file)
+    else:
+        env_file.write_text(case.text, encoding="utf-8")
     connection = VaultConnectionOptions(None, "azure", "https://v.vault.azure.net/", None, None)
     request = VaultPullRequest(
-        latin1_folder, "my-secret", "production", connection, case.no_decrypt, None
+        latin1_folder,
+        "my-secret",
+        "production",
+        connection,
+        case.no_decrypt,
+        None if case.env_file is None else Path(case.env_file),
     )
 
     if case.refused:

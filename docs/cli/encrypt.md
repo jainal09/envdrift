@@ -149,8 +149,8 @@ exit code (dotenvx can exit `0` without encrypting):
   and writes that key's public key into the header, exactly as dotenvx itself would.
   A header for another key is corrected while the file holds no encrypted value yet,
   unless correcting it would drop or change a line python-dotenv reads as a variable,
-  other than the header's own, or change a value an expansion such as `${API_KEY:-x}`
-  reads from the header. dotenvx reads a backtick-quoted header value across lines, and
+  other than the header's own (a dropped line that sets a header's name counts too), or
+  change a value an expansion such as `${API_KEY:-x}` reads from the header. dotenvx reads a backtick-quoted header value across lines, and
   python-dotenv takes no backtick as a quote, so the line after it can be a variable the
   app loads (`KEY=` included), even one a later line sets again. A name alone on a line is
   a variable too: python-dotenv reads it as unset, so it hides an earlier value of the
