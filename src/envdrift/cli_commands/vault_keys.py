@@ -3,7 +3,8 @@
 Each refuses rather than guesses. vault-push does not publish one of two
 different values under a key name, or a key the env file is not encrypted
 with (#938, #943). vault-pull does not replace a different local key unless
-``--force`` asks it to, and then only after a backup (#939).
+``--force`` asks it to, and then only after a backup (#939), and writes no key
+for a file whose decrypt would refuse its path (#1102).
 """
 
 from __future__ import annotations
@@ -138,6 +139,42 @@ def _backup_pull_keys(env_keys_path: Path) -> Path:
         raise typer.Exit(code=1) from None
 
 
+def _refuse_a_decrypt_dotenvx_cannot_open(request: VaultPullRequest, env_keys_path: Path) -> None:
+    """Stop before the key is written when the decrypt after it would refuse the file's path.
+
+    dotenvx reads a path as UTF-8, so a decrypt refuses a file whose full path holds a byte
+    that is not UTF-8, before dotenvx runs (#1102). Refused only after the key was written,
+    the pull left the secret on disk. Every other case goes on as before.
+    """
+    from envdrift.encryption import EncryptionProvider
+    from envdrift.env_files import resolve_custom_env_file
+    from envdrift.integrations.dotenvx import DotenvxError, refuse_a_decrypt_dotenvx_cannot_open
+
+    from .vault_helpers import _load_encryption_backend
+
+    if request.no_decrypt:
+        return
+    try:
+        target = (
+            request.folder / f".env.{request.environment}"
+            if request.env_file is None
+            else resolve_custom_env_file(request.folder, request.env_file)
+        )
+    except ValueError:  # an invalid --env-file is reported where it was before
+        return
+    try:
+        if not target.exists():
+            return
+        refuse_a_decrypt_dotenvx_cannot_open(target.resolve(), env_keys_path.resolve())
+    except (OSError, RuntimeError):  # reported by the decrypt, as before
+        return
+    except DotenvxError as e:
+        _, provider, _ = _load_encryption_backend(request.connection.config)
+        if provider == EncryptionProvider.DOTENVX:
+            print_error(f"Failed to decrypt {target}: {e} The key was not written.")
+            raise typer.Exit(code=1) from None
+
+
 def write_pull_key(request: VaultPullRequest, key_name: str, key_value: str) -> Path | None:
     """Install fetched key material without destroying a different local key.
 
@@ -145,11 +182,13 @@ def write_pull_key(request: VaultPullRequest, key_name: str, key_value: str) -> 
     the vault's key, because ``write_key`` rewrites all of them: a matching
     first line must not hide a second, different key (#939). A different key
     is replaced only with ``--force``, after a backup. Returns ``None`` when
-    the key was already there (nothing written).
+    the key was already there (nothing written). Nothing is written either when
+    the decrypt that follows would refuse the file's path (#1102).
     """
     from envdrift.sync.operations import EnvKeysFile
 
     env_keys_path = request.folder / ".env.keys"
+    _refuse_a_decrypt_dotenvx_cannot_open(request, env_keys_path)
     keys = EnvKeysFile(env_keys_path)
     held = _held_pull_values(env_keys_path, key_name)
     if set(held) == {key_value}:

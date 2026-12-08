@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -62,36 +63,41 @@ def test_vault_pull_refuses_a_path_dotenvx_cannot_open_before_writing_the_key(
     assert backend.decrypt_calls == []
 
 
+class _PullCheckCase(NamedTuple):
+    """A backend, whether the pull decrypts, and whether the check must refuse."""
+
+    provider: EncryptionProvider
+    no_decrypt: bool
+    refused: bool
+
+
 @pytest.mark.parametrize(
-    ("provider", "no_decrypt", "refused"),
+    "case",
     [
-        (EncryptionProvider.DOTENVX, False, True),
-        (EncryptionProvider.SOPS, False, False),
-        (EncryptionProvider.DOTENVX, True, False),
+        _PullCheckCase(EncryptionProvider.DOTENVX, no_decrypt=False, refused=True),
+        _PullCheckCase(EncryptionProvider.SOPS, no_decrypt=False, refused=False),
+        _PullCheckCase(EncryptionProvider.DOTENVX, no_decrypt=True, refused=False),
     ],
     ids=["dotenvx", "sops-opens-such-a-path", "no-decrypt-only-writes-the-key"],
 )
 @patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
 def test_the_pull_check_refuses_only_a_dotenvx_decrypt(
-    mock_resolve_backend, latin1_folder, provider, no_decrypt, refused
+    mock_resolve_backend, latin1_folder, case: _PullCheckCase
 ):
     """Only a decrypt by dotenvx refuses such a path: sops opens it, and --no-decrypt runs none."""
     import typer
 
-    from envdrift.cli_commands.vault_helpers import (
-        VaultConnectionOptions,
-        VaultPullRequest,
-        _refuse_a_decrypt_dotenvx_cannot_open,
-    )
+    from envdrift.cli_commands.vault_helpers import VaultConnectionOptions, VaultPullRequest
+    from envdrift.cli_commands.vault_keys import _refuse_a_decrypt_dotenvx_cannot_open
 
-    mock_resolve_backend.return_value = (DummyEncryptionBackend(), provider, None)
+    mock_resolve_backend.return_value = (DummyEncryptionBackend(), case.provider, None)
     (latin1_folder / ".env.production").write_text("SECRET=encrypted:xyz", encoding="utf-8")
     connection = VaultConnectionOptions(None, "azure", "https://v.vault.azure.net/", None, None)
     request = VaultPullRequest(
-        latin1_folder, "my-secret", "production", connection, no_decrypt, None
+        latin1_folder, "my-secret", "production", connection, case.no_decrypt, None
     )
 
-    if refused:
+    if case.refused:
         with pytest.raises(typer.Exit):
             _refuse_a_decrypt_dotenvx_cannot_open(request, latin1_folder / ".env.keys")
     else:

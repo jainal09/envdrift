@@ -754,31 +754,50 @@ def _keeps_what_python_dotenv_loads(text: str, rewritten: str, headers: set[str]
     alone on a line may be left out of both: when no other line binds it and no expansion
     reads it, it changes nothing python-dotenv loads.
     """
-    from collections import Counter
+    before, after = _bindings(text), _bindings(rewritten)
+    read = _expanded_names([*before, *after])
+    if read & headers:
+        return False
+    unused = _unused_bare_names(before, read)
+    return _compared(before, headers, unused) == _compared(after, headers, unused)
 
+
+def _expanded_names(bindings: list[tuple[str, str | None]]) -> set[str]:
+    """The names a ``${...}`` expansion in a value of ``bindings`` reads."""
     from dotenv.variables import Variable, parse_variables
 
-    before, after = _bindings(text), _bindings(rewritten)
-    read = {
+    return {
         atom.name
-        for _, value in (*before, *after)
+        for _, value in bindings
         if value is not None
         for atom in parse_variables(value)
         if isinstance(atom, Variable)
     }
-    if read & headers:
-        return False
-    bound = Counter(name for name, _ in before)
 
-    def kept(bindings: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
-        return [
-            (name, value)
-            for name, value in bindings
-            if name.lstrip("\ufeff") not in headers
-            and not (value is None and bound[name] == 1 and name not in read)
-        ]
 
-    return kept(before) == kept(after)
+def _unused_bare_names(bindings: list[tuple[str, str | None]], read: set[str]) -> set[str]:
+    """The names alone on a line of ``bindings`` that no other line binds and none ``read``.
+
+    python-dotenv reads such a name as unset, but nothing loads or expands it, so dropping
+    its line changes nothing in any environment.
+    """
+    from collections import Counter
+
+    bound = Counter(name for name, _ in bindings)
+    return {
+        name for name, value in bindings if value is None and bound[name] == 1 and name not in read
+    }
+
+
+def _compared(
+    bindings: list[tuple[str, str | None]], headers: set[str], unused: set[str]
+) -> list[tuple[str, str | None]]:
+    """``bindings`` without the ``headers``' own and the ``unused`` names alone on a line."""
+    return [
+        (name, value)
+        for name, value in bindings
+        if name.lstrip("\ufeff") not in headers and not (value is None and name in unused)
+    ]
 
 
 @dataclass(frozen=True)
