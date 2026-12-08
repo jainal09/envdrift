@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.text import Span, Text
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 # CSI escape sequences (colors, styles, cursor control). Go CLIs that log
 # through zerolog's console writer, such as gitleaks and Infisical, emit them
@@ -31,10 +35,6 @@ _QUOTED_COMMAND_RE = re.compile(r"'(?:envdrift|git|dotenvx|sops) [^'\n]+'")
 # quoted part of a word: ``'my dir/.env'``, ``"my dir\.env"``, ``'it'"'"'s.env'``.
 _SHELL_QUOTES = "'\""
 _BEFORE_A_QUOTE = " `='\""
-# A command's first backtick starts a word, and its last one ends a word. A backtick in a
-# path does neither, in the prose of a message (my` dir/.env) or quoted in its command.
-_BEFORE_A_COMMAND = " \t([{\"'"
-_AFTER_A_COMMAND = " \t.,;:!?)]}\"'"
 _SPACES_RE = re.compile(r" +")
 
 # How many lines a finding filter keeps what it read from. A scanner reports the findings on one
@@ -213,16 +213,29 @@ def _command_end(line: str, start: int) -> int | None:
     if line[start] != "`":
         match = _QUOTED_COMMAND_RE.match(line, start)
         return match.end() if match else None
-    starts_word = start == 0 or line[start - 1] in _BEFORE_A_COMMAND
-    if not starts_word or line[start + 1 : start + 2].strip() in ("", "`"):
+    if not _starts_command(line, start):
         return None
     return _closing_backtick(line, start)
+
+
+def _in_a_word(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _starts_command(line: str, index: int) -> bool:
+    """Whether the backtick at ``line[index]`` starts a word, as a command's first one does.
+
+    A backtick in a path is inside a word (my` dir/.env), so it starts no command, while a
+    command can follow a space or punctuation: ``Run:`git add .``.
+    """
+    after = line[index + 1 : index + 2]
+    return (index == 0 or not _in_a_word(line[index - 1])) and after.strip() not in ("", "`")
 
 
 def _ends_command(line: str, index: int) -> bool:
     """Whether the backtick at ``line[index]`` ends a word, as a command's last one does."""
     after = line[index + 1 : index + 2]
-    return not line[index - 1].isspace() and (not after or after in _AFTER_A_COMMAND)
+    return not line[index - 1].isspace() and not (after and _in_a_word(after))
 
 
 def _closing_backtick(line: str, start: int) -> int | None:
@@ -230,18 +243,31 @@ def _closing_backtick(line: str, start: int) -> int | None:
 
     A path that ``path_word`` quotes can hold a backtick, as in
     ``envdrift decrypt 'my` dir/.env'``, and that one does not end the command: the end is the
-    first backtick outside a quoted part of a word (#1101). A quote after a letter is an
-    apostrophe and quotes nothing (`` `can't` ``). When a quote never closes, the command
-    ends at the first backtick that ends a word.
+    first backtick outside a quoted part of a word that ends a word (#1101). When a quote
+    never closes, the command ends at the first backtick that ends a word.
+    """
+    end = _first_end(line, _unquoted_backticks(line, start))
+    if end is None:
+        end = _first_end(line, (i for i in range(start + 1, len(line)) if line[i] == "`"))
+    return None if end is None else end + 1
+
+
+def _first_end(line: str, backticks: Iterable[int]) -> int | None:
+    """The first of ``backticks``, indexes into ``line``, that can end a command, or None."""
+    return next((index for index in backticks if _ends_command(line, index)), None)
+
+
+def _unquoted_backticks(line: str, start: int) -> Iterator[int]:
+    """The index of each backtick after ``line[start]`` outside a quoted part of a word.
+
+    A quote that follows a letter is an apostrophe and quotes nothing (`` `can't` ``).
     """
     quote = ""
     for index in range(start + 1, len(line)):
         char = line[index]
         if quote:
             quote = "" if char == quote else quote
-        elif char == "`" and _ends_command(line, index):
-            return index + 1
+        elif char == "`":
+            yield index
         elif char in _SHELL_QUOTES and line[index - 1] in _BEFORE_A_QUOTE:
             quote = char
-    ends = (i + 1 for i in range(start + 1, len(line)) if line[i] == "`" and _ends_command(line, i))
-    return next(ends, None)

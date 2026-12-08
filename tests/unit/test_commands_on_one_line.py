@@ -361,3 +361,25 @@ def test_validate_points_to_encrypt_check_on_one_line(monkeypatch: pytest.Monkey
 
     lines = out.getvalue().splitlines()
     assert any("'envdrift encrypt --check'" in line for line in lines), out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        lambda partial: partial._print_plaintext_notice(1, 1, []),
+        lambda partial: partial._print_unprotected_warning(1, 0, []),
+    ],
+    ids=["plaintext-notice", "no-protection-warning"],
+)
+def test_the_pull_notice_keeps_envdrift_push_whole_at_19_columns(
+    monkeypatch: pytest.MonkeyPatch, notice
+) -> None:
+    """A box fits its text to its own width: docs/cli/index.md names the width it needs."""
+    from envdrift.cli_commands import partial
+
+    out = io.StringIO()
+    monkeypatch.setattr(partial, "console", Console(file=out, width=19, color_system=None))
+
+    notice(partial)
+
+    assert any("envdrift push" in line for line in out.getvalue().splitlines()), out.getvalue()

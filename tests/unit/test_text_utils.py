@@ -242,3 +242,25 @@ def test_a_lone_backtick_starts_no_command():
     rows = _rows(break_outside_commands(Text("a lone ` here and there"), 8))
 
     assert rows == ["a lone `", "here and", "there"]
+
+
+def test_a_command_right_after_punctuation_is_kept_whole():
+    """A command's first backtick after ``:`` was not taken to open it, so it was broken."""
+    rows = _rows(break_outside_commands(Text("Run:`git add .` now"), 8))
+
+    assert rows == ["Run:`git add .`", "now"]
+
+
+def test_a_command_right_before_punctuation_is_kept_whole():
+    """A command's last backtick before ``—`` was not taken to close it, so it was broken."""
+    rows = _rows(break_outside_commands(Text("Then run `git add .`—or not"), 10))
+
+    assert rows == ["Then run", "`git add .`—or", "not"]
+
+
+def test_a_backtick_that_never_closes_starts_no_command():
+    """With no command in it, the line breaks where Rich breaks it."""
+    line = "run `git add . now"
+    rich_rows = Text(line).wrap(Console(width=8), 8)
+
+    assert _rows(break_outside_commands(Text(line), 8)) == [row.plain.rstrip() for row in rich_rows]
