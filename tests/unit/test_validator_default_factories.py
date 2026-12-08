@@ -12,12 +12,27 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, ValidationError, create_model
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    Field,
+    ValidationError,
+    create_model,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
-from envdrift.core.validator import _UNSET, MODEL_ERROR_KEY, Validator, _placed
+from envdrift.core.validator import (
+    _UNSET,
+    MODEL_ERROR_KEY,
+    Validator,
+    _add_factory_ciphertexts,
+    _nulled,
+    _placed,
+)
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
 _CALLS: list[str] = []
@@ -151,6 +166,11 @@ class _SharedHeadSettings(BaseSettings):
     second: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "b"))
 
 
+class _HighIndexFirstSettings(BaseSettings):
+    later: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 2, "y"))
+    first: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0, "x"))
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "plaintext"),
     [
@@ -158,8 +178,10 @@ class _SharedHeadSettings(BaseSettings):
         (_IndexSettings, '["a", "b"]'),
         (_FirstChoicePathSettings, '{"token": "x"}'),
         (_SharedHeadSettings, '{"a": "1", "b": "2"}'),
+        # Index 2 is placed first; the padding it leaves at index 0 blocked the other path.
+        (_HighIndexFirstSettings, '[{"x": "1"}, null, {"y": "2"}]'),
     ],
-    ids=["path-key", "path-index", "first-choice-path", "two-fields-one-head"],
+    ids=["path-key", "path-index", "first-choice-path", "two-fields-one-head", "high-index-first"],
 )
 def test_an_encrypted_alias_path_value_keeps_the_default_factory_from_running(
     monkeypatch: pytest.MonkeyPatch,
@@ -184,6 +206,133 @@ def test_an_encrypted_alias_path_value_keeps_the_default_factory_from_running(
     result = Validator().validate(env, schema, False)
 
     assert (_CALLS, result.type_errors, result.valid) == ([], {}, True)
+
+
+def _made() -> str:
+    return "made"
+
+
+class _ObjectThenInnerSettings(BaseSettings):
+    whole: dict[str, str] = Field(
+        default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+    inner: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+
+
+class _InnerThenObjectSettings(BaseSettings):
+    inner: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+    whole: dict[str, str] = Field(
+        default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+
+
+class _ScalarThenInnerSettings(BaseSettings):
+    whole: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a"))
+    inner: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+
+
+class _InnerThenScalarSettings(BaseSettings):
+    inner: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+    whole: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a"))
+
+
+class _ScalarThenMadeInnerSettings(BaseSettings):
+    whole: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "a"))
+    inner: str = Field(default_factory=_made, validation_alias=AliasPath("PAYLOAD", "a", "b"))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "valid"),
+    [
+        (_ObjectThenInnerSettings, True),
+        (_InnerThenObjectSettings, True),
+        (_ScalarThenInnerSettings, False),
+        (_InnerThenScalarSettings, False),
+        (_ScalarThenMadeInnerSettings, True),
+    ],
+    ids=[
+        "object-declared-first",
+        "object-declared-last",
+        "scalar-declared-first",
+        "scalar-declared-last",
+        "scalar-and-a-factory-that-makes",
+    ],
+)
+def test_overlapping_alias_paths_are_judged_as_the_app_judges_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings], valid: bool
+) -> None:
+    """``whole`` reads ``PAYLOAD.a`` and ``inner`` reads ``PAYLOAD.a.b``, both encrypted.
+
+    The app loads the file when some decrypted ``PAYLOAD`` works: an object at ``a`` when
+    ``whole`` can hold one, or a scalar at ``a`` when ``inner``'s factory, which then runs,
+    does not raise. The verdict hung on the order the fields were declared in: placed first,
+    ``whole``'s ciphertext stopped ``inner``'s path, whose factory ran (#1098 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    decrypted = tmp_path / ".env.decrypted"
+    app_loads = []
+    for plaintext in ('{"a": {"b": "x"}}', '{"a": "x"}'):
+        decrypted.write_text(f"PAYLOAD={plaintext}\n", encoding="utf-8")
+        try:
+            settings_cls(_env_file=decrypted)
+            app_loads.append(True)
+        except (ValidationError, RuntimeError):
+            app_loads.append(False)
+    assert any(app_loads) is valid
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    result = Validator().validate(env, schema, False)
+
+    assert result.valid is valid, result.type_errors
+
+
+def test_a_padded_list_takes_every_index_in_either_order() -> None:
+    """Padding is not a value: the index placed second fills the slot the first one padded.
+
+    Index 2, placed first, padded index 0 with a JSON null, which then counted as a value
+    there, so the field reading index 0 kept the null instead of its ciphertext (#1098
+    review).
+    """
+
+    class Settings(BaseSettings):
+        later: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 2))
+        first: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", 0))
+
+    schema = SchemaLoader().extract_metadata(Settings)
+    values: dict[str, Any] = {}
+
+    _add_factory_ciphertexts(
+        schema, values, {"later": ("PAYLOAD", "C2"), "first": ("PAYLOAD", "C0")}, set()
+    )
+
+    assert values == {"PAYLOAD": ["C0", None, "C2"]}
+
+
+class _StandInUnderAPathHeadSettings(BaseSettings):
+    raw: str = Field(validation_alias="PAYLOAD")
+    token: str = Field(default_factory=_no_source, validation_alias=AliasPath("PAYLOAD", "token"))
+
+    @model_validator(mode="after")
+    def checked(self):  # a check of the model's own, so ``raw`` gets a stand-in
+        return self
+
+
+def test_a_stand_in_under_a_path_head_is_kept_as_it_is() -> None:
+    """A stand-in under the head of a factory field's ``AliasPath`` stays where it is.
+
+    Placing the ciphertext along the path read the stand-in's type with ``isinstance``, which
+    reads its ``__class__``, and that raises: validate crashed with ``_EncryptedValueReadError``
+    (#1098 review). The stand-in is no container the path goes into, so it is kept, and the
+    field the path reads fails as such an encrypted field does when no stand-in reaches it.
+    """
+    schema = SchemaLoader().extract_metadata(_StandInUnderAPathHeadSettings)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    result = Validator().validate(env, schema, False)
+
+    assert result.valid is False
+    assert "cannot stand in for it" in result.type_errors["token"]
 
 
 def _eighty() -> Any:
@@ -249,6 +398,7 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
         (["a", "b"], (-1,), ["a", "b"]),
         (["a"], (-3,), ["C", None, "a"]),
         ("plain", ("token",), "plain"),
+        ({"a": "1"}, (0,), {"a": "1"}),
         (_UNSET, ("x", 0, "y"), {"x": [{"y": "C"}]}),
     ],
     ids=[
@@ -262,14 +412,19 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
         "index-from-the-end-kept",
         "index-from-the-end-padded",
         "into-a-plain-value",
+        "index-into-a-mapping",
         "mixed-path",
     ],
 )
 def test_a_ciphertext_goes_where_an_alias_path_reads(
     existing: object, tail: tuple[object, ...], placed: object
 ) -> None:
-    """``_placed`` makes the containers on the path and keeps every value already there."""
+    """``_placed`` makes the containers on the path and keeps every value already there.
+
+    Its padding stays ``_UNSET`` until ``_nulled`` makes it JSON nulls, once every placement
+    is in, as ``_add_factory_ciphertexts`` does.
+    """
     before = repr(existing)
 
-    assert _placed(existing, tail, "C") == placed
+    assert _nulled(_placed(existing, tail, "C")) == placed
     assert repr(existing) == before  # copied, not changed: another input may hold it too

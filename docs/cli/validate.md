@@ -199,7 +199,10 @@ Type validation mirrors what the real app does at startup:
   never runs: the app reads the decrypted value instead, so the ciphertext (or, for a
   nested one, the container it sits in) takes the factory's place in the build, at the end
   of the `AliasPath` for one, unjudged. The factory of a field the file leaves unset still
-  runs.
+  runs. So does that of a field whose `AliasPath` goes on past the spot another field's
+  path reads as a plain scalar (`str`, `int`, ...): the app's decrypted JSON must hold a
+  scalar there, so the longer path misses in the app too. A field that can hold an object
+  there reads the one the longer path needs.
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
