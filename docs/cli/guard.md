@@ -655,7 +655,8 @@ where `GIT_INDEX_FILE` is the index git is about to commit. guard runs every
 scanner without `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`
 and the other variables git lists as local to a repository
 (`git rev-parse --local-env-vars`), such as the `GIT_OBJECT_DIRECTORY` that a
-`git push` hook gets; it keeps your `git -c` configuration. So does the git it
+`git push` hook gets, or the `GIT_INTERNAL_SUPER_PREFIX` that git before 2.40 lists
+and then refuses in most commands; it keeps your `git -c` configuration. So does the git it
 runs to find a scanned path's repository. A scan from a hook reads the
 repository each scanned path is in, and leaves the index git is committing
 alone. `--staged` still reads the staged files from the index the hook was

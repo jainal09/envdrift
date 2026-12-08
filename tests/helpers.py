@@ -173,6 +173,17 @@ def native_path(posix: str) -> str:
     return str(Path(posix))
 
 
+def write_hook(path: Path, script: str) -> None:
+    """Write the git hook ``script`` to ``path`` as it is, and make it executable.
+
+    ``write_text`` turns each ``\\n`` into CRLF on Windows, where sh then runs
+    ``exec envdrift push\\r``; ``newline=""`` keeps LF line ends on every OS, as envdrift's own
+    hook writer does.
+    """
+    path.write_text(script, encoding="utf-8", newline="")
+    path.chmod(0o755)
+
+
 def run_printed(
     command: str, cwd: Path, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
