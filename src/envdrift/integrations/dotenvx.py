@@ -749,16 +749,10 @@ def get_venv_bin_dir(create: bool = True) -> Path:
         # Windows user scripts: %APPDATA%\Python\Scripts
         appdata = os.environ.get("APPDATA")
         if appdata:
-            user_scripts = Path(appdata) / "Python" / "Scripts"
-            if create:
-                user_scripts.mkdir(parents=True, exist_ok=True)
-            return user_scripts
+            return _user_bin_dir(Path(appdata) / "Python" / "Scripts", create)
     else:
         # Linux/macOS: ~/.local/bin (standard user bin directory)
-        user_bin = Path.home() / ".local" / "bin"
-        if create:
-            user_bin.mkdir(parents=True, exist_ok=True)
-        return user_bin
+        return _user_bin_dir(Path.home() / ".local" / "bin", create)
 
     # Only reachable on Windows when APPDATA is not set
     raise RuntimeError(
@@ -766,6 +760,13 @@ def get_venv_bin_dir(create: bool = True) -> Path:
         "On Windows, ensure the APPDATA environment variable is set, "
         "or activate a virtual environment with: python -m venv .venv"
     )
+
+
+def _user_bin_dir(path: Path, create: bool) -> Path:
+    """``path``, the user bin directory, created first only when ``create`` asks for it."""
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def get_dotenvx_path() -> Path:
