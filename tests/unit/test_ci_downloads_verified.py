@@ -4,6 +4,8 @@ envdrift's own installers verify every download for users (#490). CI ran unverif
 
 - the Integration Tests job piped ``https://dotenvx.sh`` into ``sh``, and fetched sops with a
   bare ``curl``. It now installs both with envdrift's own installers, as it does trufflehog.
+- the same job piped gitleaks, Trivy and Infisical from ``curl`` into ``tar``, and fetched
+  Talisman with a bare ``curl`` (#931). It installs them with envdrift's own installers too.
 - ``.github/scripts/install_test_binaries.py``, which the cross-platform workflow runs on Linux,
   macOS and Windows, checked nothing. It is standalone by design, so it checks each download
   itself, before anything reaches its bin directory.
@@ -60,13 +62,17 @@ def test_the_integration_job_installs_dotenvx_and_sops_with_verifying_installers
     assert "curl" not in run, run
 
 
-@pytest.mark.xfail(strict=False, reason="the scanner downloads are not verified yet (see #931)")
-def test_the_integration_job_verifies_each_scanner_it_downloads() -> None:
+@pytest.mark.parametrize(
+    "installer", ["GitleaksInstaller", "TalismanInstaller", "TrivyInstaller", "InfisicalInstaller"]
+)
+def test_the_integration_job_verifies_each_scanner_it_downloads(installer: str) -> None:
+    """The step piped each download from ``curl`` into ``tar``, unchecked (#931)."""
     run = _steps("integration-tests.yml")[
         "Install secret scanners (gitleaks, talisman, trivy, infisical)"
     ]
 
-    assert "curl" not in run or "sha256sum -c" in run, run
+    assert installer in run
+    assert "curl" not in run, run
 
 
 class TestCrossPlatformScript:
