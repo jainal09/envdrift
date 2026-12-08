@@ -118,7 +118,7 @@ fails (exit 1, no success banner) rather than report a false success:
   hooks get the index git keeps, or name the file in the commit:
   `git commit -- <file> <your paths>`. For a symlinked secret file, `<file>` is the file the
   link leads to. These commands run in the repository whose commit is in progress, where that
-  file is: a file in another repository, a submodule's say, is checked in that repository's
+  file is: a file in another repository, such as a submodule, is checked in that repository's
   own index, which no commit holds, so it never gets this error. A file that is in HEAD is
   always in the hook's index, and `push` passes when no index marks it.
   Outside a commit's hook too, `push` exits 1 when git could not lift the mark and still has
