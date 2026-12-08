@@ -338,17 +338,21 @@ class SkipWorktreeKeptError(PartialEncryptionError):
     def unverified(cls, path: Path, index: Path) -> SkipWorktreeKeptError:
         """Create the error for ``path``, which ``index``, the hook's, does not list.
 
-        git keeps an index of the user's own for the commit, which the hook cannot read.
+        git builds that index of ``git commit <path>`` from HEAD and the paths the commit
+        names, and does not tell the hook which index it keeps (``_kept_mark_error``).
         """
-        word = path_word(path)
+        # The file the write lands in (a symlink's target), named from the top of the work
+        # tree, where git runs the hook and the user names paths to `git commit`.
+        word = path_word(_shown(_written_file(path)))
         return cls(
             f"{path} is encrypted, but envdrift cannot check that git will see its new "
             f"ciphertext: the index of the commit in progress ({index.name}) has no entry for "
-            "the file, and git keeps an index that this hook cannot read, the one GIT_INDEX_FILE "
-            "names for the commit, which may mark it skip-worktree. With that GIT_INDEX_FILE, "
-            "run `envdrift push` outside the commit, which lifts the mark there, then name the "
-            f"file in the commit too (`git commit -- {word} <your paths>`): the hook's index "
-            "then has its entry." + expansion_note(word)
+            "the file, which git has never committed and the commit does not name, and this "
+            "hook cannot read the index git keeps, which may mark it skip-worktree. Outside "
+            "the commit, with its GIT_INDEX_FILE if it set one, run `envdrift push`, then "
+            f"`git add {word}`, and run `git commit` with no paths, whose hooks get the index "
+            f"git keeps, or name the file in the commit: `git commit -- {word} <your paths>`."
+            + expansion_note(word)
         )
 
     @classmethod
@@ -1050,8 +1054,6 @@ def _commit_index(env: dict[str, str] | None) -> _CommitIndex | None:
     identify. ``.git/index`` was read in its place, and a mark only that one had was called
     applied; a ``.git/index.lock`` next to the hook's index does not tell either, since
     another git, or one that crashed, can leave one there during a commit of another index.
-    Its absence does tell: git does not commit ``.git/index`` without holding that lock
-    (``_kept_mark_error``).
     """
     value = (os.environ if env is None else env).get("GIT_INDEX_FILE")
     if not value:
@@ -1177,17 +1179,13 @@ def _kept_mark_error(path: Path) -> SkipWorktreeKeptError | None:
     mark, and ``git status`` and ``git add`` go on skipping the file. That index is
     ``kept``, or, for ``git commit <path>``, which does not tell its hooks which index it
     keeps, the hook's own index: git builds it from the index it keeps, marks included, and
-    ``_lift_mark`` leaves such a mark there. But git builds it from HEAD, so it has no entry
-    for a file that is staged and was never committed. Then the index git keeps is asked.
-    git refuses to start a commit of ``.git/index`` while ``.git/index.lock`` exists, and holds
-    that lock through the hooks, with the index it will keep in it. So with no ``index.lock``
-    next to the hook's index, git keeps an index of the user's own (GIT_INDEX_FILE), locked
-    under a name the hook cannot learn, and the mark is reported as unverified, even for a
-    file no index marks. With one there, both it and ``.git/index`` are asked. One case is
-    left: a commit with a GIT_INDEX_FILE of its own while a stale ``.git/index.lock``, or
-    another git's, is there; then the index git keeps is not the one asked. An index git
-    cannot read counts as marked. None when no commit is in progress, or the index git
-    keeps has no mark.
+    ``_lift_mark`` leaves such a mark there. But git builds it from HEAD and the paths the
+    commit names, so it has no entry for a file git has never committed that the commit does
+    not name. The index git keeps, which may mark that file, is then out of the hook's reach:
+    the hook is not told which it is, and a ``.git/index.lock`` next to the hook's index may
+    be a stale one, or another git's. So such a file is reported as unverified, even when no
+    index marks it. An index git cannot read counts as marked. None when no commit is in
+    progress, or the index git keeps has no mark.
     """
     target = _written_file(path)
     try:
@@ -1199,11 +1197,7 @@ def _kept_mark_error(path: Path) -> SkipWorktreeKeptError | None:
         return None
     tag = _index_tag(commit.kept or commit.index, folder, target, env)
     if commit.kept is None and tag == b"":
-        git_dir = commit.index.parent
-        if not (git_dir / "index.lock").is_file():
-            return SkipWorktreeKeptError.unverified(path, commit.index)
-        tags = [_index_tag(git_dir / name, folder, target, env) for name in ("index.lock", "index")]
-        tag = None if None in tags else (b"S" if b"S" in tags else b"")
+        return SkipWorktreeKeptError.unverified(path, commit.index)
     if tag in (None, b"S"):
         return SkipWorktreeKeptError.for_file(path, commit.index)
     return None

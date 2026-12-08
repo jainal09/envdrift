@@ -169,6 +169,24 @@ def _in_a_partial_commits_hook(
     monkeypatch.chdir(repo)  # git runs a hook at the top of the work tree
 
 
+def _named_in_the_commit(repo: Path, monkeypatch: pytest.MonkeyPatch, relative: str) -> None:
+    """Run as a hook of ``git commit -- <relative> ...`` runs, the file staged outside first.
+
+    The commit before ended: git dropped its locks. git builds the new hook's index from
+    HEAD and the paths the commit names, and holds ``.git/index.lock`` again.
+    """
+    git_dir = repo / ".git"
+    monkeypatch.delenv("GIT_INDEX_FILE")  # outside the commit
+    (git_dir / "index.lock").unlink()
+    _git(repo, "add", "--", relative)
+    hook_index = git_dir / "next-index-4242.lock"
+    hook = {**_outside_the_hook(), "GIT_INDEX_FILE": str(hook_index)}
+    _git(repo, "read-tree", "HEAD", env=hook)
+    _git(repo, "add", "--", relative, env=hook)
+    shutil.copyfile(git_dir / "index", git_dir / "index.lock")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(hook_index))
+
+
 def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -181,37 +199,40 @@ def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
     repo = _repo_staging_a_secret(tmp_path, index=None, marked=True)
     _in_a_partial_commits_hook(repo, monkeypatch)
 
-    with pytest.raises(SkipWorktreeKeptError, match=r"\(next-index-4242\.lock\), which git may"):
+    with pytest.raises(SkipWorktreeKeptError, match=r"\(next-index-4242\.lock\) has no entry"):
         push_partial_encryption(_environment(repo / "config"))
 
     assert _flag(repo, "config/.env.secret") == "S"
 
 
-def test_push_in_a_partial_commits_hook_passes_for_a_staged_file_with_no_mark(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("staged", [True, False], ids=["staged-with-no-mark", "untracked"])
+def test_push_in_a_partial_commits_hook_cannot_check_a_file_until_the_commit_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged: bool
 ) -> None:
-    """Staged but not committed, and not marked: nothing hides the file, and push passes."""
-    repo = _repo_staging_a_secret(tmp_path, index=None, marked=False)
+    """A secret file git has never committed, staged with no mark, or untracked, in a commit
+    of ``.git/index`` that does not name it.
+
+    The hook's index has no entry for it, and git does not tell the hook which index it
+    keeps: a stale ``.git/index.lock`` looks the same as its own. So push cannot check the
+    mark, even where there is none, and stops. Named in the commit, the file is in the
+    hook's index, and push passes.
+    """
+    if staged:
+        repo = _repo_staging_a_secret(tmp_path, index=None, marked=False)
+        folder = repo / "config"
+    else:
+        repo = _repo_tracking_a_secret(tmp_path)
+        folder = repo / "new"
+        folder.mkdir()
+        (folder / ".env.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    environment = _environment(folder)
     _in_a_partial_commits_hook(repo, monkeypatch)
 
-    push_partial_encryption(_environment(repo / "config"))
+    with pytest.raises(SkipWorktreeKeptError, match="envdrift cannot check"):
+        push_partial_encryption(environment)
 
-    assert _flag(repo, "config/.env.secret") == "H"
-
-
-def test_push_in_a_partial_commits_hook_passes_for_an_untracked_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No index lists the file: there is no mark to lift, and push passes."""
-    repo = _repo_tracking_a_secret(tmp_path)
-    untracked = repo / "new" / ".env.secret"
-    untracked.parent.mkdir()
-    untracked.write_text(_ENCRYPTED, encoding="utf-8")
-    _in_a_partial_commits_hook(repo, monkeypatch)
-
-    push_partial_encryption(_environment(repo / "new"))
-
-    assert _git(repo, "ls-files", "--", "new/.env.secret").strip() == ""
+    _named_in_the_commit(repo, monkeypatch, f"{folder.name}/.env.secret")
+    push_partial_encryption(environment)
 
 
 def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
@@ -235,17 +256,34 @@ def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
     assert _flag(repo, "config/.env.secret", index=staging) == "S"
 
 
-def test_push_in_a_partial_commits_hook_fails_on_an_index_lock_git_cannot_read(
+def test_push_names_the_file_a_symlinked_secret_writes_in_its_way_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """In a commit of ``.git/index``, the index git keeps is the ``.git/index.lock`` it
-    holds. When git cannot read it, envdrift cannot tell that it has no mark."""
-    repo = _repo_staging_a_secret(tmp_path, index=None, marked=False)
-    _in_a_partial_commits_hook(repo, monkeypatch)
-    (repo / ".git" / "index.lock").write_bytes(b"not an index")
+    """The secret file is a symlink to ``shared/real.secret``, which git has never committed.
 
-    with pytest.raises(SkipWorktreeKeptError, match=r"\(next-index-4242\.lock\), which git may"):
-        push_partial_encryption(_environment(repo / "config"))
+    The way out named the link, and ``git commit -- <link>`` commits the link, or fails,
+    never the ciphertext. It names the file the link leads to, from the top of the work tree,
+    where git runs the hook, and that is a file ``git add`` stages.
+    """
+    repo = _repo_tracking_a_secret(tmp_path)
+    (repo / "shared").mkdir()
+    (repo / "shared" / "real.secret").write_text(_ENCRYPTED, encoding="utf-8")
+    (repo / "linked").mkdir()
+    (repo / "linked" / ".env.secret").symlink_to(Path("..") / "shared" / "real.secret")
+    staging = tmp_path / "staging"  # a commit of an index of the user's own
+    _git(repo, "read-tree", "HEAD", env={**_outside_the_hook(), "GIT_INDEX_FILE": str(staging)})
+    _in_a_partial_commits_hook(repo, monkeypatch, kept=staging)
+
+    with pytest.raises(SkipWorktreeKeptError) as raised:
+        push_partial_encryption(_environment(repo / "linked"))
+
+    message = str(raised.value)
+    assert "`git add shared/real.secret`" in message, message
+    assert "`git commit -- shared/real.secret <your paths>`" in message, message
+    assert "linked/.env.secret <your paths>" not in message, message
+    monkeypatch.delenv("GIT_INDEX_FILE")
+    _git(repo, "add", "--", "shared/real.secret")
+    assert _git(repo, "ls-files", "--", "shared/real.secret").strip() == "shared/real.secret"
 
 
 def test_push_names_a_mark_in_an_index_git_cannot_read(

@@ -281,17 +281,12 @@ def test_push_in_a_plain_commits_hook_lifts_the_mark(
     assert f" M {secret}" in _git(git_repo, env, "status", "--porcelain").stdout
 
 
-def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
-    git_repo: Path, integration_env: dict[str, str]
-) -> None:
-    """The secret file is staged but was never committed, and ``.git/index`` marks it.
+def _commit_all_but_the_secret(git_repo: Path, env: dict[str, str]) -> None:
+    """Commit the config, the clear file and ``a.txt``, but not the secret file.
 
-    git builds the hook's index of ``git commit <path>`` from HEAD, so that index has no
-    entry for the file, and push took the missing entry for a missing mark. The lift failed
-    there, push said "Push complete!", the commit went through, and ``.git/index`` went on
-    hiding the new ciphertext behind the staged, older one.
+    push encrypts the secret file first. Then the pre-commit hook runs ``envdrift push``,
+    and ``a.txt`` has a change to commit.
     """
-    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
     (git_repo / "config").mkdir()
     (git_repo / "config" / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
     (git_repo / "envdrift.toml").write_text(_COMBINE_CONFIG, encoding="utf-8")
@@ -302,91 +297,141 @@ def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
     clear = "config/.env.production.clear"
     _git(git_repo, env, "add", "envdrift.toml", ".gitignore", "a.txt", clear)
     _git(git_repo, env, "commit", "-q", "-m", "no secret yet")
+    write_hook(git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift push\n")
+    (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+
+
+def _stage_and_mark_the_secret(git_repo: Path, env: dict[str, str]) -> None:
+    """Stage the secret file in the index ``env`` names, and mark it, as pull-partial does.
+
+    The file then gets a new value, in plaintext.
+    """
     _git(git_repo, env, "add", _SECRET)  # staged, never committed
     pull = _run(["envdrift", "pull-partial"], git_repo, env)
     assert pull.returncode == 0, pull.stdout + pull.stderr
     assert _flag(git_repo, env, _SECRET) == "S"
     with (git_repo / _SECRET).open("a", encoding="utf-8") as handle:
         handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
-    write_hook(git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift push\n")
-    (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
+
+
+def _commit_a_txt_is_stopped(git_repo: Path, env: dict[str, str]) -> str:
+    """``git commit -m x -- a.txt``, with ``env``: its hook's push stops it, as it cannot check
+    the index git keeps. Returns the output."""
     head = _git(git_repo, env, "rev-parse", "HEAD").stdout
-
     commit = _run(
-        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "a.txt"], git_repo, env
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "--", "a.txt"], git_repo, env
     )
-
-    out = _out(commit)
-    assert commit.returncode != 0, out
-    assert "Push complete" not in out, out
-    assert _git(git_repo, env, "rev-parse", "HEAD").stdout == head, "the commit went through"
-    _assert_names_the_kept_mark(out, _SECRET, "next-index-")
-    assert _flag(git_repo, env, _SECRET) == "S"
-
-
-def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
-    git_repo: Path, integration_env: dict[str, str], tmp_path_factory: pytest.TempPathFactory
-) -> None:
-    """``GIT_INDEX_FILE=<own> git commit -m x -- a.txt``, where that index stages the secret
-    file, never committed, and marks it skip-worktree.
-
-    git gives the hook next-index-<pid>.lock, which has no entry for the file, and holds
-    ``<own>.lock``, which the hook cannot see. push asked ``.git/index``, which does not list
-    the file, said "Push complete!", and the commit went through while ``<own>`` kept the mark.
-    It now says it cannot check the index git keeps, and stops the commit.
-    """
-    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
-    (git_repo / "config").mkdir()
-    (git_repo / "config" / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
-    (git_repo / "envdrift.toml").write_text(_COMBINE_CONFIG, encoding="utf-8")
-    (git_repo / _SECRET).write_text(f"JWT_SECRET={_JWT_VALUE}\n", encoding="utf-8")
-    push = _run(["envdrift", "push"], git_repo, env)
-    assert push.returncode == 0, push.stdout + push.stderr
-    (git_repo / "a.txt").write_text("a\n", encoding="utf-8")
-    clear = "config/.env.production.clear"
-    _git(git_repo, env, "add", "envdrift.toml", ".gitignore", "a.txt", clear)
-    _git(git_repo, env, "commit", "-q", "-m", "no secret yet")
-    own = {**env, "GIT_INDEX_FILE": str(tmp_path_factory.mktemp("index") / "staging")}
-    _git(git_repo, own, "read-tree", "HEAD")
-    _git(git_repo, own, "add", _SECRET)  # staged in that index only, never committed
-    # pull-partial with the same GIT_INDEX_FILE marks the file in that index.
-    pull = _run(["envdrift", "pull-partial"], git_repo, own)
-    assert pull.returncode == 0, pull.stdout + pull.stderr
-    assert _flag(git_repo, own, _SECRET) == "S"
-    with (git_repo / _SECRET).open("a", encoding="utf-8") as handle:
-        handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
-    write_hook(git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift push\n")
-    (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
-    head = _git(git_repo, env, "rev-parse", "HEAD").stdout
-
-    commit = _run(
-        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "x", "--", "a.txt"], git_repo, own
-    )
-
     out = _out(commit)
     assert commit.returncode != 0, out
     assert "Push complete" not in out, out
     assert _git(git_repo, env, "rev-parse", "HEAD").stdout == head, "the commit went through"
     assert f"{native_path(_SECRET)} is encrypted, but envdrift cannot check" in out, out
     assert "(next-index-" in out, out
-    assert f"git commit -- {native_path(_SECRET)} <your paths>" in out, out
-    assert _flag(git_repo, own, _SECRET) == "S"
+    return out
 
-    # The way out the error gives: with that GIT_INDEX_FILE, push outside the commit, then
-    # name the file in the commit too. The commit then takes its new ciphertext.
+
+def _assert_head_holds_the_new_ciphertext(git_repo: Path, env: dict[str, str]) -> None:
+    committed = _git(git_repo, env, "show", f"HEAD:{_SECRET}").stdout
+    assert committed == (git_repo / _SECRET).read_text(encoding="utf-8")
+    assert "NEW_SECRET=" in committed
+    assert _NEW_VALUE not in committed
+
+
+def test_push_in_a_partial_commits_hook_names_a_staged_files_mark(
+    git_repo: Path, integration_env: dict[str, str]
+) -> None:
+    """The secret file is staged but was never committed, and ``.git/index`` marks it.
+
+    git builds the hook's index of ``git commit <path>`` from HEAD and the paths named, so
+    that index has no entry for the file. push took the missing entry for a missing mark, and
+    the commit went through while ``.git/index`` went on hiding the new ciphertext behind the
+    staged, older one. Now push stops the commit. The first way out the error gives then
+    works: push outside the commit, stage the file, and commit with no paths, whose hook gets
+    the index git keeps.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    _commit_all_but_the_secret(git_repo, env)
+    _stage_and_mark_the_secret(git_repo, env)
+
+    out = _commit_a_txt_is_stopped(git_repo, env)
+
+    assert f"`git add {native_path(_SECRET)}`, and run `git commit` with no paths" in out, out
+    assert _flag(git_repo, env, _SECRET) == "S"
+    pushed = _run(["envdrift", "push"], git_repo, env)
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    _git(git_repo, env, "add", _SECRET, "a.txt")
+    commit = _run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "y"], git_repo, env)
+    assert commit.returncode == 0, _out(commit)
+    _assert_head_holds_the_new_ciphertext(git_repo, env)
+
+
+def test_push_in_a_partial_commits_hook_cannot_check_an_untracked_file(
+    git_repo: Path, integration_env: dict[str, str]
+) -> None:
+    """An untracked secret file: the hook's index has no entry for it, and nor may the index
+    git keeps. The hook cannot read that one, so push stops the commit. The second way out
+    then works: push outside the commit, stage the file, and name it in the commit."""
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    _commit_all_but_the_secret(git_repo, env)
+    with (git_repo / _SECRET).open("a", encoding="utf-8") as handle:
+        handle.write(f"NEW_SECRET={_NEW_VALUE}\n")
+
+    out = _commit_a_txt_is_stopped(git_repo, env)
+
+    assert f"`git commit -- {native_path(_SECRET)} <your paths>`" in out, out
+    pushed = _run(["envdrift", "push"], git_repo, env)
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    _git(git_repo, env, "add", _SECRET)
+    commit = _run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "y", "--", _SECRET, "a.txt"],
+        git_repo,
+        env,
+    )
+    assert commit.returncode == 0, _out(commit)
+    _assert_head_holds_the_new_ciphertext(git_repo, env)
+
+
+@pytest.mark.parametrize("stale_lock", [False, True], ids=["no-lock", "stale-index-lock"])
+def test_push_in_a_partial_commits_hook_cannot_check_an_index_of_the_users_own(
+    git_repo: Path,
+    integration_env: dict[str, str],
+    tmp_path_factory: pytest.TempPathFactory,
+    stale_lock: bool,
+) -> None:
+    """``GIT_INDEX_FILE=<own> git commit -m x -- a.txt``, where that index stages the secret
+    file, never committed, and marks it skip-worktree.
+
+    git gives the hook next-index-<pid>.lock, which has no entry for the file, and holds
+    ``<own>.lock``, which the hook cannot see. push asked ``.git/index``, which does not list
+    the file, and the commit went through while ``<own>`` kept the mark. A stale
+    ``.git/index.lock`` (``stale-index-lock``) is no sign of the index git keeps either, and
+    with one there push asked it and passed. Now push stops the commit, and the second way
+    out the error gives works with that GIT_INDEX_FILE.
+    """
+    env = {**integration_env, "COLUMNS": "1000"}  # no path in a message is folded
+    _commit_all_but_the_secret(git_repo, env)
+    own = {**env, "GIT_INDEX_FILE": str(tmp_path_factory.mktemp("index") / "staging")}
+    _git(git_repo, own, "read-tree", "HEAD")
+    _stage_and_mark_the_secret(git_repo, own)
+    lock = git_repo / ".git" / "index.lock"
+    if stale_lock:  # left by a git that crashed, say: a copy of .git/index
+        shutil.copyfile(git_repo / ".git" / "index", lock)
+
+    _commit_a_txt_is_stopped(git_repo, own)
+
+    assert _flag(git_repo, own, _SECRET) == "S"
+    lock.unlink(missing_ok=True)
     pushed = _run(["envdrift", "push"], git_repo, own)
     assert pushed.returncode == 0, pushed.stdout + pushed.stderr
     assert _flag(git_repo, own, _SECRET) == "H"
+    _git(git_repo, own, "add", _SECRET)
     commit = _run(
         ["git", "-c", "commit.gpgsign=false", "commit", "-m", "y", "--", _SECRET, "a.txt"],
         git_repo,
         own,
     )
     assert commit.returncode == 0, _out(commit)
-    committed = _git(git_repo, env, "show", f"HEAD:{_SECRET}").stdout
-    assert committed == (git_repo / _SECRET).read_text(encoding="utf-8")
-    assert "NEW_SECRET=" in committed
-    assert _NEW_VALUE not in committed
+    _assert_head_holds_the_new_ciphertext(git_repo, env)
 
 
 def test_push_in_a_partial_commits_hook_with_no_mark_to_lift_passes(
