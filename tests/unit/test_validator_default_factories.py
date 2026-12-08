@@ -26,7 +26,7 @@ from pydantic import (
     create_model,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
@@ -34,12 +34,11 @@ from envdrift.core.validator import (
     _UNSET,
     MODEL_ERROR_KEY,
     Validator,
-    _container_kind,
+    _container_kinds,
     _factory_inputs,
     _factory_placements,
     _kept_over,
     _layouts,
-    _without_none,
 )
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
@@ -327,7 +326,7 @@ def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, payload: str) -
     decrypted.write_text(f"PAYLOAD={payload}\n", encoding="utf-8")
     try:
         settings_cls(_env_file=decrypted)
-    except (ValidationError, RuntimeError):
+    except Exception:  # any startup failure: the app does not load the file
         return False
     return True
 
@@ -533,18 +532,21 @@ class _Point:
 
 
 @pytest.mark.parametrize(
-    ("annotation", "kind"),
+    ("annotation", "kinds"),
     [
-        (list[str], "list"),
-        (tuple[str, ...], "list"),
-        (frozenset[str], "list"),
-        (dict[str, int], "mapping"),
-        (_Pair, "mapping"),
-        (_Point, "mapping"),
-        (list[str] | None, "list"),
-        (Annotated[dict[str, str], "meta"] | None, "mapping"),
-        (list[str] | dict[str, str], "object"),
-        (RootModel[list[str]], "object"),
+        (list[str], {"list"}),
+        (tuple[str, ...], {"list"}),
+        (frozenset[str], {"list"}),
+        (dict[str, int], {"mapping"}),
+        (_Pair, {"mapping"}),
+        (_Point, {"mapping"}),
+        (list[str] | None, {"list"}),
+        (Annotated[dict[str, str], "meta"] | None, {"mapping"}),
+        (list[str] | dict[str, str], {"list", "mapping"}),
+        (str | list[str], {"scalar", "list"}),
+        (RootModel[list[str]], {"list"}),
+        (RootModel[dict[str, int] | None], {"mapping"}),
+        (set[str], {"list"}),
     ],
     ids=[
         "list",
@@ -555,13 +557,16 @@ class _Point:
         "dataclass",
         "optional",
         "optional-annotated",
-        "a-union",
+        "a-union-of-containers",
+        "a-union-with-a-scalar",
         "a-root-model",
+        "an-optional-root-model",
+        "a-set",
     ],
 )
-def test_the_container_a_field_reads_where_its_path_ends(annotation: Any, kind: str) -> None:
-    """The JSON the app reads for a field that holds an object: a mapping, a list, or either."""
-    assert _container_kind(_without_none(annotation)) == kind
+def test_the_json_a_field_reads_where_its_path_ends(annotation: Any, kinds: set[str]) -> None:
+    """The kinds of JSON the app reads for a type: one per union member, a root model's root's."""
+    assert _container_kinds(annotation) == kinds
 
 
 def _no_tokens() -> list[str]:
@@ -718,27 +723,31 @@ def test_validate_default_decides_whether_a_factorys_value_is_checked(
     assert result.valid is valid, result.type_errors
 
 
+# Shapes a field reads where its path ends: a scalar, a list, a mapping.
+_S, _L, _M = (frozenset({kind}) for kind in ("scalar", "list", "mapping"))
+
+
 @pytest.mark.parametrize(
     ("placements", "laid_out"),
     [
-        ([((), "C", "scalar")], "C"),
-        ([((), "C", "list")], []),
-        ([((), "C", "mapping")], {}),
-        ([((), "C", "object")], "C"),
-        ([(("token",), "C", "scalar")], {"token": "C"}),
-        ([((1,), "C", "scalar")], [None, "C"]),
-        ([((0,), "A", "scalar"), ((-1,), "B", "scalar")], ["A", "B"]),
-        ([((-2,), "B", "scalar"), ((1,), "A", "scalar")], [None, "A", "B", None]),
-        ([(("a",), "A", "scalar"), (("a", "b"), "B", "scalar")], {"a": "A"}),
-        ([(("a",), "A", "mapping"), (("a", "b"), "B", "scalar")], {"a": {"b": "B"}}),
-        ([(("a",), "A", "scalar"), ((0,), "B", "scalar")], {"a": "A"}),
-        ([(("a",), "A", "scalar"), ((0,), "B", "scalar"), ((1,), "C", "scalar")], ["B", "C"]),
+        ([((), "C", _S)], "C"),
+        ([((), "C", _L)], []),
+        ([((), "C", _M)], {}),
+        ([((), "C", _L | _M)], {}),
+        ([(("token",), "C", _S)], {"token": "C"}),
+        ([((1,), "C", _S)], [None, "C"]),
+        ([((0,), "A", _S), ((-1,), "B", _S)], ["A", "B"]),
+        ([((-2,), "B", _S), ((1,), "A", _S)], [None, "A", "B", None]),
+        ([(("a",), "A", _S), (("a", "b"), "B", _S)], {"a": "A"}),
+        ([(("a",), "A", _M), (("a", "b"), "B", _S)], {"a": {"b": "B"}}),
+        ([(("a",), "A", _S), ((0,), "B", _S)], {"a": "A"}),
+        ([(("a",), "A", _S), ((0,), "B", _S), ((1,), "C", _S)], ["B", "C"]),
     ],
     ids=[
         "direct",
         "a-list-read-whole",
         "a-mapping-read-whole",
-        "an-object-of-another-kind",
+        "a-union-of-containers",
         "key",
         "index",
         "index-from-each-end",
@@ -872,6 +881,7 @@ _READS: list[tuple[tuple[Any, ...], Any]] = [
     (("a",), str),
     (("a",), list[str]),
     (("a",), dict[str, str]),
+    (("a",), dict[str, int] | list[str]),
     (("a", "b"), str),
     (("a", 0), str),
     (("k",), str),
@@ -881,7 +891,12 @@ _READS: list[tuple[tuple[Any, ...], Any]] = [
 ]
 
 # A factory that makes a value of each type: the other kind raises (``_raise_error``).
-_MAKES: dict[Any, Any] = {str: _made, list[str]: list, dict[str, str]: dict}
+_MAKES: dict[Any, Any] = {
+    str: _made,
+    list[str]: list,
+    dict[str, str]: dict,
+    dict[str, int] | list[str]: dict,
+}
 
 _ABSENT = object()
 
@@ -925,7 +940,7 @@ def _payloads(tails: list[tuple[Any, ...]], top: bool = False) -> Iterator[Any]:
     """
     if not top:
         yield _ABSENT
-    yield "x"
+    yield "5"  # a scalar every type here takes: a str, and an int from text
     yield from _mapping_payloads(tails)
     yield from _list_payloads(tails)
 
@@ -969,7 +984,7 @@ def _lists_of(length: int, tails: list[tuple[Any, ...]]) -> Iterator[list[Any]]:
 def _item_payloads(tails: list[tuple[Any, ...]]) -> list[Any]:
     """Each small value a list item the paths ``tails`` reach holds; a scalar where none does."""
     if not tails:
-        return ["x"]
+        return ["5"]
     return [value for value in _payloads(tails) if value is not _ABSENT]
 
 
@@ -986,12 +1001,18 @@ def _some_payload_loads(model: type[BaseModel], tails: list[tuple[Any, ...]]) ->
     It gets the JSON as the app's dotenv source hands it over, decoded.
     """
     for payload in _payloads(tails, top=True):
-        try:
-            model.model_validate({"PAYLOAD": payload})
-        except (ValidationError, RuntimeError):
-            continue
-        return True
+        if _model_loads(model, payload):
+            return True
     return False
+
+
+def _model_loads(model: type[BaseModel], payload: Any) -> bool:
+    """Whether pydantic loads ``model`` with ``PAYLOAD`` decoded to ``payload``."""
+    try:
+        model.model_validate({"PAYLOAD": payload})
+    except Exception:  # any failure: the model does not load this payload
+        return False
+    return True
 
 
 def test_validate_passes_exactly_when_some_small_payload_loads() -> None:
@@ -1019,25 +1040,42 @@ class _UnionAboveALongerPathSettings(BaseSettings):
     k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "u", "k"))
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="a union read whole fails on a member the layout does not fit (see #1187)",
+class _ListsAboveALongerPathSettings(BaseSettings):
+    u: list[str] | tuple[str, ...] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "u")
+    )
+    k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "u", "k"))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "tails", "valid"),
+    [
+        (_UnionAboveALongerPathSettings, [("u",), ("u", "k")], True),
+        (_ListsAboveALongerPathSettings, [("u",), ("u", "k")], False),
+    ],
+    ids=["a-member-takes-the-mapping", "no-member-takes-it"],
 )
 def test_a_union_read_whole_above_a_longer_path_passes_when_a_member_fits(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    tails: list[tuple[Any, ...]],
+    valid: bool,
 ) -> None:
-    """``u`` reads ``PAYLOAD.u`` as ``dict[str, int] | list[str]``; ``k`` reads ``PAYLOAD.u.k``.
+    """``u`` reads ``PAYLOAD.u`` whole as a union; ``k`` reads ``PAYLOAD.u.k``.
 
-    The app loads the decrypted ``{"u": {"k": "5"}}``. The ``list[str]`` member's error on the
-    mapping laid out for ``k`` fails the layout, although the ``dict[str, int]`` member fails
-    only on the ciphertext, which says nothing of the plaintext.
+    With ``dict[str, int] | list[str]``, the app loads the decrypted ``{"u": {"k": "5"}}``.
+    The ``list[str]`` member's error on the mapping laid out for ``k`` failed the layout,
+    although the ``dict[str, int]`` member fails only on the ciphertext, which says nothing
+    of the plaintext (#1187). When no member takes a mapping, the file still fails.
     """
     _without_env(monkeypatch, "PAYLOAD")
-    assert _app_loads(_UnionAboveALongerPathSettings, tmp_path, '{"u": {"k": "5"}}')
+    assert _some_payload_loads(settings_cls, tails) is valid
+    assert _app_loads(settings_cls, tmp_path, '{"u": {"k": "5"}}') is valid
 
-    result = _encrypted_payload_result(_UnionAboveALongerPathSettings)
+    result = _encrypted_payload_result(settings_cls)
 
-    assert (result.type_errors, result.valid) == ({}, True)
+    assert result.valid is valid, result.type_errors
 
 
 class _TwoTypesOneSpotSettings(BaseSettings):
@@ -1064,3 +1102,144 @@ def test_two_fields_no_one_value_serves_fail_the_file(
     result = _encrypted_payload_result(_TwoTypesOneSpotSettings)
 
     assert result.valid is False
+
+
+class _MappingAboveARootListSettings(BaseSettings):
+    whole: dict[str, str] = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+    items: RootModel[list[str]] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+
+
+class _ListsAboveARootListSettings(BaseSettings):
+    whole: dict[str, list[str]] = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+    items: RootModel[list[str]] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "valid"),
+    [(_MappingAboveARootListSettings, False), (_ListsAboveARootListSettings, True)],
+    ids=["a-str-mapping-above-it", "a-list-mapping-above-it"],
+)
+def test_a_root_model_reads_what_its_root_reads(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], valid: bool
+) -> None:
+    """``items: RootModel[list[str]]`` reads a list at ``PAYLOAD.a``, under a mapping read whole.
+
+    A ``RootModel`` counted as an object of another kind, so ``a`` held the ciphertext,
+    which passed as the ``str`` a ``dict[str, str]`` read whole wants, while no plaintext
+    serves both fields (#1160 review). It reads what its ``root`` reads, a list.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _some_payload_loads(settings_cls, [(), ("a",)]) is valid
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is valid, result.type_errors
+
+
+class _UndecodedPathSettings(BaseSettings):
+    t: Annotated[list[str], NoDecode] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+
+
+class _UndecodedModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(enable_decoding=False)
+    t: list[str] = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))
+
+
+class _UndecodedThenDecodedSettings(BaseSettings):
+    t: Annotated[list[str], NoDecode] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k"))
+
+
+class _DecodedThenUndecodedSettings(BaseSettings):
+    k: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k"))
+    t: Annotated[list[str], NoDecode] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "valid"),
+    [
+        (_UndecodedPathSettings, False),
+        (_UndecodedModelSettings, False),
+        (_UndecodedThenDecodedSettings, True),
+        (_DecodedThenUndecodedSettings, False),
+    ],
+    ids=["no-decode", "decoding-off", "a-decoded-field-last", "an-undecoded-field-last"],
+)
+def test_a_key_the_app_does_not_decode_holds_its_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings], valid: bool
+) -> None:
+    """The app decodes ``PAYLOAD`` as the last field declared to read it says (#1160 review).
+
+    pydantic-settings keeps the value prepared for that field. Under ``NoDecode`` or
+    ``enable_decoding=False`` it stays text, every ``AliasPath`` into it misses, and the
+    factories run, so the app loads no file. validate laid out a mapping for ``t`` and passed.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(settings_cls, tmp_path, '{"t": ["a"], "k": "x"}') is valid
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is valid, result.type_errors
+
+
+_BUILDS: list[str] = []
+
+
+def _counted() -> str:
+    """A factory that counts each build of the model that runs it."""
+    _BUILDS.append("built")
+    return "made"
+
+
+def _made_once() -> str:
+    """A factory that runs only once, as a factory that takes a one-time token does."""
+    _BUILDS.append("built")
+    if len(_BUILDS) > 1:
+        raise RuntimeError("made twice")
+    return "made"
+
+
+class _CountedBesideAPathSettings(BaseSettings):
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+    other: str = Field(default_factory=_counted)
+
+
+class _MadeOnceBesideAPathSettings(BaseSettings):
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+    other: str = Field(default_factory=_made_once)
+
+
+@pytest.mark.parametrize(
+    "settings_cls",
+    [_CountedBesideAPathSettings, _MadeOnceBesideAPathSettings],
+    ids=["counted", "made-once"],
+)
+def test_the_model_is_built_once_when_the_likeliest_layout_loads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: type[BaseSettings]
+) -> None:
+    """``PAYLOAD.token`` can be laid out two ways, and the likeliest loads: one build.
+
+    The trial that found it loads built the model, and so did the build after it, so
+    ``other``'s factory ran twice where the app runs it once, and one that runs only once
+    failed a file the app loads (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD", "OTHER")
+    _BUILDS.clear()
+    assert _app_loads(settings_cls, tmp_path, '{"token": "x"}')
+    schema = SchemaLoader().extract_metadata(settings_cls)
+    env = EnvParser().parse_string(f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+    _BUILDS.clear()
+
+    result = Validator().validate(env, schema, False)
+
+    assert (_BUILDS, result.type_errors, result.valid) == (["built"], {}, True)

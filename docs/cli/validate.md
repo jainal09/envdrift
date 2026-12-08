@@ -204,12 +204,14 @@ Type validation mirrors what the real app does at startup:
   of the `AliasPath` for one, unjudged. The factory of a field the file leaves unset still
   runs. All the `AliasPath`s that read one encrypted variable are laid out together, as
   one JSON value the decrypted one can be, whatever order the fields are declared in.
-  Indices counted from the start and from the end get slots of their own. A field that
-  reads a container (a `list`, a `dict`, a model) where its path ends gets an empty one of
-  its kind there, not the ciphertext, so a container read whole above it sees what it
-  reads. Where no JSON value suits every path, the layout is one the decrypted JSON can be,
-  and the paths it leaves out miss, so their factories run, as they do in the app with that
-  JSON. The likeliest layout comes first:
+  Indices counted from the start and from the end get slots of their own. Where the fields
+  whose paths end at one spot all take only containers (a `list`, a `dict`, a model, a
+  `RootModel` of one, or a union of them), the spot holds an empty container of a kind
+  every one of them takes, not the ciphertext, so a container read whole above it sees what
+  they read. Where any of them takes a scalar, or they take no one kind, the spot holds the
+  ciphertext. Where no JSON value suits every path, the layout is one the decrypted JSON can
+  be, and the paths it leaves out miss, so their factories run, as they do in the app with
+  that JSON. The likeliest layout comes first:
   - a field that reads a plain scalar (`str`, `int`, ...) keeps its spot, and a longer path
     through that spot misses; a field that can hold an object there reads the one the
     longer path needs;
@@ -224,10 +226,21 @@ Type validation mirrors what the real app does at startup:
   `PAYLOAD[1]` that make values, a mapping holds `k`. An error against a shape a layout
   made up is not dropped with the field's other errors: a `list[str]` read whole at a spot
   laid out as a mapping for a longer path, a model that forbids a key laid out for another
-  path, or one that needs a key a layout left out. When no shape loads, the file fails with
-  the likeliest layout's errors, and such an error says no shape `validate` tried serves
-  every field that reads the value. Past 64 shapes, none of which loads, the file fails, as
-  `validate` cannot judge it.
+  path, or one that needs a key a layout left out. A union read whole there passes when one
+  of its members takes that kind of container: `dict[str, int] | list[str]` takes the
+  mapping laid out for a longer path. When no shape loads, the file fails with the likeliest
+  layout's errors, and such an error says no shape `validate` tried serves every field that
+  reads the value. Past 64 shapes, none of which loads, the file fails, as `validate`
+  cannot judge it. The model is built once for each shape tried, and the build that
+  decides is the one the result comes from, so a model whose own code keeps state across
+  builds (a `default_factory` that counts, or one that works only once) sees one build when
+  the likeliest layout loads, and more only when an encrypted value's shape is ambiguous.
+  The app decodes such a variable as the last field declared to read it does: under
+  `NoDecode`, or `enable_decoding=False` without `ForceDecode`, that field keeps the
+  decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
+  `validate` too. When two fields read one encrypted value with types no one value
+  satisfies, `validate` does not yet catch it
+  ([#1188](https://github.com/jainal09/envdrift/issues/1188)).
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
