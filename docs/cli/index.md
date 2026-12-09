@@ -116,8 +116,10 @@ exist, from inside the folder too. The commands that run dotenvx (`encrypt`, `de
 say so (`holds a byte that is not UTF-8`, naming the file or folder that holds it): the
 encrypt or decrypt they refuse leaves its file as it was. A decrypt hands dotenvx no path
 for a file with no encrypted value, so such a file is left as it is, as anywhere else.
-`pull` syncs the keys first, so it can write a missing `.env.keys` (its step 1 reports the
-key it created) before it refuses the decrypt. `vault-pull` refuses before it writes the
+`pull` and `lock --sync-keys` sync the keys first, so they can write a missing `.env.keys`
+(step 1 reports each key it created) before they refuse the decrypt or the encrypt. `sync`
+writes the keys too, then checks a copy in the temp folder, so `--check-decryption` refuses
+only a temp folder whose path holds such a byte. `vault-pull` refuses before it writes the
 key it fetched, so a refused `vault-pull` leaves no new key on disk, and it pulls the key
 for a file with nothing to decrypt. Give the folder or file a UTF-8 name to encrypt or
 decrypt the file.
