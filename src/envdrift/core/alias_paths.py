@@ -159,11 +159,17 @@ def _on_path(
 
 
 def _path_finds(value: Any, path: tuple[Any, ...]) -> bool:
-    """Whether pydantic finds a value at ``path`` in ``value``: by key, or by index into a list."""
+    """Whether pydantic finds a value at ``path`` in ``value``: by key, or by index into a list.
+
+    Types are read with ``type()``: a value may be an encrypted stand-in, which ends a path
+    that stops at it, and which ``isinstance`` reads and raises on (#1171 review).
+    """
     for key in path:
-        by_key = isinstance(value, Mapping) and key in value
+        by_key = issubclass(type(value), Mapping) and key in value
         by_index = (
-            isinstance(key, int) and isinstance(value, list) and -len(value) <= key < len(value)
+            isinstance(key, int)
+            and issubclass(type(value), list)
+            and -len(value) <= key < len(value)
         )
         if not (by_key or by_index):
             return False

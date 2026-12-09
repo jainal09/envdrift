@@ -2586,6 +2586,15 @@ class _LenientChoiceOrPathSettings(BaseSettings):
     db: _LenientChoiceOrPathDb
 
 
+class _OuterDb(BaseModel):
+    outer: _LenientChoiceOrPathDb
+
+
+class _OuterChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OuterDb
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -2611,6 +2620,18 @@ class _LenientChoiceOrPathSettings(BaseSettings):
             "5433",
             True,
         ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ['DB__OUTER={{"conn": "null"}}', "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            False,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ['DB={{"outer": {{"conn": "null"}}}}', "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
     ],
     ids=[
         "text-parent-blocks-the-write",
@@ -2618,6 +2639,8 @@ class _LenientChoiceOrPathSettings(BaseSettings):
         "mapping-parent-takes-the-write",
         "json-key-in-another-case",
         "json-value-under-the-variables",
+        "json-a-variable-holds-blocks-the-write",
+        "field-json-under-the-variables-below-a-model",
     ],
 )
 def test_an_encrypted_child_counts_only_where_the_source_writes_it(
@@ -2707,6 +2730,81 @@ def test_a_union_member_s_tag_follows_the_alias_path_the_model_read(
     )
 
     assert result.valid is app_loads, result.type_errors
+
+
+class _OverlappingPathsWithMetaSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    u: a | b = Field(
+        validation_alias=AliasChoices(
+            AliasPath("PAYLOAD", "port"), AliasPath("PAYLOAD", "port", "a")
+        )
+    )
+    label: str = Field(default_factory=_raise_error, validation_alias=AliasPath("META", "label"))
+
+
+def test_each_layout_s_union_errors_are_judged_with_its_own_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The layout search for ``META`` judged a candidate before the model's input was known.
+
+    ``_member_at`` then took the longest choice along ``PAYLOAD.port.a.x``, dropped ``x`` as
+    member ``a``'s tag, and the encrypted ``PAYLOAD__PORT__A`` excused the error, so the search
+    took a candidate the final judgment rejects (#1171 review). Each candidate is now judged
+    with the input it was built from, as the final judgment is.
+    """
+    from envdrift.core import validator as validator_module
+
+    verdicts: list[bool] = []
+    loads = validator_module._LayoutTrial.loads
+
+    def recorded(self: Any, outcome: Any) -> bool:
+        verdicts.append(loads(self, outcome))
+        return verdicts[-1]
+
+    monkeypatch.setattr(validator_module._LayoutTrial, "loads", recorded)
+    _without_env(monkeypatch, "PAYLOAD", "META")
+    payload = 'PAYLOAD={"port": {"x": "bad"}}\n'
+    plain = payload + 'PAYLOAD__PORT__A={"x": 1}\nMETA={"label": "l"}\n'
+    assert not _app_loads(_OverlappingPathsWithMetaSettings, tmp_path, plain)
+    secret = _dotenvx_ciphertext(8)
+
+    result = _validate(
+        _OverlappingPathsWithMetaSettings,
+        payload + f"PAYLOAD__PORT__A={secret}\nMETA={secret}\n",
+    )
+
+    assert result.valid is False
+    assert verdicts, "no layout was tried"
+    assert not any(verdicts), verdicts
+
+
+class _SwappedPayloadSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    payload: str = Field(validation_alias="PAYLOAD")
+    port: int = Field(0, validation_alias=AliasPath("PAYLOAD", "port"))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _swap(cls, data: Any) -> Any:
+        return {**data, "PAYLOAD": {"port": "bad"}}
+
+
+def test_an_encrypted_stand_in_in_the_model_s_input_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A stand-in for the encrypted ``PAYLOAD`` sat in the model's input (#1171 review).
+
+    Looking for the alias choice the model read, ``_member_at`` read its type with
+    ``isinstance``, which raised ``_EncryptedValueReadError`` out of validate: the file got no
+    result, and later files were not checked. A stand-in now ends a path that stops at it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert not _app_loads(_SwappedPayloadSettings, tmp_path, 'PAYLOAD={"port": 5}\n')
+
+    result = _validate(_SwappedPayloadSettings, f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert result.type_errors, result
 
 
 class _OtherChoiceDb(BaseModel):

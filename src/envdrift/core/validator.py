@@ -964,7 +964,7 @@ class _NestedConstraintState:
     path_fields: set[str] = field(default_factory=set)
     # The model's input in the build the constraint pass judges: which of a field's alias
     # choices the model read it by (``_member_at``).
-    model_input: dict[str, Any] = field(default_factory=dict)
+    model_input: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _partition_nested_vars(
@@ -2605,9 +2605,10 @@ class _LayoutTrial:
         """
         try:
             with _guard_stand_in_type(self.guarded):
-                return _BuildOutcome(built=_build_model(self.model, _fresh_input(values)))
+                built = _build_model(self.model, _fresh_input(values))
+                return _BuildOutcome(built=built, given=values)
         except Exception as exc:
-            return _BuildOutcome(error=exc)
+            return _BuildOutcome(error=exc, given=values)
 
     def loads(self, outcome: _BuildOutcome) -> bool:
         """Whether a build that gave ``outcome`` loaded the model but for errors validate drops.
@@ -2622,7 +2623,12 @@ class _LayoutTrial:
             return False
         judged = ValidationResult(valid=False, missing_required=set(self.missing_required))
         _record_constraint_errors(
-            self.schema, outcome.error, judged, self.left_out, self.stand_ins, self.nested_state
+            self.schema,
+            outcome.error,
+            judged,
+            self.left_out,
+            self.stand_ins,
+            replace(self.nested_state, model_input=outcome.given),
         )
         return not judged.type_errors
 
@@ -2633,6 +2639,7 @@ class _BuildOutcome:
 
     built: Any = None
     error: Exception | None = None
+    given: Mapping[str, Any] = field(default_factory=dict)  # the input it was built from
 
     def result(self) -> Any:
         """The model built, or what the build raised, raised again."""
@@ -4525,7 +4532,7 @@ def _write_reaches(
     """
     cursor = given
     for depth, step in enumerate(rel_path[:-1], start=1):
-        if not isinstance(cursor, Mapping):
+        if not issubclass(type(cursor), Mapping):
             return True
         cursor = cursor.get(step, _NOT_THERE)
         if _blocks_the_write(cursor, rel_path[:depth], written):
@@ -4536,8 +4543,16 @@ def _write_reaches(
 def _blocks_the_write(
     value: Any, path: tuple[str, ...], written: Collection[tuple[str, ...]]
 ) -> bool:
-    """Whether a nested variable put ``value``, no mapping, at ``path`` above another's key."""
-    return value is not _NOT_THERE and path in written and not isinstance(value, Mapping)
+    """Whether a nested variable put ``value``, no mapping, at ``path`` above another's key.
+
+    It may be the variable's own value or one inside the JSON it holds: ``DB__OUTER={"conn":
+    "null"}`` leaves the text ``null`` at ``outer.conn``, so an encrypted
+    ``DB__OUTER__CONN__PORT`` is never written (#1171 review). Types are read with ``type()``,
+    as a value may be an encrypted stand-in.
+    """
+    from_a_variable = any(path[:depth] in written for depth in range(1, len(path) + 1))
+    is_mapping = issubclass(type(value), Mapping)
+    return value is not _NOT_THERE and from_a_variable and not is_mapping
 
 
 # What ``_write_reaches`` finds where the input has no key.
