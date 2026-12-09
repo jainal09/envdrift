@@ -32,7 +32,6 @@ from envdrift.encryption.base import (
 )
 from envdrift.output.rich import (
     console,
-    print_command,
     print_encryption_report,
     print_error,
     print_success,
@@ -360,13 +359,12 @@ def _report_not_installed(encryption_backend) -> None:
     the user only "X is not installed" plus instructions recommending
     ``auto_install`` (which just failed) hides the actionable cause.
     """
+    from envdrift.cli_commands.encryption_helpers import print_install_guidance
+
     install_error = getattr(encryption_backend, "install_error", None)
     if isinstance(install_error, str) and install_error:
         print_error(f"{encryption_backend.name} auto-install failed: {install_error}")
-    print_error(f"{encryption_backend.name} is not installed")
-    # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
-    # are never broken at the terminal's width (#1101).
-    print_command(console, "{}", encryption_backend.install_instructions())
+    print_install_guidance(encryption_backend, console)
 
 
 @dataclass(frozen=True)

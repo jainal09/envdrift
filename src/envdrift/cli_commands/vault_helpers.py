@@ -16,13 +16,7 @@ from envdrift.cli_commands.sync_config_helpers import (
     resolve_provider_vault_url,
 )
 from envdrift.env_files import EnvFileDetection, resolve_custom_env_file, resolve_mapping_env_file
-from envdrift.output.rich import (
-    console,
-    print_command,
-    print_error,
-    print_success,
-    print_warning,
-)
+from envdrift.output.rich import console, print_error, print_success, print_warning
 from envdrift.utils.text import styled_text
 
 from .sync_config_helpers import require_profile_mappings
@@ -271,10 +265,9 @@ def _load_encryption_backend(
 def _require_installed_backend(backend: EncryptionBackend) -> None:
     """Fail with install guidance when an encryption backend is unavailable."""
     if not backend.is_installed():
-        print_error(f"{backend.name} is not installed")
-        # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
-        # are never broken at the terminal's width (#1101).
-        print_command(console, "{}", backend.install_instructions())
+        from envdrift.cli_commands.encryption_helpers import print_install_guidance
+
+        print_install_guidance(backend, console)
         raise typer.Exit(code=1)
 
 

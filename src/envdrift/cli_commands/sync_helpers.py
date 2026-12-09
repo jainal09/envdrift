@@ -15,7 +15,6 @@ from rich.text import Text
 from envdrift.env_files import resolve_mapping_env_file
 from envdrift.output.rich import (
     console,
-    print_command,
     print_error,
     print_message,
     print_success,
@@ -301,10 +300,7 @@ def _load_encryption_runtime(config_file: Path | None) -> _EncryptionRuntime:
     try:
         backend, provider, config = encryption_helpers.resolve_encryption_backend(config_file)
         if not backend.is_installed():
-            print_error(f"{backend.name} is not installed")
-            # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
-            # are never broken at the terminal's width (#1101).
-            print_command(console, "{}", backend.install_instructions())
+            encryption_helpers.print_install_guidance(backend, console)
             raise typer.Exit(code=1)
     except (ConfigNotFoundError, ConfigLoadError) as exc:
         print_error(str(exc))
