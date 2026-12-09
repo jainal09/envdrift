@@ -391,12 +391,14 @@ def test_a_factory_whose_field_the_file_supplies_needs_no_stand_in(
 
 
 def _app_env(service: Path) -> dict[str, str]:
-    """The app's environment: the service dir on its import path, ``ED1160_TOKEN`` unset.
+    """The app's environment: the service dir first on its import path, ``ED1160_TOKEN`` unset.
 
-    ``python -c`` adds the working directory to the path only without ``PYTHONSAFEPATH``.
+    ``python -c`` adds the working directory to the path only without ``PYTHONSAFEPATH``. An
+    inherited ``PYTHONPATH`` follows the service dir: pydantic itself may come from it.
     """
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("ED1160_TOKEN", "PYTHONPATH")}
-    return env | {"PYTHONPATH": str(service)}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "ED1160_TOKEN"}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(service), env.get("PYTHONPATH")]))
+    return env
 
 
 _SIBLING_SETTINGS = """\
