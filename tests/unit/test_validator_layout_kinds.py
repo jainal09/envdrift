@@ -6,22 +6,30 @@ and so whether the app loads the file.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 import pytest
 from pydantic import (
     AliasChoices,
     AliasPath,
+    BaseModel,
+    ConfigDict,
     Field,
+    Json,
     RootModel,
+    create_model,
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from typing_extensions import TypedDict
 
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import (
+    _UNSAID,
     Validator,
     _container_kinds,
 )
@@ -40,6 +48,14 @@ class _Point:
     x: int
 
 
+class _OneText(NamedTuple):
+    a: str
+
+
+class _TextDict(TypedDict):
+    k: str
+
+
 @pytest.mark.parametrize(
     ("annotation", "kinds"),
     [
@@ -49,14 +65,22 @@ class _Point:
         (dict[str, int], {"mapping"}),
         (_Pair, {"mapping"}),
         (_Point, {"mapping"}),
-        (list[str] | None, {"list"}),
-        (Annotated[dict[str, str], "meta"] | None, {"mapping"}),
+        (list[str] | None, {"list", "null"}),
+        (Annotated[dict[str, str], "meta"] | None, {"mapping", "null"}),
         (list[str] | dict[str, str], {"list", "mapping"}),
         (str | list[str], {"scalar", "list"}),
         (RootModel[list[str]], {"list"}),
-        (RootModel[dict[str, int] | None], {"mapping"}),
+        (RootModel[dict[str, int] | None], {"mapping", "null"}),
         (set[str], {"list"}),
-        (tuple[str, int], {"list", ("items", 2)}),
+        (tuple[str, int], {"list"}),
+        (str, {"scalar"}),
+        (Annotated[str | None, "meta"], {"scalar", "null"}),
+        (int | (str | None), {"scalar", "null"}),
+        (Literal["on", None], {"scalar", "null"}),
+        (None, {"null"}),
+        (Any, {"scalar", "mapping", "list", "null"}),
+        (Json[list[int]], {"scalar"}),
+        (_OneText, {"list", "mapping"}),
     ],
     ids=[
         "list",
@@ -73,11 +97,65 @@ class _Point:
         "an-optional-root-model",
         "a-set",
         "a-fixed-tuple",
+        "text",
+        "annotated-optional-text",
+        "a-nested-union",
+        "a-literal-with-none",
+        "none",
+        "any",
+        "json-text",
+        "a-named-tuple",
     ],
 )
 def test_the_json_a_field_reads_where_its_path_ends(annotation: Any, kinds: set[str]) -> None:
-    """The kinds of JSON the app reads for a type: one per union member, a root model's root's."""
-    assert _container_kinds(annotation) == kinds
+    """The kinds of JSON the app reads for a type: one per union member, a root model's root's.
+
+    Null for ``None`` and every type that takes it, and every kind for ``Any``: a ``str |
+    None`` and a ``list[str] | None`` share null, which they did not as a scalar and a list
+    (#1160 review). pydantic reads a ``NamedTuple`` from a list or a mapping.
+    """
+    assert {kind for kind in _container_kinds(annotation) if isinstance(kind, str)} == kinds
+
+
+@pytest.mark.parametrize(
+    ("annotation", "items"),
+    [
+        (list[str], {("each", frozenset({"scalar"}))}),
+        (list[str | None], {("each", frozenset({"scalar", "null"}))}),
+        (tuple[str, ...], {("each", frozenset({"scalar"}))}),
+        (list, {("each", frozenset({"scalar", "mapping", "list", "null"}))}),
+        (tuple[None], {("items", 1), ("at", 0, frozenset({"null"}))}),
+        (
+            tuple[str, int],
+            {("items", 2), ("at", 0, frozenset({"scalar"})), ("at", 1, frozenset({"scalar"}))},
+        ),
+        (dict[str, str | None], {("values", frozenset({"scalar", "null"}))}),
+        (Mapping[str, int], {("values", frozenset({"scalar"}))}),
+        (_Pair, {("model", _Pair)}),
+        (_OneText, {("each", _UNSAID), ("values", _UNSAID)}),
+        (_TextDict, {("values", _UNSAID)}),
+        (Counter[str], {("values", _UNSAID)}),
+    ],
+    ids=[
+        "items",
+        "nullable-items",
+        "a-tuple-of-any-length",
+        "a-bare-list",
+        "a-null-tuple",
+        "a-fixed-tuple",
+        "a-mapping",
+        "an-abstract-mapping",
+        "a-model",
+        "a-named-tuple",
+        "a-typed-dict",
+        "a-counter",
+    ],
+)
+def test_what_the_items_of_a_container_type_read(annotation: Any, items: set[Any]) -> None:
+    """A list type says what its items read, each or each of a fixed tuple's, a ``dict`` what
+    its values read, and a model is looked up by key. A ``NamedTuple``, a ``TypedDict`` or a
+    ``Counter`` leaves it unsaid: its arguments do not say it (#1160 review)."""
+    assert {kind for kind in _container_kinds(annotation) if not isinstance(kind, str)} == items
 
 
 class _UnionAboveALongerPathSettings(BaseSettings):
@@ -271,4 +349,191 @@ def test_a_key_is_decoded_as_the_choice_that_reads_it_says(
 
     if not result.valid and not other:
         pytest.xfail("a later choice that reads PAYLOAD counts as keeping it text (see #1191)")
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+def _ends_reading(whole: Any, first: Any, last: Any) -> Any:
+    """A model that reads ``PAYLOAD.t`` whole, ``t[0]`` and ``t[-1]``, every factory raising."""
+    return create_model(
+        "Settings",
+        __base__=BaseSettings,
+        t=(whole, Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))),
+        a=(
+            first,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0)),
+        ),
+        b=(
+            last,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", -1)),
+        ),
+    )
+
+
+class _SharedItemCase(NamedTuple):
+    """Types reading ``t`` whole, ``t[0]`` and ``t[-1]``, and the payload the app loads, if any."""
+
+    whole: Any
+    first: Any
+    last: Any
+    payload: str | None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _SharedItemCase(tuple[None], str | None, list[str] | None, '{"t": [null]}'),
+        _SharedItemCase(tuple[Any], Any, list[str], '{"t": [["x"]]}'),
+        _SharedItemCase(tuple[None], Literal[None], list[str] | None, '{"t": [null]}'),
+        _SharedItemCase(
+            tuple[None], Annotated[str | None, "meta"], list[str] | None, '{"t": [null]}'
+        ),
+        _SharedItemCase(
+            tuple[None], int | (str | None), dict[str, str] | list[str] | None, '{"t": [null]}'
+        ),
+        _SharedItemCase(tuple[str], str | None, list[str] | None, None),
+        _SharedItemCase(_OneText, str | None, list[str] | None, None),
+        _SharedItemCase(tuple[str], str, list[str], None),
+    ],
+    ids=[
+        "both-take-null",
+        "any-takes-the-list",
+        "a-literal-none",
+        "an-annotated-optional",
+        "a-nested-union",
+        "null-that-the-tuple-refuses",
+        "null-that-a-named-tuple-refuses",
+        "no-kind-in-common",
+    ],
+)
+def test_one_item_read_from_both_ends_holds_a_value_they_all_take(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _SharedItemCase
+) -> None:
+    """A one-item ``t`` read whole, with ``t[0]`` and ``t[-1]`` both reading that item.
+
+    ``str | None`` and ``list[str] | None`` share null, and a ``tuple[None]`` read whole
+    takes it: the app loads ``{"t": [null]}``. validate took the first for a scalar and the
+    second for a list, found nothing in common, never tried the one-item list, and failed the
+    file (#1160 review). ``Any`` takes any value. A ``tuple[str]`` refuses null, as does a
+    ``NamedTuple`` whose item reads a ``str``, which its arguments do not say, and a plain
+    ``str`` and ``list[str]`` share nothing: no file loads, and validate still fails it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _ends_reading(case.whole, case.first, case.last)
+    shapes = [case.payload] if case.payload else ['{"t": [null]}', '{"t": ["x"]}', '{"t": [["x"]]}']
+    assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is bool(case.payload)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is bool(case.payload), result.type_errors
+
+
+class _NullableKey(BaseModel):
+    k: str | None = None
+
+
+class _TextKey(BaseModel):
+    k: str = "d"
+
+
+class _OtherKey(BaseModel):
+    other: str = "d"
+
+
+class _ForbidsKeys(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    other: str = "d"
+
+
+class _ReadsIntoKey(BaseModel):
+    x: str = Field(validation_alias=AliasPath("k", 0))
+
+
+def _key_read_twice(whole: Any) -> Any:
+    """A model that reads ``PAYLOAD`` whole and ``PAYLOAD.k`` twice, every factory raising.
+
+    ``a`` reads ``k`` as a ``str | None`` and ``b`` as a ``list[str] | None``: only null
+    serves both.
+    """
+    return create_model(
+        "Settings",
+        __base__=BaseSettings,
+        whole=(whole, Field(default_factory=_raise_error, validation_alias="PAYLOAD")),
+        a=(
+            str | None,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k")),
+        ),
+        b=(
+            list[str] | None,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "k")),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("whole", "loads"),
+    [
+        (_NullableKey, True),
+        (_OtherKey, True),
+        (dict[str, str | None], True),
+        (_TextKey, False),
+        (_ForbidsKeys, False),
+        (_ReadsIntoKey, False),
+        (dict[str, str], False),
+        (Counter[str], False),
+        (_TextDict, False),
+    ],
+    ids=[
+        "a-model-whose-field-takes-null",
+        "a-model-that-ignores-the-key",
+        "a-nullable-mapping",
+        "a-model-whose-field-takes-text",
+        "a-model-that-forbids-the-key",
+        "a-model-that-reads-into-the-key",
+        "a-mapping-of-text",
+        "a-counter",
+        "a-typed-dict",
+    ],
+)
+def test_one_key_two_fields_read_holds_a_null_the_mapping_takes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, whole: Any, loads: bool
+) -> None:
+    """``PAYLOAD.k`` read as a ``str | None`` and as a ``list[str] | None``, under a mapping
+    read whole: the file loads only where the mapping takes ``{"k": null}``.
+
+    validate laid the ciphertext out at ``k`` and dropped what the mapping made of it: it
+    passed a ``dict[str, str]``, a model whose ``k`` reads a ``str``, a ``Counter`` and a
+    ``TypedDict``, none of which takes null there, so no file loads (#1160 review). A model
+    takes what its field at the key reads, and any value at a key it ignores. Where its field
+    reads into the key through an ``AliasPath``, validate cannot tell, and vouches for no null.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _key_read_twice(whole)
+    shapes = ['{"k": null}', '{"k": "x"}', '{"k": ["x"]}', "{}"]
+    assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is loads
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is loads, result.type_errors
+
+
+class _NamedTupleBesideAnIndexSettings(BaseSettings):
+    pair: _OneText = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+    first: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", 0))
+
+
+def test_a_named_tuple_read_whole_takes_a_mapping_of_its_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A ``NamedTuple`` read whole beside a ``list[str]`` read at ``[0]``: the app loads
+    ``{"a": "x"}``, a mapping pydantic reads the tuple from, where ``[0]`` misses.
+
+    validate took the tuple for a list alone, laid out ``[[]]`` and ``[]``, which it refuses,
+    and failed the file (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_NamedTupleBesideAnIndexSettings, tmp_path, '{"a": "x"}')
+
+    result = _encrypted_payload_result(_NamedTupleBesideAnIndexSettings)
+
     assert (result.type_errors, result.valid) == ({}, True)

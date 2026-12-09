@@ -11,6 +11,7 @@ import json
 import re
 import sys
 import threading
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import (
     Callable,
     Collection,
@@ -18,6 +19,9 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
     Sequence,
 )
 from collections.abc import Set as AbstractSet
@@ -2444,6 +2448,14 @@ _Placement = tuple[tuple[Any, ...], str, frozenset[Any]]
 # The shape of a field that reads a scalar where its path ends.
 _SCALAR: frozenset[Any] = frozenset({"scalar"})
 
+# The kinds of JSON a container is, and every kind a field that takes any value reads.
+_CONTAINER_KINDS = frozenset({"mapping", "list"})
+_EVERY_KIND: frozenset[Any] = frozenset({"scalar", "mapping", "list", "null"})
+
+# What the items of a container read that its type does not say (``_said_of``): any kind,
+# for all validate knows, but no null it can vouch for (``_takes_null_at``).
+_UNSAID: frozenset[Any] = _EVERY_KIND | {"unsaid"}
+
 # What lays out the value of one spot (``_layouts``): its placements, then those going on.
 _LayoutKind = Callable[[list[_Placement], list[_Placement]], Iterator[Any]]
 
@@ -2651,28 +2663,120 @@ def _key_read(field_meta: FieldMetadata, key: str, present: Collection[str]) -> 
 def _shape_of(field_meta: FieldMetadata) -> frozenset[Any]:
     """The kinds of JSON the field reads where its path ends (``_container_kinds``).
 
-    Only ``"scalar"`` for a field the app does not take JSON for.
+    Only ``"scalar"`` for a ``Json`` field, which decodes text of its own.
     """
-    if not field_complexity(field_meta.field_type, field_meta.type_metadata)[0]:
+    if _decodes_text(field_meta.type_metadata):
         return _SCALAR
     return _container_kinds(field_meta.field_type)
+
+
+def _decodes_text(metadata: Iterable[Any]) -> bool:
+    """Whether ``metadata`` holds pydantic's ``Json``, whose field reads JSON text."""
+    return any(isinstance(marker, pydantic.Json) for marker in metadata)  # type: ignore[misc]
 
 
 def _container_kinds(annotation: Any) -> frozenset[Any]:
     """The kinds of JSON the app's value for ``annotation`` can be, one per union member.
 
-    ``"mapping"``, ``"list"`` or ``"scalar"`` (``_kind_of``), and ``("items", n)`` beside
-    ``"list"`` for a tuple of ``n`` fixed items (``_fixed_items``). A ``RootModel`` reads what
-    its ``root`` reads, and an optional type what its type reads.
+    ``"mapping"``, ``"list"``, ``"scalar"`` or ``"null"`` (``_kinds_of_one``), with markers
+    beside ``"list"`` for the items (``_fixed_items``, ``_item_kinds``). A ``RootModel`` reads
+    what its ``root`` reads, and a union what each member reads, ``None`` null.
     """
-    inner, _ = _unwrap_annotation(annotation)
+    inner, markers = _unwrap_annotation(annotation)
+    if _decodes_text(markers):
+        return _SCALAR
     root = _root_model_field(inner)
     if root is not None and root.annotation is not None:
         return _container_kinds(root.annotation)
-    if get_origin(inner) not in (Union, UnionType):
-        return frozenset({_kind_of(inner), *_fixed_items(inner)})
-    members = [arg for arg in get_args(inner) if arg is not type(None)]
-    return frozenset().union(*(_container_kinds(member) for member in members))
+    if get_origin(inner) in (Union, UnionType):
+        return frozenset().union(*(_container_kinds(member) for member in get_args(inner)))
+    return _kinds_of_one(inner)
+
+
+def _kinds_of_one(annotation: Any) -> frozenset[Any]:
+    """The kinds of JSON one type that is no union reads.
+
+    Null for ``None``, every kind for ``Any`` or ``object``, a ``Literal``'s values' kinds.
+    A ``str | None`` and a ``list[str] | None`` share null: where they read one item, the
+    app loads ``[null]``, and taken for a scalar and a list alone they shared nothing (#1160
+    review). A ``NamedTuple`` reads a list or a mapping (``_NAMED_TUPLE``).
+    """
+    if annotation in (Any, object):
+        return _ANY_KINDS
+    if annotation in (None, type(None)):
+        return frozenset({"null"})
+    if get_origin(annotation) is Literal:
+        return frozenset("null" if value is None else "scalar" for value in get_args(annotation))
+    if _is_named_tuple(annotation):
+        return _NAMED_TUPLE
+    return frozenset({_kind_of(annotation), *_fixed_items(annotation), *_item_kinds(annotation)})
+
+
+# The kinds of JSON ``Any`` reads: every one, holding any value.
+_ANY_KINDS = _EVERY_KIND | {("each", _EVERY_KIND), ("values", _EVERY_KIND)}
+
+# The kinds of JSON a ``NamedTuple`` reads: pydantic takes its items in order or a mapping of
+# them by name, and what each reads its arguments do not say (``_UNSAID``). Taken for a list
+# alone, ``{"a": "x"}`` for one read whole beside a ``list[str]`` at ``[0]`` failed (#1160
+# review).
+_NAMED_TUPLE: frozenset[Any] = frozenset(
+    {"list", "mapping", ("each", _UNSAID), ("values", _UNSAID)}
+)
+
+
+def _is_named_tuple(annotation: Any) -> bool:
+    """Whether ``annotation`` is a ``NamedTuple`` class: a tuple with named fields."""
+    return (
+        isinstance(annotation, type)
+        and issubclass(annotation, tuple)
+        and hasattr(annotation, "_fields")
+    )
+
+
+def _item_kinds(annotation: Any) -> tuple[tuple[Any, ...], ...]:
+    """What the items of a container type read, beside its kind (``_kinds_said``).
+
+    ``("at", i, kinds)`` for each item of a fixed tuple, ``("model", model)`` for a model,
+    whose fields say what each key reads (``_model_kinds_at``), and what every item of
+    another container reads (``_uniform_items``).
+    """
+    args = get_args(annotation)
+    origin = get_origin(annotation) or annotation
+    if origin is tuple and _fixed_arguments(args):
+        return tuple(("at", index, _container_kinds(arg)) for index, arg in enumerate(args))
+    model = _nested_model_class(origin)
+    if model is not None:
+        return (("model", model),)
+    return _uniform_items(_kind_of(annotation), origin, args)
+
+
+def _uniform_items(kind: str, origin: Any, args: tuple[Any, ...]) -> tuple[tuple[Any, ...], ...]:
+    """``("each", kinds)`` for the items of a list type and ``("values", kinds)`` for the
+    values of a mapping type, as its arguments say (``_said_of``); nothing for a scalar."""
+    if kind == "list":
+        return (("each", _said_of(origin, _PLAIN_LISTS, args[:1])),)
+    if kind == "mapping":
+        return (("values", _said_of(origin, _PLAIN_MAPPINGS, args[1:2])),)
+    return ()
+
+
+# The list and mapping types whose items all read the one type they are given.
+_PLAIN_LISTS = frozenset(
+    {list, tuple, set, frozenset, deque, Sequence, MutableSequence, AbstractSet, MutableSet}
+)
+_PLAIN_MAPPINGS = frozenset({dict, Mapping, MutableMapping, defaultdict, OrderedDict})
+
+
+def _said_of(origin: Any, plain: frozenset[Any], args: tuple[Any, ...]) -> frozenset[Any]:
+    """The kinds of JSON the items of a container read: those of the type in ``args``.
+
+    Every kind for a bare one, and ``_UNSAID`` for a container that is no ``plain`` one,
+    such as a ``TypedDict``, a ``Counter`` or a subclass of ``list``, whose items read what
+    the arguments do not say.
+    """
+    if origin not in plain:
+        return _UNSAID
+    return _container_kinds(args[0]) if args else _EVERY_KIND
 
 
 def _fixed_items(annotation: Any) -> tuple[tuple[str, int], ...]:
@@ -2800,7 +2904,8 @@ def _factory_inputs(
     values: dict[str, Any], by_key: Mapping[str, list[_Placement]]
 ) -> Iterator[dict[str, Any]]:
     """``values`` with each key of ``by_key`` holding a layout of its placements, likeliest first."""
-    for laid_out in _each_combination(list(by_key.values())):
+    options = [functools.partial(_layouts, group) for group in by_key.values()]
+    for laid_out in _each_combination(options):
         held = dict(zip(by_key, laid_out, strict=True))
         _name_children(held)
         yield {
@@ -2857,11 +2962,13 @@ def _kinds_here(placements: list[_Placement], going_on: list[_Placement]) -> lis
 def _leaf_first(placements: list[_Placement], going_on: list[_Placement]) -> bool:
     """Whether the likeliest value here is a leaf.
 
-    It is when a path that ends here has a field that reads a scalar, or when no path goes
-    on: the app's JSON then has a scalar here, the paths that go on miss, and their
+    It is when a path that ends here has a field that takes no container, or when no path
+    goes on: the app's JSON then has a scalar here, the paths that go on miss, and their
     factories run, in the app too.
     """
-    return not going_on or any(not tail and shape == _SCALAR for tail, _, shape in placements)
+    return not going_on or any(
+        not tail and not shape & _CONTAINER_KINDS for tail, _, shape in placements
+    )
 
 
 # The empty container of each kind a leaf can be, and the type of the steps by which a path
@@ -2882,16 +2989,18 @@ def _leaf_layouts(placements: list[_Placement], going_on: list[_Placement]) -> I
     wants, while the field it served reads a list (#1160 review).
     """
     accepted = _accepted_here(placements)
-    if accepted and "scalar" not in accepted:
-        kinds = [kind for kind in _EMPTY_CONTAINERS if kind in accepted]
+    kinds = [kind for kind in _EMPTY_CONTAINERS if kind in accepted]
+    if kinds and "scalar" not in accepted:
         yield from (_empty_leaf(kind, going_on, accepted) for kind in kinds)
         return
     yield _ciphertext_leaf(placements)
 
 
 def _ciphertext_leaf(placements: list[_Placement]) -> _LaidOutText:
-    """The ciphertext of a field that reads a scalar here, when one does, else of any path."""
-    scalars = [leaf for tail, leaf, shape in placements if not tail and shape == _SCALAR]
+    """The ciphertext of a field that takes no container here, when one does, else of any path."""
+    scalars = [
+        leaf for tail, leaf, shape in placements if not tail and not shape & _CONTAINER_KINDS
+    ]
     return _LaidOutText(min(scalars or [leaf for _, leaf, _ in placements]))
 
 
@@ -2911,18 +3020,30 @@ def _keyed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> 
 
     Under a field that reads this spot whole, a key can be left out too (``omitted``): the
     paths through it then miss, and their factories run, as in the app with that JSON. The
-    field read whole may refuse the key, as a ``dict[str, str]`` refuses a list in it.
+    field read whole may refuse the key, as a ``dict[str, str]`` refuses a list in it. Each
+    key holds a value of a kind both take (``_item_choices``).
     """
     keyed = [placement for placement in going_on if not isinstance(placement[0][0], int)]
     by_key = _by_first_step(keyed, lambda key: key)
     accepted = _accepted_here(placements)
-    for laid_out in _each_combination(list(by_key.values()), _read_whole_here(placements)):
+    readers = _whole_readers(placements, "mapping")
+    omittable = _read_whole_here(placements)
+    options = [
+        functools.partial(_item_choices, group, key, readers, omittable)
+        for key, group in by_key.items()
+    ]
+    for laid_out in _each_combination(options):
         yield _mapping_of(dict(zip(by_key, laid_out, strict=True)), accepted)
+
+
+def _whole_readers(placements: list[_Placement], kind: str) -> list[frozenset[Any]]:
+    """The shapes of the fields whose paths end here and that read a ``kind`` here, whole."""
+    return [shape for tail, _, shape in placements if not tail and kind in shape]
 
 
 def _read_whole_here(placements: list[_Placement]) -> bool:
     """Whether a path that ends here has a field that reads a container here, whole."""
-    return any(not tail and shape != _SCALAR for tail, _, shape in placements)
+    return any(not tail and shape & _CONTAINER_KINDS for tail, _, shape in placements)
 
 
 def _accepted_here(placements: list[_Placement]) -> frozenset[Any]:
@@ -2954,8 +3075,9 @@ def _indexed_layouts(placements: list[_Placement], going_on: list[_Placement]) -
     """
     indexed = [placement for placement in going_on if isinstance(placement[0][0], int)]
     accepted = _accepted_here(placements)
+    readers = _whole_readers(placements, "list")
     for size in _list_lengths(indexed, placements):
-        yield from _lists_of_size(indexed, size, accepted)
+        yield from _lists_of_size(indexed, size, accepted, readers)
 
 
 def _list_lengths(indexed: list[_Placement], placements: list[_Placement]) -> list[int]:
@@ -2968,11 +3090,11 @@ def _list_lengths(indexed: list[_Placement], placements: list[_Placement]) -> li
     which the indices past its end miss, and their factories run, as in the app with that
     JSON: a list of at most one item, or a ``tuple[str]``, read whole beside ``[0]`` and
     ``[1]``, where only ``[1]``'s factory makes a value, loads ``["a"]``, and every longer
-    list failed the file (#1160 review). No length is tried in which fields from both ends
-    would read one value of no common kind (``_clashes``).
+    list failed the file (#1160 review). A length in which some item can hold no value the
+    fields reading it all take yields no list (``_item_choices``).
     """
     first, last = _list_ends(indexed)
-    kept = [size for size in range(first + last - 1, 0, -1) if not _clashes(indexed, size)]
+    kept = range(first + last - 1, 0, -1)
     reach = max(first, last)
     longer = _longer_lengths(placements, first + last)
     return [
@@ -2988,26 +3110,9 @@ def _longer_lengths(placements: list[_Placement], size: int) -> list[int]:
     return sorted(length for length in _fixed_lengths(placements) if size < length <= _MAX_INDEX)
 
 
-def _clashes(indexed: list[_Placement], size: int) -> bool:
-    """Whether a list of ``size`` gives fields from both ends one item they take no one kind of.
-
-    Then they read one value no plaintext suits, which validate does not judge (#1188): a
-    ``str`` at ``[0]`` and a ``list[str]`` at ``[-1]`` passed on the one item of a list of
-    one, a file the app cannot load, while the list of two separate items failed it (#1160
-    review). Such a length is not tried.
-    """
-    groups = _by_first_step(_fitting(indexed, size), lambda index: index % size).values()
-    return any(_ending_in_nothing_common(group) for group in groups)
-
-
 def _fitting(indexed: list[_Placement], size: int) -> list[_Placement]:
     """The placements of ``indexed`` whose index has an item in a list of ``size``."""
     return [placement for placement in indexed if -size <= placement[0][0] < size]
-
-
-def _ending_in_nothing_common(group: list[_Placement]) -> bool:
-    """Whether two or more fields end at the spot of ``group`` and take no one kind of JSON."""
-    return sum(1 for tail, _, _ in group if not tail) > 1 and not _accepted_here(group)
 
 
 def _fixed_lengths(placements: list[_Placement]) -> set[int]:
@@ -3020,7 +3125,12 @@ def _fixed_lengths(placements: list[_Placement]) -> set[int]:
     review).
     """
     shapes = [shape for tail, _, shape in placements if not tail]
-    return {item[1] for shape in shapes for item in shape if isinstance(item, tuple)}
+    return {item[1] for shape in shapes for item in shape if _counts_items(item)}
+
+
+def _counts_items(item: Any) -> bool:
+    """Whether ``item`` of a shape is a fixed tuple's ``("items", n)`` (``_fixed_items``)."""
+    return isinstance(item, tuple) and item[0] == "items"
 
 
 def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
@@ -3029,7 +3139,9 @@ def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
     return first, max((-tail[0] for tail, _, _ in indexed if tail[0] < 0), default=0)
 
 
-def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[Any]) -> Iterator[Any]:
+def _lists_of_size(
+    indexed: list[_Placement], size: int, accepted: frozenset[Any], readers: list[frozenset[Any]]
+) -> Iterator[Any]:
     """Each list of ``size`` items whose every index of ``indexed`` holds a layout of its paths.
 
     Where a positive and a negative index reach one item, their paths share it: with
@@ -3041,7 +3153,11 @@ def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[Any
     fits = _fitting(indexed, size)
     omitted = {placement[0][0] for placement in indexed} - {placement[0][0] for placement in fits}
     by_slot = _by_first_step(fits, lambda index: index % size)
-    for laid_out in _each_combination(list(by_slot.values())):
+    options = [
+        functools.partial(_item_choices, group, slot, readers, False)
+        for slot, group in by_slot.items()
+    ]
+    for laid_out in _each_combination(options):
         held = dict(zip(by_slot, laid_out, strict=True))
         _name_children(held)
         yield _LaidOutList((held.get(slot) for slot in range(size)), omitted, accepted)
@@ -3057,40 +3173,127 @@ def _by_first_step(
     return groups
 
 
-def _each_combination(
-    groups: list[list[_Placement]], omittable: bool = False
-) -> Iterator[tuple[Any, ...]]:
-    """Each choice of one layout per group, the likeliest of each first, made as it is asked.
+def _each_combination(options: list[Callable[[], Iterator[Any]]]) -> Iterator[tuple[Any, ...]]:
+    """Each choice of one value per item, the likeliest of each first, made as it is asked.
 
-    With ``omittable``, a group can be left out, as ``_UNSET``, after its layouts.
-    ``itertools.product`` makes every layout of each group before the first choice, and their
-    number grows with each spot the paths share. One iterator per group on a stack, not one
-    call: a call per group raised ``RecursionError`` for 1200 encrypted fields (#1160 review).
+    ``options[i]()`` starts the choices of item ``i`` anew (``_item_choices``).
+    ``itertools.product`` makes every choice of each item before the first combination, and
+    their number grows with each spot the paths share. One iterator per item on a stack, not
+    one call: a call per item raised ``RecursionError`` for 1200 encrypted fields (#1160
+    review).
     """
-    if not groups:
+    if not options:
         yield ()
         return
-    stack = [_choices(groups[0], omittable)]
+    stack = [options[0]()]
     chosen: list[Any] = []
     while stack:
         head = next(stack[-1], _SPENT)
         if head is _SPENT:
             stack.pop()
             del chosen[len(stack) - 1 :]
-        elif len(stack) == len(groups):
+        elif len(stack) == len(options):
             yield (*chosen, head)
         else:
             chosen.append(head)
-            stack.append(_choices(groups[len(stack)], omittable))
+            stack.append(options[len(stack)]())
 
 
 # What an iterator of ``_each_combination`` gives once it has given every choice.
 _SPENT = object()
 
 
-def _choices(group: list[_Placement], omittable: bool) -> Iterator[Any]:
-    """The layouts of ``group``, likeliest first, and ``_UNSET`` last when it may be left out."""
-    return itertools.chain(_layouts(group), [_UNSET] if omittable else [])
+def _item_choices(
+    group: list[_Placement], step: Any, readers: list[frozenset[Any]], omittable: bool
+) -> Iterator[Any]:
+    """The values the item ``step`` of a container can hold, likeliest first, then none.
+
+    The fields ending at the item and the ``readers`` of the container whole read one value
+    there, of a kind they all take (``_common_kinds``). A scalar or a container is laid out
+    (``_layouts``), and the readers judge it. Null is not: it stands as a ciphertext, only
+    where every reader is known to take null there (``_takes_null_at``): a ``str | None``
+    and a ``list[str] | None`` read ``[null]``, under a ``tuple[None]`` too (#1160 review).
+    With no kind in common, the item holds nothing, as a ``str`` under a ``tuple[None]``.
+    Under a reader of a mapping whole, the item can be left out (``omittable``), as
+    ``_UNSET``.
+    """
+    common = _common_kinds(group, step, readers)
+    if common & (_CONTAINER_KINDS | {"scalar"}):
+        yield from _layouts(group)
+    elif "null" in common and all(_takes_null_at(shape, step) for shape in readers):
+        yield _ciphertext_leaf(group)
+    if omittable:
+        yield _UNSET
+
+
+def _common_kinds(
+    group: list[_Placement], step: Any, readers: list[frozenset[Any]]
+) -> frozenset[Any]:
+    """The kinds of JSON every field ending at item ``step`` and every reader above takes.
+
+    Every kind when no field ends there: the item then holds what the paths through it need.
+    A reader that says nothing of the item (``_item_kinds_at``) takes any.
+    """
+    ending = [shape & _EVERY_KIND for tail, _, shape in group if not tail]
+    if not ending:
+        return _EVERY_KIND
+    above = (_item_kinds_at(shape, step) for shape in readers)
+    return frozenset.intersection(*ending, *(kinds for kinds in above if kinds is not None))
+
+
+def _item_kinds_at(shape: frozenset[Any], step: Any) -> frozenset[Any] | None:
+    """The kinds of JSON a reader of a container whole, of ``shape``, takes at item ``step``.
+
+    Any of a union's members' (``_kinds_said``); None when the reader says nothing of it.
+    """
+    said = _all_said(shape, step)
+    return frozenset().union(*said) if said else None
+
+
+def _takes_null_at(shape: frozenset[Any], step: Any) -> bool:
+    """Whether a reader of a container whole, of ``shape``, is known to take null at ``step``.
+
+    It must say what the item takes, and every member of a union that says must take null,
+    none leaving it unsaid (``_UNSAID``): a ``NamedTuple`` whose one item reads a ``str``
+    passed a ``[null]`` it refuses, and a model a key its field refuses null at (#1160
+    review).
+    """
+    said = _all_said(shape, step)
+    return bool(said) and all("null" in kinds and "unsaid" not in kinds for kinds in said)
+
+
+def _all_said(shape: frozenset[Any], step: Any) -> list[frozenset[Any]]:
+    """What each marker of ``shape`` says item ``step`` of its container takes, where it says."""
+    said = (_kinds_said(item, step) for item in shape if isinstance(item, tuple))
+    return [kinds for kinds in said if kinds is not None]
+
+
+def _kinds_said(item: tuple[Any, ...], step: Any) -> frozenset[Any] | None:
+    """The kinds of JSON the marker ``item`` says item ``step`` of its container takes, or None."""
+    if isinstance(step, int):
+        return item[-1] if item[0] == "each" or item[:2] == ("at", step) else None
+    if item[0] == "model":
+        return _model_kinds_at(item[1], step)
+    return item[-1] if item[0] == "values" else None
+
+
+def _model_kinds_at(model: type[pydantic.BaseModel], key: str) -> frozenset[Any]:
+    """The kinds of JSON ``model`` takes at its key ``key``: what its field there reads.
+
+    Every kind at a key it ignores, none at one it forbids, and ``_UNSAID`` at one it keeps as
+    an extra or reads into through an ``AliasPath`` (``_model_field_for_key``).
+    """
+    info = _model_field_for_key(model, key, case_sensitive=True)
+    if info is None:
+        return _EXTRA_KINDS.get(model.model_config.get("extra"), _EVERY_KIND)
+    if info is _PATH_HEAD:
+        return _UNSAID
+    return _SCALAR if _decodes_text(info.metadata) else _container_kinds(info.annotation)
+
+
+# What a model takes at a key it has no field for, by its ``extra``: any kind where it ignores
+# the key.
+_EXTRA_KINDS: dict[Any, frozenset[Any]] = {"forbid": frozenset(), "allow": _UNSAID}
 
 
 def _kept_over(existing: Any, laid_out: Any) -> Any:

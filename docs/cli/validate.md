@@ -212,12 +212,23 @@ Type validation mirrors what the real app does at startup:
   one JSON value the decrypted one can be, whatever order the fields are declared in.
   Indices counted from the start and from the end get slots of their own. Where the fields
   whose paths end at one spot all take only containers (a `list`, a `dict`, a model, a
-  `RootModel` of one, or a union of them), the spot holds an empty container of a kind
-  every one of them takes, not the ciphertext, so a container read whole above it sees what
-  they read. Where any of them takes a scalar, or they take no one kind, the spot holds the
-  ciphertext. Where no JSON value suits every path, the layout is one the decrypted JSON can
-  be, and the paths it leaves out miss, so their factories run, as they do in the app with
-  that JSON. The likeliest layout comes first:
+  `RootModel` of one, a `NamedTuple`, which pydantic reads from a list or from a mapping of
+  its fields, or a union of them), the spot holds an empty container of a kind every one of
+  them takes, not the ciphertext, so a container read whole above it sees what they read.
+  Where they all take a scalar, or share no kind of container, the spot holds the
+  ciphertext. At a key or an item inside the value, the fields whose paths end there and
+  each container read whole above it read one value, of a kind of JSON they all take: a
+  scalar, a mapping, a list, or null, which `None`, an optional type and `Literal[None]`
+  take, while `Any` takes every kind. A container read whole says what its items take by
+  its arguments (`list[str]`, `tuple[str, int]`, `dict[str, int]`), and a model by the
+  field that reads the key: any value at a key it ignores, none at one it forbids. Where
+  null is the only kind they share, the ciphertext stands for it, but only where every
+  container read whole above is known to take null there, which a `NamedTuple`, a
+  `TypedDict`, a `Counter`, or a model at a key it keeps as an extra or reads through an
+  `AliasPath` does not say. With no kind in common, the spot holds no value, and under a
+  container read whole its key is left out. Where no JSON value suits every path, the
+  layout is one the decrypted JSON can be, and the paths it leaves out miss, so their
+  factories run, as they do in the app with that JSON. The likeliest layout comes first:
   - a field that reads a plain scalar (`str`, `int`, ...) keeps its spot, and a longer path
     through that spot misses; a field that can hold an object there reads the one the
     longer path needs;
@@ -227,8 +238,8 @@ Type validation mirrors what the real app does at startup:
   When the model does not load the likeliest layout, the model is built on the other shapes
   the decrypted JSON can take: at each spot a scalar, a mapping or a list, and under a
   container a field reads whole, the same container without a key a path goes on by, a
-  list in which an index from the start and one from the end share an item (unless fields
-  from both ends would then read that item as different kinds of JSON), and a list as long
+  list in which an index from the start and one from the end share an item (which holds a
+  value of a kind they all take, as above), and a list as long
   as a fixed-length tuple read whole there, the items between the ones the paths read
   holding any value, and each shorter list, in which the indices past its end miss and their
   factories run (a `max_length=1` list or a `tuple[str]` read whole leaves `[1]` no item). A
@@ -257,8 +268,9 @@ Type validation mirrors what the real app does at startup:
   read it does, through the alias choice the file serves it by: under `NoDecode`, or
   `enable_decoding=False` without `ForceDecode`, that field keeps the
   decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
-  `validate` too. When two fields read one encrypted value with types no one value
-  satisfies, `validate` does not yet catch it
+  `validate` too. Past the kinds of JSON above, when two fields read one encrypted value
+  with types no one value satisfies (an `int` and a `list[str]` without factories, or a
+  `Literal["a"]` and a `Literal["b"]`), `validate` does not yet catch it
   ([#1188](https://github.com/jainal09/envdrift/issues/1188)).
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
