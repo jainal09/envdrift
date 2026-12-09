@@ -672,3 +672,43 @@ def test_a_plaintext_path_reaches_a_value_where_pydantic_finds_one(value: Any, t
 def test_a_schema_loaded_without_a_service_dir_keeps_no_modules() -> None:
     """``SchemaLoader.load`` with no ``--service-dir`` has no modules of one to keep."""
     assert _service_modules(None) == {}
+
+
+_OWN_TOKEN_SETTINGS = """\
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+TOKEN = "{token}"
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: Literal["made"] = Field(default_factory=lambda: TOKEN)
+"""
+
+
+@pytest.mark.parametrize(("token", "loads"), [("made", True), ("bad", False)])
+def test_the_callers_own_schema_module_survives_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, token: str, loads: bool
+) -> None:
+    """The caller holds its own instance of the service's schema module when validate runs.
+
+    validate put the instance its load had imported in its place for the build, and never
+    put the caller's back: the caller was left with another module object (#1160 review).
+    It is the caller's own again after validation, whether the build passed or failed.
+    """
+    service = tmp_path / "service"
+    service.mkdir()
+    schema_file = service / "ed1160_settings.py"
+    schema_file.write_text(_OWN_TOKEN_SETTINGS.format(token=token), encoding="utf-8")
+    original = _module_from(schema_file, "ed1160_settings")
+    monkeypatch.setitem(sys.modules, "ed1160_settings", original)
+    _without_env(monkeypatch, "ED1160_TOKEN")
+    loader = SchemaLoader()
+    schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert result.valid is loads, result.type_errors
+    assert sys.modules["ed1160_settings"] is original

@@ -795,18 +795,21 @@ def service_dir_on_path(
     review). The modules of ``service_dir`` that importing the schema ran (``modules``) are
     put back meanwhile, as the import left them: imported anew, a registry the schema filled
     in at import came back empty, and a factory that read it raised ``KeyError`` (#1160
-    review). After, the modules of ``service_dir`` are dropped and those set aside come back,
-    as at import (``_isolated_import``), whether or not the build raised.
+    review). Any module of the caller's that one of ``modules`` stands in for is set aside
+    too, one of ``service_dir`` included: the caller's own instance of the schema module was
+    left replaced (#1160 review). After, the modules of ``service_dir`` are dropped and those
+    set aside come back, as at import (``_isolated_import``), whether or not the build raised.
     """
     if not service_dir:
         yield
         return
-    shadowed = _shadowed_modules(service_dir)
+    installed = modules or {}
+    shadowed = _shadowed_modules(service_dir) | _overwritten(installed)
     for name in shadowed:
         del sys.modules[name]
     sys.path.insert(0, service_dir)
     before = set(sys.modules)
-    sys.modules.update(modules or {})
+    sys.modules.update(installed)
     try:
         yield
     finally:
@@ -816,6 +819,11 @@ def service_dir_on_path(
             if _loaded_from(sys.modules.get(name), service_dir):
                 del sys.modules[name]
         sys.modules.update(shadowed)
+
+
+def _overwritten(installed: Mapping[str, Any]) -> dict[str, Any]:
+    """The cached modules that ``installed`` would replace, by name."""
+    return {name: sys.modules[name] for name in installed if name in sys.modules}
 
 
 def _shadowed_modules(service_dir: str) -> dict[str, Any]:
