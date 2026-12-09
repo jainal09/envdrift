@@ -230,7 +230,10 @@ Type validation mirrors what the real app does at startup:
   list in which an index from the start and one from the end share an item (unless fields
   from both ends would then read that item as different kinds of JSON), and a list as long
   as a fixed-length tuple read whole there, the items between the ones the paths read
-  holding any value. The file passes
+  holding any value, and each shorter list, in which the indices past its end miss and their
+  factories run (a `max_length=1` list or a `tuple[str]` read whole leaves `[1]` no item). A
+  list shorter than a whole reader's `min_length` still passes, since the decrypted JSON can
+  add the items, unless an index was left out of it. The file passes
   when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
   factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
   shape that loads says only that the decrypted JSON can have that shape. Its values are

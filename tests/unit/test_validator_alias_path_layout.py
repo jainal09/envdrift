@@ -7,9 +7,10 @@ and the model is built on another shape when it does not load the likeliest (#11
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from annotated_types import MinLen
 from pydantic import (
     AliasChoices,
     AliasPath,
@@ -17,6 +18,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    conlist,
     create_model,
     model_validator,
 )
@@ -646,3 +648,102 @@ def test_indices_from_both_ends_share_no_item_they_read_as_different_kinds(
     result = _encrypted_payload_result(_ListOfTextBothEndsSettings)
 
     assert result.valid is False
+
+
+def _both_ends_settings(whole: Any, last: Any = -1, makes_last: bool = False) -> Any:
+    """A model that reads ``PAYLOAD.t`` whole as ``whole``, and ``t[0]`` and ``t[last]`` as text.
+
+    Every factory raises but ``t[last]``'s when ``makes_last``, which makes a value.
+    """
+    return create_model(
+        "Settings",
+        __base__=BaseSettings,
+        t=(whole, Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))),
+        a=(str, Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0))),
+        b=(
+            str,
+            Field(
+                default_factory=_made if makes_last else _raise_error,
+                validation_alias=AliasPath("PAYLOAD", "t", last),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "whole",
+    [
+        Annotated[list[str], Field(min_length=3)],
+        conlist(str, min_length=3),
+        Annotated[list[str], MinLen(3)],
+        Annotated[tuple[str, ...], Field(min_length=3)],
+    ],
+    ids=["field-min-length", "conlist", "min-len", "a-variadic-tuple"],
+)
+def test_a_length_floor_asks_only_for_items_the_plaintext_can_add(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, whole: Any
+) -> None:
+    """``t`` wants at least three items, while ``t[0]`` and ``t[-1]`` reach two.
+
+    The app loads ``{"t": ["a", "b", "c"]}``. The list of two laid out for the paths fails
+    only ``too_short``, which asks for items the decrypted JSON can add, so validate tries no
+    longer list and passes the file (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _both_ends_settings(whole)
+    assert _app_loads(settings_cls, tmp_path, '{"t": ["a", "b", "c"]}')
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+@pytest.mark.parametrize(
+    ("whole", "last"),
+    [
+        (Annotated[list[str], Field(max_length=1)], 1),
+        (conlist(str, max_length=1), 1),
+        (tuple[str], 1),
+        (Annotated[list[str], Field(max_length=1)], -2),
+    ],
+    ids=["field-max-length", "conlist", "a-one-item-tuple", "an-index-from-the-end"],
+)
+def test_a_list_shorter_than_the_paths_reach_lets_a_path_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, whole: Any, last: int
+) -> None:
+    """``t`` holds one item, read whole beside ``t[0]`` and a ``t[last]`` that may miss.
+
+    The app loads ``{"t": ["a"]}``: ``t[last]`` reaches no item, and its factory makes its
+    value. validate tried only lists in which every index has an item, which ``t`` refuses,
+    and failed the file (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _both_ends_settings(whole, last, makes_last=True)
+    assert _app_loads(settings_cls, tmp_path, '{"t": ["a"]}')
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _TextListWithAListAtTheSecondItemSettings(BaseSettings):
+    whole: list[str] = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+    first: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", 0))
+    second: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", 1))
+
+
+def test_a_path_whose_kind_a_list_read_whole_refuses_may_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``second: list[str]`` at ``[1]`` of a ``list[str]`` read whole may only miss.
+
+    The app loads ``["a"]``: ``first`` reads ``[0]``, and ``second``'s factory makes its
+    value. A second item would be a list in a list of text, which ``whole`` refuses, so no
+    length bound is needed for the shorter list to be the one that loads (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_TextListWithAListAtTheSecondItemSettings, tmp_path, '["a"]')
+
+    result = _encrypted_payload_result(_TextListWithAListAtTheSecondItemSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)

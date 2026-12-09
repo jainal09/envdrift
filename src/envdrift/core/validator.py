@@ -2677,10 +2677,15 @@ def _container_kinds(annotation: Any) -> frozenset[Any]:
 
 def _fixed_items(annotation: Any) -> tuple[tuple[str, int], ...]:
     """``(("items", n),)`` for a tuple of ``n`` fixed items, whose JSON list has ``n``, else ``()``."""
-    args = get_args(annotation)
-    if get_origin(annotation) is not tuple or not args or ... in args:
+    if get_origin(annotation) is not tuple:
         return ()
-    return (("items", len(args)),)
+    args = get_args(annotation)
+    return (("items", len(args)),) if _fixed_arguments(args) else ()
+
+
+def _fixed_arguments(args: tuple[Any, ...]) -> bool:
+    """Whether a tuple's arguments fix its items: some, and no ``...`` among them."""
+    return bool(args) and ... not in args
 
 
 def _kind_of(annotation: Any) -> str:
@@ -2958,15 +2963,29 @@ def _list_lengths(indexed: list[_Placement], placements: list[_Placement]) -> li
 
     First a list just long enough that no two different indices share a slot. Then each
     shorter one in which every index still has an item, where a positive and a negative
-    index share one (``_lists_of_size``), unless fields from both ends would then read one
-    value of no common kind (``_clashes``). Then a list as long as a fixed-length tuple read
-    whole here (``_fixed_lengths``), up to ``_MAX_INDEX``.
+    index share one (``_lists_of_size``). Then a list as long as a fixed-length tuple read
+    whole here (``_fixed_lengths``), up to ``_MAX_INDEX``. Last each shorter one still, in
+    which the indices past its end miss, and their factories run, as in the app with that
+    JSON: a list of at most one item, or a ``tuple[str]``, read whole beside ``[0]`` and
+    ``[1]``, where only ``[1]``'s factory makes a value, loads ``["a"]``, and every longer
+    list failed the file (#1160 review). No length is tried in which fields from both ends
+    would read one value of no common kind (``_clashes``).
     """
     first, last = _list_ends(indexed)
-    shorter = range(first + last - 1, max(first, last) - 1, -1)
-    longer = [size for size in _fixed_lengths(placements) if first + last < size <= _MAX_INDEX]
-    kept = [size for size in shorter if not _clashes(indexed, size)]
-    return [first + last, *kept, *sorted(longer)]
+    kept = [size for size in range(first + last - 1, 0, -1) if not _clashes(indexed, size)]
+    reach = max(first, last)
+    longer = _longer_lengths(placements, first + last)
+    return [
+        first + last,
+        *(s for s in kept if s >= reach),
+        *longer,
+        *(s for s in kept if s < reach),
+    ]
+
+
+def _longer_lengths(placements: list[_Placement], size: int) -> list[int]:
+    """The lengths of fixed-length tuples read whole here past ``size``, up to ``_MAX_INDEX``."""
+    return sorted(length for length in _fixed_lengths(placements) if size < length <= _MAX_INDEX)
 
 
 def _clashes(indexed: list[_Placement], size: int) -> bool:
@@ -2977,8 +2996,13 @@ def _clashes(indexed: list[_Placement], size: int) -> bool:
     one, a file the app cannot load, while the list of two separate items failed it (#1160
     review). Such a length is not tried.
     """
-    groups = _by_first_step(indexed, lambda index: index % size).values()
+    groups = _by_first_step(_fitting(indexed, size), lambda index: index % size).values()
     return any(_ending_in_nothing_common(group) for group in groups)
+
+
+def _fitting(indexed: list[_Placement], size: int) -> list[_Placement]:
+    """The placements of ``indexed`` whose index has an item in a list of ``size``."""
+    return [placement for placement in indexed if -size <= placement[0][0] < size]
 
 
 def _ending_in_nothing_common(group: list[_Placement]) -> bool:
@@ -3010,13 +3034,17 @@ def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[Any
 
     Where a positive and a negative index reach one item, their paths share it: with
     ``tuple[str]`` read whole, ``t[0]`` and ``t[-1]`` are one item of ``["x"]``, which the app
-    loads, and the list of two separate items failed the tuple (#1160 review).
+    loads, and the list of two separate items failed the tuple (#1160 review). An index past
+    the end is left out on purpose (``omitted``): a reader that wants more items would make
+    its path reach one.
     """
-    by_slot = _by_first_step(indexed, lambda index: index % size)
+    fits = _fitting(indexed, size)
+    omitted = {placement[0][0] for placement in indexed} - {placement[0][0] for placement in fits}
+    by_slot = _by_first_step(fits, lambda index: index % size)
     for laid_out in _each_combination(list(by_slot.values())):
         held = dict(zip(by_slot, laid_out, strict=True))
         _name_children(held)
-        yield _LaidOutList((held.get(slot) for slot in range(size)), (), accepted)
+        yield _LaidOutList((held.get(slot) for slot in range(size)), omitted, accepted)
 
 
 def _by_first_step(
