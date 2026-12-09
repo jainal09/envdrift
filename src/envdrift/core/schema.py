@@ -6,7 +6,6 @@ import contextlib
 import importlib
 import os
 import sys
-import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -766,32 +765,29 @@ class SchemaLoadError(Exception):
     pass
 
 
-# The ``--service-dir`` each class ``SchemaLoader.load`` imported came from, and the modules
-# of it the import ran, held weakly: the schema module holds the class, so a module held here
-# kept the key alive, and every class loaded stayed in memory (#1160 review).
-_SERVICE_DIRS: weakref.WeakKeyDictionary[type, tuple[str, dict[str, weakref.ref[Any]]]] = (
-    weakref.WeakKeyDictionary()
-)
+# Where ``SchemaLoader.load`` keeps, on the class it imported, the ``--service-dir`` it came
+# from and the modules of it the import ran, as they stood (``_service_context``). On the class
+# itself, so they live as long as it does and no longer: held by a registry, the modules,
+# which hold the class, kept every class loaded alive; held weakly, a registry module that the
+# schema reached only through ``from ... import`` died before validate ran, and a factory that
+# imported it anew found the schema's registration gone (#1160 review). The class and its
+# modules form a cycle the collector frees together.
+_SERVICE_CONTEXT = "__envdrift_service_context__"
 
 
 def _remember_service_dir(
     settings_cls: type, service_dir: Path | str | None, modules: dict[str, Any]
 ) -> None:
-    """Record the ``--service-dir`` ``settings_cls`` was imported from, and the modules of it
-    the import ran (``_SERVICE_DIRS``)."""
+    """Keep, on ``settings_cls``, the ``--service-dir`` it was imported from and the modules of
+    it the import ran (``_SERVICE_CONTEXT``)."""
     if service_dir:
-        held = {name: weakref.ref(module) for name, module in modules.items()}
-        _SERVICE_DIRS[settings_cls] = (str(Path(service_dir).resolve()), held)
+        setattr(settings_cls, _SERVICE_CONTEXT, (str(Path(service_dir).resolve()), modules))
 
 
 def _service_context(settings_cls: type) -> tuple[str | None, dict[str, Any]]:
-    """The ``--service-dir`` of ``settings_cls`` and the modules of it still alive, by name.
-
-    A module the class's code refers to, as a registry a factory reads, stays alive with it.
-    """
-    service_dir, held = _SERVICE_DIRS.get(settings_cls, (None, {}))
-    alive = {name: ref() for name, ref in held.items()}
-    return service_dir, {name: module for name, module in alive.items() if module is not None}
+    """The ``--service-dir`` ``settings_cls`` was imported from, and the modules of it the
+    import ran: its own, not a parent class's."""
+    return vars(settings_cls).get(_SERVICE_CONTEXT, (None, {}))
 
 
 @contextlib.contextmanager

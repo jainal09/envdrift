@@ -733,25 +733,31 @@ def test_validate_keeps_no_schema_class_alive_once_its_caller_drops_it(
 
     The record of its service dir held the modules its import ran, the schema module among
     them, which holds the class: the weak key never died, and each class loaded stayed in
-    memory (#1160 review).
+    memory (#1160 review). Kept on the class, they are freed with it, and the class's fields
+    and construction are as without them.
     """
     service = tmp_path / "service"
     service.mkdir()
     (service / "ed1160_settings.py").write_text(_PLAIN_SETTINGS, encoding="utf-8")
     _without_env(monkeypatch, "ED1160_TOKEN")
 
-    def validated() -> weakref.ref[Any]:
+    def validated() -> tuple[weakref.ref[Any], weakref.ref[Any]]:
         loader = SchemaLoader()
         settings_cls = loader.load("ed1160_settings:Settings", service)
         schema = loader.extract_metadata(settings_cls)
         result = Validator().validate(EnvParser().parse_string(""), schema, False)
         assert (result.type_errors, result.valid) == ({}, True)
-        return weakref.ref(settings_cls)
+        assert (list(settings_cls.model_fields), settings_cls.__private_attributes__) == (
+            ["ED1160_TOKEN"],
+            {},
+        )
+        assert settings_cls().ED1160_TOKEN == "made"  # type: ignore[attr-defined]
+        return weakref.ref(settings_cls), weakref.ref(schema.service_modules["ed1160_settings"])
 
-    held = validated()
+    held_class, held_module = validated()
     gc.collect()
 
-    assert held() is None
+    assert (held_class(), held_module()) == (None, None)
 
 
 class _NestedDictLabelSettings(BaseSettings):
@@ -770,7 +776,7 @@ def test_a_factory_whose_field_nested_variables_supply_reads_no_stand_in(
     supplies only before the nested pass, so ``label`` was not yet one, and it failed the
     file on ``db``'s nested stand-in (#1160 review). Without ``LABEL``, it still does.
     """
-    _without_env(monkeypatch, "DB__A", "LABEL__X", "LABEL")
+    _without_env(monkeypatch, "DB", "LABEL")
     decrypted = tmp_path / ".env.decrypted"
     decrypted.write_text("DB__A=x\nLABEL__X=ready\n", encoding="utf-8")
     assert _NestedDictLabelSettings(_env_file=decrypted).label == {"x": "ready"}  # type: ignore[call-arg]
@@ -784,3 +790,54 @@ def test_a_factory_whose_field_nested_variables_supply_reads_no_stand_in(
 
     assert (nested.type_errors, nested.valid) == ({}, True)
     assert "cannot stand in" in unset.type_errors["db"]
+
+
+_REGISTRY_BY_NAME_SETTINGS = """\
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+from ed1160_registry import DEFAULTS
+
+DEFAULTS["token"] = "made"
+
+
+def make_token():
+    import ed1160_registry
+
+    return ed1160_registry.DEFAULTS["token"]
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: str = Field(default_factory=make_token)
+"""
+
+
+def test_a_registry_the_schema_reaches_by_name_only_outlives_a_collection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The schema imports ``DEFAULTS`` from a registry module and fills it in at import.
+
+    The class holds ``DEFAULTS``, not the module. Held weakly, the module died at a
+    collection between load and validate: the factory imported it anew, found the
+    registration gone, and failed the file with ``KeyError``, which the app loads (#1160
+    review).
+    """
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "ed1160_registry.py").write_text("DEFAULTS = {}\n", encoding="utf-8")
+    (service / "ed1160_settings.py").write_text(_REGISTRY_BY_NAME_SETTINGS, encoding="utf-8")
+    _without_env(monkeypatch, "ED1160_TOKEN")
+    monkeypatch.chdir(tmp_path)
+    start = "from ed1160_settings import Settings; print(Settings().ED1160_TOKEN)"
+    app = subprocess.run(
+        [sys.executable, "-c", start], env=_app_env(service), capture_output=True, text=True
+    )
+    assert (app.returncode, app.stdout.strip()) == (0, "made"), app.stderr
+    loader = SchemaLoader()
+    settings_cls = loader.load("ed1160_settings:Settings", service)
+    gc.collect()
+    schema = loader.extract_metadata(settings_cls)
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert (result.type_errors, result.valid) == ({}, True)
