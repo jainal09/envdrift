@@ -1,0 +1,43 @@
+tests/unit/test_env_keys_file.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 485,499-500,517
+tests/unit/test_git_ignore_checks.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 20-25
+tests/unit/test_git_utils.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 25
+src/envdrift/cli_commands/encryption.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 40-41
+src/envdrift/utils/git.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 12,539-559
+tests/unit/test_cli_vault_pull.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 1492
+tests/unit/test_git_hook_variables.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 25
+docs/specs/smart-encryption-spec.md
+  s_099ed50507bf7b::t_c848dcb9fa71bf 209-214
+src/envdrift/utils/__init__.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 13
+src/envdrift/utils/gitignore.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 1-395
+tests/unit/test_gitignore_line_matching.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 18
+src/envdrift/sync/operations.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 281
+tests/scanner/test_engine.py
+  s_099ed50507bf7b::t_c848dcb9fa71bf 1697
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0e79361a6afc2f0545663a65314d732deec7bf3f",
+  "prompts": {},
+  "sessions": {
+    "s_099ed50507bf7b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25b4c-abd9-72a1-a863-ea63f479a4a6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Jainal Gosaliya <jainal09gosalia@gmail.com>"
+    }
+  }
+}
