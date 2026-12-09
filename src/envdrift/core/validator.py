@@ -965,6 +965,9 @@ class _NestedConstraintState:
     # The model's input in the build the constraint pass judges: which of a field's alias
     # choices the model read it by (``_member_at``).
     model_input: Mapping[str, Any] = field(default_factory=dict)
+    # The paths of each field's encrypted nested variables that the source writes
+    # (``_probed_writes``).
+    probed_writes: dict[str, set[tuple[str, ...]]] = field(default_factory=dict)
 
 
 def _partition_nested_vars(
@@ -993,7 +996,52 @@ def _partition_nested_vars(
             plain_vars.append(ev)
         if rel_path:
             state.nested_var_order.append((field_name, rel_path, is_enc))
+    if enc_vars:
+        state.probed_writes[field_name] = _probed_writes(schema, field_name, nested_vars, prefixes)
     return enc_vars, plain_vars
+
+
+# What an encrypted nested variable is written as when the source is asked where its value
+# lands: JSON text, so that a container's decode takes it too.
+_PROBE = '"envdrift-probe"'
+_PROBED = frozenset({_PROBE, "envdrift-probe"})
+
+
+def _probed_writes(
+    schema: SchemaMetadata, field_name: str, nested_vars: list[EnvVar], prefixes: tuple[str, ...]
+) -> set[tuple[str, ...]]:
+    """The paths of the field's encrypted nested variables whose values the source writes.
+
+    The real source explodes the field's nested variables in the file's order, each encrypted
+    one as a probe, and a probe found at its path is a write the model reads. A later parent
+    overwrites it, and a scalar a variable left above it, its own value or inside the JSON it
+    holds, stops it: ``DB__OUTER={"conn": "null"}`` before ``DB__OUTER__CONN__PORT`` (#1171
+    review). The field's own JSON is no part of this: the source merges the variables over
+    it, so a scalar it holds stops nothing, while one variable's mapping above that scalar
+    had failed ``DB={"outer": {"conn": "null"}}`` with ``DB__OUTER={"x": "1"}`` (#1171 review).
+    """
+    model = schema.model_class
+    if model is None:  # pragma: no cover - the nested pass runs only with a model
+        return set()
+    raw = {ev.name: _PROBE if _is_ciphertext(ev.value) else ev.value for ev in nested_vars}
+    source = _ParsedDotEnvSource(model, raw)
+    try:
+        tree = source.explode_env_vars(field_name, model.model_fields[field_name], source.env_vars)
+    except (SettingsError, ValueError):
+        return set()
+    encrypted = [ev for ev in nested_vars if _is_ciphertext(ev.value)]
+    paths = {_encrypted_nested_path(ev.name, prefixes, schema) for ev in encrypted}
+    return {path for path in paths if _holds_probe(tree, path)}
+
+
+def _holds_probe(tree: Any, path: tuple[str, ...]) -> bool:
+    """Whether the exploded ``tree`` holds a probe at ``path``, its keys matched exactly."""
+    cursor = tree
+    for step in path:
+        if not isinstance(cursor, Mapping) or step not in cursor:
+            return False
+        cursor = cursor[step]
+    return isinstance(cursor, str) and cursor in _PROBED
 
 
 def _applied_nested_vars(
@@ -4499,7 +4547,7 @@ def _read_by_another_choice(
     if kind not in ("missing", "extra_forbidden"):
         return False
     given = ns.field_inputs.get(field_name)
-    encrypted = _encrypted_writes(ns, field_name, given)
+    encrypted = _encrypted_writes(ns, field_name)
     tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
     if not encrypted or tp is None:
         return False
@@ -4509,54 +4557,12 @@ def _read_by_another_choice(
     return _extra_key_read_by_path(tp, tail, keys, given)
 
 
-def _encrypted_writes(
-    ns: _NestedConstraintState, field_name: str, given: Any
-) -> list[tuple[str, ...]]:
-    """The paths of the field's encrypted nested variables the source writes into ``given``."""
-    own = [(rel, is_enc) for name, rel, is_enc in ns.nested_var_order if name == field_name]
-    written = {rel for rel, is_enc in own if not is_enc}
-    return [rel for rel, is_enc in own if is_enc and _write_reaches(given, rel, written)]
-
-
-def _write_reaches(
-    given: Any, rel_path: tuple[str, ...], written: Collection[tuple[str, ...]]
-) -> bool:
-    """Whether the source writes a nested variable at ``rel_path`` into the field's input.
-
-    It writes into a mapping it finds or makes there, and skips the variable when an earlier
-    one, at a path in ``written``, left something else at an ancestor: after ``DB__CONN=null``,
-    ``conn`` is the text ``null``, and an encrypted ``DB__CONN__PORT`` excused ``p`` missing
-    and ``conn`` extra while the app reads no ``port`` (#1171 review). What the field's own
-    JSON holds there stops nothing: the source merges the variables over it, and keeps its
-    key ``CONN`` apart from their ``conn``, so keys match exactly (#1171 review).
-    """
-    cursor = given
-    for depth, step in enumerate(rel_path[:-1], start=1):
-        if not issubclass(type(cursor), Mapping):
-            return True
-        cursor = cursor.get(step, _NOT_THERE)
-        if _blocks_the_write(cursor, rel_path[:depth], written):
-            return False
-    return True
-
-
-def _blocks_the_write(
-    value: Any, path: tuple[str, ...], written: Collection[tuple[str, ...]]
-) -> bool:
-    """Whether a nested variable put ``value``, no mapping, at ``path`` above another's key.
-
-    It may be the variable's own value or one inside the JSON it holds: ``DB__OUTER={"conn":
-    "null"}`` leaves the text ``null`` at ``outer.conn``, so an encrypted
-    ``DB__OUTER__CONN__PORT`` is never written (#1171 review). Types are read with ``type()``,
-    as a value may be an encrypted stand-in.
-    """
-    from_a_variable = any(path[:depth] in written for depth in range(1, len(path) + 1))
-    is_mapping = issubclass(type(value), Mapping)
-    return value is not _NOT_THERE and from_a_variable and not is_mapping
-
-
-# What ``_write_reaches`` finds where the input has no key.
-_NOT_THERE = object()
+def _encrypted_writes(ns: _NestedConstraintState, field_name: str) -> list[tuple[str, ...]]:
+    """The paths of the field's encrypted nested variables the source writes
+    (``_probed_writes``), in the order the variables come."""
+    probed = ns.probed_writes.get(field_name, set())
+    own = [rel for name, rel, is_enc in ns.nested_var_order if name == field_name and is_enc]
+    return [rel for rel in own if rel in probed]
 
 
 def _suppress_for_encryption(
@@ -4772,6 +4778,7 @@ def _as_read_by(ctx: _ConstraintErrorContext, writer: str, reader: str) -> _Cons
             path_fields=moved(ns.path_fields),
             field_inputs=_moved_entry(ns.field_inputs, writer, reader),
             field_keys=_moved_entry(ns.field_keys, writer, reader),
+            probed_writes=_moved_entry(ns.probed_writes, writer, reader),
         )
     return replace(ctx, left_out=moved(ctx.left_out), nested_state=ns)
 

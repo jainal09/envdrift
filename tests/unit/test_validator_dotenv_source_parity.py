@@ -2632,6 +2632,32 @@ class _OuterChoiceOrPathSettings(BaseSettings):
             "5433",
             True,
         ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            [
+                'DB={{"outer": {{"conn": "null"}}}}',
+                'DB__OUTER={{"x": "1"}}',
+                "DB__OUTER__CONN__PORT={secret}",
+            ],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            [
+                'DB={{"outer": {{"conn": "null"}}}}',
+                "DB__OUTER__CONN__PORT={secret}",
+                'DB__OUTER={{"x": "1"}}',
+            ],
+            "5433",
+            False,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ["DB__OUTER=not-json", "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            False,
+        ),
     ],
     ids=[
         "text-parent-blocks-the-write",
@@ -2641,6 +2667,9 @@ class _OuterChoiceOrPathSettings(BaseSettings):
         "json-value-under-the-variables",
         "json-a-variable-holds-blocks-the-write",
         "field-json-under-the-variables-below-a-model",
+        "field-json-scalar-under-a-variable-s-mapping",
+        "variable-s-mapping-written-over-the-child",
+        "a-variable-the-source-cannot-decode",
     ],
 )
 def test_an_encrypted_child_counts_only_where_the_source_writes_it(
@@ -2653,7 +2682,9 @@ def test_an_encrypted_child_counts_only_where_the_source_writes_it(
     source writes ``port`` into, it still counts. So it does under ``conn`` in the field's own
     JSON, in any case: the source merges the variables over it, and keeps a JSON key ``CONN``
     apart from their ``conn``, while validate folded the one into the other and failed a file
-    the app loads (#1171 review).
+    the app loads (#1171 review). What the source writes is judged on the variables alone: a
+    variable's mapping at ``outer`` once made the field's own ``outer.conn`` text count as
+    theirs, and a file the app loads failed; a later one still writes over the child.
     """
     result = _app_case_result(monkeypatch, tmp_path, case)
 
