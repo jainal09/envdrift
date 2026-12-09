@@ -1,0 +1,19 @@
+docs/specs/smart-encryption-spec.md
+  s_099ed50507bf7b::t_43e07886bde159 211-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a65cf4ae1016ddab659c6c3deafbea7fbc3c6078",
+  "prompts": {},
+  "sessions": {
+    "s_099ed50507bf7b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25b4c-abd9-72a1-a863-ea63f479a4a6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Jainal Gosaliya <jainal09gosalia@gmail.com>"
+    }
+  }
+}
