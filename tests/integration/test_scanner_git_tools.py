@@ -233,6 +233,18 @@ class TestScannerDetection:
                 pytest.fail(f"Invalid JSON output: {result.stdout[:200]}")
 
 
+class _MissingGitSecretsMatchesError(AssertionError):
+    """The scan succeeded and returned the incomplete result tracked in #1199."""
+
+
+_macos_missing_matches = pytest.mark.xfail(
+    sys.platform == "darwin",
+    reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
+    strict=False,
+    raises=_MissingGitSecretsMatchesError,
+)
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(not _GIT_SECRETS_AVAILABLE, reason="git-secrets binary not installed")
 class TestGitSecretsRealBinary:
@@ -289,12 +301,7 @@ class TestGitSecretsRealBinary:
         assert any("aws" in f.rule_id for f in result.findings), result.findings
         assert (hook_repo / ".git" / "config").read_text() == hook_config
 
-    @pytest.mark.xfail(
-        sys.platform == "darwin",
-        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
-        strict=False,
-        raises=AssertionError,
-    )
+    @_macos_missing_matches
     def test_scan_grades_an_aws_secret_access_key_critical(self, scanner_test_env):
         """git-secrets' AWS provider also flags a secret access key: CRITICAL like gitleaks."""
         work_dir = scanner_test_env["work_dir"]
@@ -307,6 +314,10 @@ class TestGitSecretsRealBinary:
         result = scanner.scan([work_dir])
 
         assert result.error is None
+        if not result.findings:
+            raise _MissingGitSecretsMatchesError(
+                "git-secrets did not match the AWS secret access key"
+            )
         assert [(f.rule_id, f.severity) for f in result.findings] == [
             ("git-secrets-aws-secret-key", FindingSeverity.CRITICAL)
         ]
@@ -339,12 +350,7 @@ class TestGitSecretsRealBinary:
         assert result.findings, "git-secrets reported no history finding"
         assert {f.file_path for f in result.findings} == {work_dir / "prod" / "app.env"}
 
-    @pytest.mark.xfail(
-        sys.platform == "darwin",
-        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
-        strict=False,
-        raises=AssertionError,
-    )
+    @_macos_missing_matches
     def test_scan_grades_a_hash_rocket_secret_access_key_critical(self, scanner_test_env):
         """Puppet, Ruby and PHP assign with ``=>``, which git-secrets' AWS pattern matches too.
 
@@ -362,17 +368,16 @@ class TestGitSecretsRealBinary:
 
         assert result.error is None
         graded = {f.file_path.name: (f.rule_id, f.severity) for f in result.findings}
+        if not graded:
+            raise _MissingGitSecretsMatchesError(
+                "git-secrets did not match any hash-rocket assignments"
+            )
         assert graded == dict.fromkeys(
             ("puppet.pp", "ruby.rb", "php.php"),
             ("git-secrets-aws-secret-key", FindingSeverity.CRITICAL),
         )
 
-    @pytest.mark.xfail(
-        sys.platform == "darwin",
-        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
-        strict=False,
-        raises=AssertionError,
-    )
+    @_macos_missing_matches
     def test_scan_grades_a_region_name_as_a_password_not_an_aws_key(self, scanner_test_env):
         """A flagged line holding the letters "asia" is not an AWS key: HIGH, not CRITICAL.
 
@@ -396,9 +401,12 @@ class TestGitSecretsRealBinary:
 
         assert result.error is None
         graded = {f.file_path.name: (f.rule_id, f.severity) for f in result.findings}
+        aws_finding = {"aws.cfg": ("git-secrets-aws-access-key", FindingSeverity.CRITICAL)}
+        if graded == aws_finding:
+            raise _MissingGitSecretsMatchesError("git-secrets matched only the AWS access key ID")
         assert graded == {
+            **aws_finding,
             "region.cfg": ("git-secrets-password", FindingSeverity.HIGH),
-            "aws.cfg": ("git-secrets-aws-access-key", FindingSeverity.CRITICAL),
         }
 
     def test_scan_clean_repo_has_no_findings(self, scanner_test_env):

@@ -209,8 +209,14 @@ def is_file_modified(file_path: Path) -> bool:
 ### Git ignore utilities (`envdrift.utils.gitignore`)
 
 `ensure_gitignore_entries()` adds literal file paths to the appropriate repository's
-`.gitignore`, and `unignored_paths()` reports paths Git does not confirm are ignored.
-`ensure_gitignore_glob()` adds a backup pattern and checks that Git ignores the sample path.
+`.gitignore`.
+
+`unignored_paths()` checks paths within the supplied `git_root`. With no explicit root,
+it checks each path in its own checkout. It omits paths outside that scope and reports
+in-scope paths that Git leaves unignored or could not check.
+
+`ensure_gitignore_glob()` attempts to add a pattern when Git has yet to confirm that the
+sample path is ignored. It verifies only the sample path and makes no change outside a checkout.
 
 ### Smart Encryption Helper (`envdrift.cli_commands.encryption_helpers`)
 
