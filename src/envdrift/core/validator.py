@@ -4019,7 +4019,14 @@ def _fields_at_keys(
         if fm.alias is not None
         for input_key in _field_input_keys(fm)
     }
-    return {**alias_to_field, **{key: writers[key] for key in readers if key in writers}}
+    return {
+        **alias_to_field,
+        **{
+            key: writers[key]
+            for key in readers
+            if key in writers and _writes_whole_value(schema, writers[key], key)
+        },
+    }
 
 
 class _ErrorMapping(NamedTuple):
@@ -4062,15 +4069,32 @@ def _input_key_readers(schema: SchemaMetadata, present: Collection[str]) -> dict
     pydantic reads a field by the first of its keys the input holds, so a field whose earlier
     key is set does not read a later one: ``AliasChoices("legacy_db", "db")`` with
     ``LEGACY_DB`` set reads no ``db`` (#1171 review). A key the field reads into by an
-    ``AliasPath`` may lack the path, and pydantic then tries the next one, so it stops nothing.
+    ``AliasPath`` may lack the path, and pydantic then tries the next one, so it stops nothing;
+    nor is the field one of the key's readers: it reads a value inside the key's, and the
+    layouts of an encrypted one judge it (``_writes_whole_value``).
     """
     readers: dict[str, list[str]] = {}
     for name, fm in schema.fields.items():
         for key in dict.fromkeys(_field_input_keys(fm)):
+            if _nested_binding_for_input_key(fm, key) is not None:
+                continue
             readers.setdefault(key, []).append(name)
-            if key in present and _nested_binding_for_input_key(fm, key) is None:
+            if key in present:
                 break
     return readers
+
+
+def _writes_whole_value(schema: SchemaMetadata, name: str, key: str) -> bool:
+    """Whether field ``name`` reads ``key``'s whole value, not one inside it by an AliasPath.
+
+    Fields that read different paths into one key read no value in common, and an error's
+    location names the path: the key is not shared, and ``_as_judged`` marks an error against
+    a shape a layout made up there (#1160). Judged as one key's readers, ``whole: list[str]``
+    at ``PAYLOAD.a`` and ``inner: str`` at ``PAYLOAD.a.b`` excused ``whole``'s error on the
+    mapping laid out for ``inner``, and validate passed a file no decrypted value loads.
+    """
+    fm = schema.fields.get(name)
+    return fm is not None and _nested_binding_for_input_key(fm, key) is None
 
 
 def _shared_keys(
@@ -4085,7 +4109,9 @@ def _shared_keys(
     return {
         key: (writers[key], names)
         for key, names in readers.items()
-        if key in writers and not all(_read_alike(schema, name, writers[key]) for name in names)
+        if key in writers
+        and _writes_whole_value(schema, writers[key], key)
+        and not all(_read_alike(schema, name, writers[key]) for name in names)
     }
 
 
