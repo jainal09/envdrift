@@ -2691,6 +2691,44 @@ def test_an_encrypted_child_counts_only_where_the_source_writes_it(
     assert result.valid is case.app_loads, result.type_errors
 
 
+class _IndexedConn(BaseModel):
+    port: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_port(cls, data: Any) -> Any:
+        return {**data, "port": data["port"]}  # indexes what it gets, as an app's check may
+
+
+class _IndexedConnDb(BaseModel):
+    conn: _IndexedConn
+
+
+class _StrictIndexedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", strict=True)
+    db: _IndexedConnDb
+
+
+def test_a_probe_that_trips_a_check_of_the_model_s_own_does_not_end_validate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Under ``strict=True`` the source coerced the probe for ``DB__CONN`` through ``conn``'s
+    type, whose ``mode="before"`` validator indexed it and raised ``TypeError`` out of
+    validate, so no result came back (#1171 review).
+
+    validate now returns one. The app loads the file, and validate fails it as main does:
+    ``conn``'s own validator reads the encrypted value, which validate cannot give it.
+    """
+    case = _AppCase(_StrictIndexedSettings, ["DB__CONN={secret}"], '{"port": 5433}', True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert isinstance(result, ValidationResult)
+    assert result.valid is False
+    reason = " ".join(str(result.type_errors.get("db")).split())
+    assert "the model's own validators could not run" in reason, result.type_errors
+
+
 class _UnionPortPathSettings(BaseSettings):
     model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
     port: int | float = Field(validation_alias=AliasPath("PAYLOAD", "port"))

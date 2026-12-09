@@ -1024,14 +1024,44 @@ def _probed_writes(
     if model is None:  # pragma: no cover - the nested pass runs only with a model
         return set()
     raw = {ev.name: _PROBE if _is_ciphertext(ev.value) else ev.value for ev in nested_vars}
-    source = _ParsedDotEnvSource(model, raw)
-    try:
-        tree = source.explode_env_vars(field_name, model.model_fields[field_name], source.env_vars)
-    except (SettingsError, ValueError):
+    tree = _exploded(_ParsedDotEnvSource, model, raw, field_name)
+    if tree is None:
+        tree = _exploded(_UncoercedProbeSource, model, raw, field_name)
+    if tree is None:  # no explode ran: no encrypted write is known to land
         return set()
     encrypted = [ev for ev in nested_vars if _is_ciphertext(ev.value)]
     paths = {_encrypted_nested_path(ev.name, prefixes, schema) for ev in encrypted}
     return {path for path in paths if _holds_probe(tree, path)}
+
+
+def _exploded(
+    source_cls: type[_ParsedDotEnvSource],
+    model: type[BaseSettings],
+    raw: Mapping[str, str | None],
+    field_name: str,
+) -> dict[str, Any] | None:
+    """The source's exploded nested variables of ``field_name``, or None if it raised.
+
+    Under ``strict=True`` the source coerces a text value through the field's type, which runs
+    the model's own code on the probe: a ``mode="before"`` validator that indexed it raised
+    ``TypeError`` out of validate (#1171 review). Any error counts as no result.
+    """
+    try:
+        source = source_cls(model, raw)
+        return source.explode_env_vars(field_name, model.model_fields[field_name], source.env_vars)
+    except Exception:
+        return None
+
+
+class _UncoercedProbeSource(_ParsedDotEnvSource):
+    """The source without its strict coercion, which runs no code of the model's own.
+
+    Coercion changes a value, not where it lands, so this explode still says which encrypted
+    writes land, when the coerced one could not run.
+    """
+
+    def _coerce_env_val_strict(self, field: Any, value: Any) -> Any:
+        return value
 
 
 def _holds_probe(tree: Any, path: tuple[str, ...]) -> bool:
