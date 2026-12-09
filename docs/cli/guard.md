@@ -174,7 +174,7 @@ clean. Rename the file or scan it with another scanner.
 When git tracks nothing that detect-secrets would scan in a directory (a repository whose files are not
 added yet, or a directory that is all ignored), detect-secrets prints an empty report, as for a
 directory with no secret. guard says so instead of letting that pass for a clean run: the
-Scanner Warnings panel, `scanner_results[].warnings` and the `--sarif` notifications carry "Scanned
+Scanner Warnings list, `scanner_results[].warnings` and the `--sarif` notifications carry "Scanned
 nothing in ..." and the fix, `git add` the files. It is a warning, not an error, and does not
 change the exit code. If git cannot list the files of the repository (a damaged index), the warning says
 "Could not list the files git tracks in ...", because detect-secrets lists them with the same command and
@@ -194,7 +194,7 @@ one of those directories.
 pins in `constants.json`. Another version can rename or add detectors, and a finding from a detector
 envdrift does not know is graded HIGH, so severities may be inaccurate. When the installed version is
 not the pinned one, or cannot be read, guard warns, naming the installed and the pinned version, and
-gives the fix: `pip install detect-secrets==<pinned version>`. The warning is a Scanner Warnings panel in
+gives the fix: `pip install detect-secrets==<pinned version>`. The warning is in the Scanner Warnings list of
 the human output, `scanner_results[].warnings` in `--json`, a `warning` entry of
 `toolExecutionNotifications` in `--sarif`, and a line on stderr under `--json` and `--sarif`. It does not
 change the exit code, and envdrift never installs or changes the package for it.
@@ -481,7 +481,7 @@ scanner was selected. A scanner you selected **explicitly** — its CLI flag
 (e.g. `--gitleaks`) or a `[guard] scanners` list written in your config —
 fails closed: the failure is recorded and the run exits `5` (scan
 incomplete). A scanner active only via the built-in **default** set is
-skipped instead, with a visible warning (Scanners Skipped panel, stderr
+skipped instead, with a visible warning (Scanners Skipped list, stderr
 warning) and a truthful `skipped`/`skip_reason` record in `--json`; the
 exit code is unaffected, so `guard --no-auto-install` stays green on a
 machine that simply doesn't have the optional binary.

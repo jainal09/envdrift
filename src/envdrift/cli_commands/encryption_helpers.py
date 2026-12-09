@@ -11,13 +11,26 @@ from typing import TYPE_CHECKING
 
 from envdrift.config import find_config, load_config
 from envdrift.encryption import EncryptionProvider, get_encryption_backend
+from envdrift.output.rich import print_command, print_error
 from envdrift.utils.git import get_file_from_git, is_file_tracked, restore_file_from_git
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from envdrift.config import EncryptionConfig
     from envdrift.encryption.base import EncryptionBackend
 
 logger = logging.getLogger(__name__)
+
+
+def print_install_guidance(backend: EncryptionBackend, target: Console) -> None:
+    """Say that ``backend`` is not installed, and print on ``target`` how to install it.
+
+    The instructions quote TOML such as ``[encryption.sops]``, so they are printed as
+    written, and a command in them is never broken at the terminal's width (#1101).
+    """
+    print_error(f"{backend.name} is not installed")
+    print_command(target, "{}", backend.install_instructions())
 
 
 def _resolve_relative(path_str: str, base_dir: Path | None) -> str:

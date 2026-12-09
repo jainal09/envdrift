@@ -82,9 +82,21 @@ folder (`"~\.env"`). A quoted word that ends in `\` gets it doubled, which keeps
 closing quote a quote (`"\\server\my share\\"`), and so does a double quote in a word, which a
 git ref can hold (`"release""blue"`). A path that starts with `-` gets a leading
 `./` (`.\` on Windows), so the command does not read it as an option, and so does one that
-starts with `:`, which git reads as pathspec magic. A command on a line of its own, such as the
-`Run:` line, the repair steps and the next step, is never broken at the terminal's width,
-however long its paths are: copied in two pieces, it ran without its path.
+starts with `:`, which git reads as pathspec magic.
+
+A suggested command is never broken across two lines at the terminal's width, however long its
+paths are: copied in two pieces, it ran without its tail, or with a line break in a quoted
+path. That holds for a command on a line of its own, such as the `Run:` line, the repair steps,
+the next step and the hints of `agent status` and `install check`, and for one inside a
+message, such as the advice in an error or warning, the command that installs a missing scanner
+or vault extra, or the fix in a `guard` finding when guard stacks its findings in a narrow log.
+The message still wraps between words, but a command wider than the terminal stays on one line,
+which the terminal wraps on screen without a line break, so it copies as one line. A path that
+holds a backtick does not end a command early. Two places fit their text to a box instead. The
+findings table `guard` shows in a terminal, or in a log at least 100 columns wide, fits each
+finding to its column: `guard --json` gives the whole fix. The notice that `pull-partial` and
+`pull` print in a box about decrypted files keeps its `envdrift push` on one line in a terminal
+at least 19 columns wide.
 
 Inside double quotes cmd.exe still expands `%NAME%` (and `!NAME!` with delayed expansion),
 and PowerShell expands `$NAME`, reads a backtick as its escape character and ends the

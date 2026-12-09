@@ -7,8 +7,9 @@ from typing import Annotated
 import typer
 from rich.text import Text
 
-from envdrift.output.rich import console, print_error, print_success
+from envdrift.output.rich import console, print_error, print_message, print_success
 
+# Printed with print_message, so the command in it is never broken across lines (#1101).
 _MANUAL_HINT = "Copy the config from `envdrift hook --config` into .pre-commit-config.yaml manually"
 
 
@@ -58,7 +59,7 @@ def hook(
             )
         except ImportError:
             print_error("Pre-commit integration not available")
-            console.print(_MANUAL_HINT)
+            print_message(Text(_MANUAL_HINT), console)
             raise typer.Exit(code=1) from None
 
         try:
@@ -66,11 +67,11 @@ def hook(
         except ImportError:
             # PyYAML missing — install_hooks needs it to read the existing config.
             print_error("Pre-commit integration not available")
-            console.print(_MANUAL_HINT)
+            print_message(Text(_MANUAL_HINT), console)
             raise typer.Exit(code=1) from None
         except (PrecommitConfigError, OSError) as e:
             print_error(str(e))
-            console.print(_MANUAL_HINT)
+            print_message(Text(_MANUAL_HINT), console)
             raise typer.Exit(code=1) from None
 
         if changed:

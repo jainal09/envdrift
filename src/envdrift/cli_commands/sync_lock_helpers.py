@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from envdrift.env_files import resolve_mapping_env_file
-from envdrift.output.rich import console, print_success, print_warning
+from envdrift.output.rich import console, print_message, print_success, print_warning
 from envdrift.utils.text import styled_text
 
 from .sync_helpers import (
@@ -148,8 +148,12 @@ class _LockContent:
 
 
 def _print_line(template: str, *values: object) -> None:
-    """Print one line of envdrift's markup, with each value shown as it is."""
-    console.print(styled_text(template, *values))
+    """Print one line of envdrift's markup, with each value shown as it is.
+
+    A value can be an error that tells the user what to run: the command in it is never
+    broken across lines (#1101).
+    """
+    print_message(styled_text(template, *values), console)
 
 
 def _print_lock_header(request: LockRequest, context: SyncCommandContext) -> None:
@@ -835,7 +839,7 @@ def _process_lock_mapping(
     env_file, environment = resolved
     if _skip_lock_partial_file(env_file, context):
         state.warnings.append(
-            f"{env_file}: use envdrift lock --all or envdrift push for partial encryption"
+            f"{env_file}: use `envdrift lock --all` or `envdrift push` for partial encryption"
         )
         state.skipped += 1
         return
@@ -1197,8 +1201,9 @@ def _print_lock_issue_group(title: str, color: str, messages: list[str]) -> None
     console.print()
     console.print(f"[bold {color}]{title}:[/bold {color}]")
     for message in messages:
-        # The messages name files and quote errors: print them as they are.
-        console.print(Text.assemble("  ", ("•", color), " ", message))
+        # The messages name files and quote errors: print them as they are, and never
+        # break a command they give across lines (#1101).
+        print_message(Text.assemble("  ", ("•", color), " ", message), console)
 
 
 def _finish_lock(request: LockRequest, state: _LockState, partial: _LockPartialState) -> None:

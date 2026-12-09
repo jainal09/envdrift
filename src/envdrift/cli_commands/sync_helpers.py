@@ -13,7 +13,13 @@ from rich.panel import Panel
 from rich.text import Text
 
 from envdrift.env_files import resolve_mapping_env_file
-from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.output.rich import (
+    console,
+    print_error,
+    print_message,
+    print_success,
+    print_warning,
+)
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
@@ -154,7 +160,8 @@ def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
 
 def _raise_hook_errors(errors: list[str]) -> None:
     for error in errors:
-        print_error(error)
+        # An error can name what to install (pip install pyyaml): never broken (#1101).
+        print_error(error, soft_wrap=True)
     if errors:
         raise typer.Exit(code=1)
 
@@ -294,9 +301,7 @@ def _load_encryption_runtime(config_file: Path | None) -> _EncryptionRuntime:
     try:
         backend, provider, config = encryption_helpers.resolve_encryption_backend(config_file)
         if not backend.is_installed():
-            print_error(f"{backend.name} is not installed")
-            # Literal: the instructions quote TOML such as `[encryption.sops]`.
-            console.print(Text(backend.install_instructions()))
+            encryption_helpers.print_install_guidance(backend, console)
             raise typer.Exit(code=1)
     except (ConfigNotFoundError, ConfigLoadError) as exc:
         print_error(str(exc))
@@ -576,8 +581,8 @@ def _record_pull_decrypt_result(
     failure = _pull_decrypt_failure(result, error)
     if failure is not None:
         reason = f"{failure}{_put_back_original(task)}"
-        console.print(
-            styled_text("  [red]![/red] {} [red]- error: {}[/red]", task.env_file, reason)
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", task.env_file, reason), console
         )
         context.state.errors += 1
         return
@@ -673,8 +678,10 @@ def _pull_secrets_only_environment(env_config: Any, state: _PullPartialState) ->
             state.skipped += exc.already_decrypted
             state.protected += exc.protected
             state.unprotected.extend(exc.unprotected)
-        console.print(
-            styled_text("  [red]![/red] {} [red]- error: {}[/red]", env_config.secrets_dir, exc)
+        # The error can give the commands that recover the file (#1101).
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", env_config.secrets_dir, exc),
+            console,
         )
         state.errors.append(f"{env_config.name}: {exc}")
         return
@@ -735,7 +742,10 @@ def _pull_combined_environment(
     try:
         was_decrypted, protected = pull_partial_encryption(env_config)
     except Exception as exc:  # this environment's error, as in pull-partial
-        console.print(styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc))
+        # The error can tell the user what to run: never broken across lines (#1101).
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc), console
+        )
         state.errors.append(f"{env_config.name}: {exc}")
         return
     if was_decrypted:
@@ -767,7 +777,7 @@ def _print_partial_pull_summary(state: _PullPartialState, merge: bool) -> None:
     if state.errors:
         print_warning("Some partial encryption files had errors")
         for error in state.errors:
-            console.print(Text(f"  • {error}"))
+            print_message(Text(f"  • {error}"), console)
         # Files decrypted before an error are plaintext too.
         _warn_unprotected(state)
         raise typer.Exit(code=1)

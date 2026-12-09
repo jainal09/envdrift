@@ -22,6 +22,7 @@ from rich.table import Table
 from rich.text import Text
 
 from envdrift import __version__
+from envdrift.output.rich import print_command, print_message
 from envdrift.scanner.base import (
     EXIT_OPERATIONAL_ERROR,
     FINDINGS_EXIT_CODES,
@@ -170,11 +171,14 @@ def _build_full_findings_table(findings: list[ScanFinding]) -> Table:
     return table
 
 
-def _build_log_findings_table(findings: list[ScanFinding]) -> Table:
-    """Stack complete finding records for narrow CI, pipes, and redirected logs."""
-    table = Table.grid(expand=True, padding=(0, 0))
-    table.add_column(overflow="fold")
-    for finding in findings:
+def _log_records(result: AggregatedScanResult) -> list[Text]:
+    """Complete finding records, stacked, for narrow CI, pipes, and redirected logs.
+
+    They are printed as text, not as table cells (:func:`format_rich`), so a command in a
+    description is never broken across lines (#1101).
+    """
+    records: list[Text] = []
+    for finding in _sorted_findings(result):
         record = Text()
         record.append_text(_severity_cell(finding))
         record.append(f"  {_display_location(finding)}", style="cyan")
@@ -184,8 +188,8 @@ def _build_log_findings_table(findings: list[ScanFinding]) -> Table:
         record.append(finding.description)
         record.append("\nPreview: ", style="bold")
         record.append(finding.secret_preview or "-", style="dim")
-        table.add_row(record)
-    return table
+        records.append(record)
+    return records
 
 
 def _build_compact_findings_table(findings: list[ScanFinding], *, wide: bool) -> Table:
@@ -215,18 +219,23 @@ def _build_compact_findings_table(findings: list[ScanFinding], *, wide: bool) ->
     return table
 
 
+def _sorted_findings(result: AggregatedScanResult) -> list[ScanFinding]:
+    return sorted(result.unique_findings, key=lambda f: f.severity, reverse=True)
+
+
 def _build_findings_table(result: AggregatedScanResult, *, interactive: bool, wide: bool) -> Table:
-    """Dispatch to a layout that stays readable at the available width."""
-    findings = sorted(result.unique_findings, key=lambda f: f.severity, reverse=True)
-    if not interactive and wide:
-        return _build_full_findings_table(findings)
+    """The table for a wide log, or for a terminal at the width it has.
+
+    Narrow non-interactive output stacks records instead (:func:`_log_records`).
+    """
+    findings = _sorted_findings(result)
     if not interactive:
-        return _build_log_findings_table(findings)
+        return _build_full_findings_table(findings)
     return _build_compact_findings_table(findings, wide=wide)
 
 
 def _print_scanner_notices(result: AggregatedScanResult, console: Console) -> None:
-    """Print a panel for the scanners that were skipped and one for those that warned.
+    """Print a list of the scanners that were skipped and one of those that warned.
 
     A default-set scanner skipped for a missing binary must be visible in human output even
     though it does not fail the run (#641). A scanner's non-fatal warnings mean its findings
@@ -245,13 +254,11 @@ def _print_scanner_notices(result: AggregatedScanResult, console: Console) -> No
         for message in r.warnings
     ]
     for title, lines in (("Scanners Skipped", skipped), ("Scanner Warnings", warned)):
-        if lines:
-            console.print(Panel(Text("\n").join(lines), title=title, border_style="yellow"))
-            console.print()
+        _print_notice_list(console, title, "yellow", lines)
 
 
 def _print_scanner_errors(result: AggregatedScanResult, console: Console) -> list[ScanResult]:
-    """Print the Scanner Errors panel, and return the scanners that failed.
+    """Print the list of Scanner Errors, and return the scanners that failed.
 
     Filter on the ScanResult.success contract (error is not None), not truthiness,
     so an empty-string failure still lands in the panel and matches the Scan
@@ -267,9 +274,23 @@ def _print_scanner_errors(result: AggregatedScanResult, console: Console) -> lis
         if len(msg) > 200:
             msg = f"{msg[:200]}…"
         error_lines.append(styled_text("[red]{}[/red]: {}", r.scanner_name, msg))
-    console.print(Panel(Text("\n").join(error_lines), title="Scanner Errors", border_style="red"))
-    console.print()
+    _print_notice_list(console, "Scanner Errors", "red", error_lines)
     return errors
+
+
+def _print_notice_list(console: Console, title: str, color: str, lines: list[Text]) -> None:
+    """Print ``title`` and each of ``lines`` under it, each line never broken in two.
+
+    A line can name the command that installs a missing scanner (brew install gitleaks), or the
+    pinned detect-secrets, as the scanner wrote it: in a panel, Rich broke it at the box's
+    width (#1101). Each line is printed whole, and the terminal wraps it on screen.
+    """
+    if not lines:
+        return
+    console.print(styled_text(f"[bold {color}]{{}}:[/bold {color}]", title))
+    for line in lines:
+        print_command(console, "  {}", line)
+    console.print()
 
 
 def format_rich(result: AggregatedScanResult, console: Console | None = None) -> None:
@@ -333,16 +354,7 @@ def format_rich(result: AggregatedScanResult, console: Console | None = None) ->
         )
     )
 
-    # Findings table. Narrow non-interactive output stacks complete records so
-    # no field is dropped or squeezed into an unreadable vertical stripe. Wide
-    # logs keep the full table; interactive terminals use the compact layout.
-    console.print(
-        _build_findings_table(
-            result,
-            interactive=console.is_terminal,
-            wide=console.width >= _WIDE_TERMINAL_WIDTH,
-        )
-    )
+    _print_findings(result, console)
 
     # Scan info
     _print_scan_info(result, console)
@@ -351,9 +363,27 @@ def format_rich(result: AggregatedScanResult, console: Console | None = None) ->
     if result.has_blocking_findings:
         console.print()
         console.print("[bold]Remediation:[/bold]")
-        console.print("  - For unencrypted .env files: [cyan]envdrift encrypt <file>[/cyan]")
+        print_command(
+            console, "  - For unencrypted .env files: [cyan]envdrift encrypt <file>[/cyan]"
+        )
         console.print("  - For exposed secrets: Rotate the secret immediately")
-        console.print("  - To scan git history: [cyan]envdrift guard --history[/cyan]")
+        print_command(console, "  - To scan git history: [cyan]envdrift guard --history[/cyan]")
+
+
+def _print_findings(result: AggregatedScanResult, console: Console) -> None:
+    """Print the findings in a layout that stays readable at the console's width.
+
+    Narrow non-interactive output stacks complete records, so no field is dropped or
+    squeezed into an unreadable vertical stripe. They are printed as text, which keeps a
+    command in a description on one line (#1101). Wide logs keep the full table, and
+    interactive terminals use the compact one.
+    """
+    interactive, wide = console.is_terminal, console.width >= _WIDE_TERMINAL_WIDTH
+    if interactive or wide:
+        console.print(_build_findings_table(result, interactive=interactive, wide=wide))
+        return
+    for record in _log_records(result):
+        print_message(record, console)
 
 
 def _print_scan_info(result: AggregatedScanResult, console: Console) -> None:

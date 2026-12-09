@@ -25,14 +25,24 @@ from envdrift.core.partial_encryption import (
     push_secrets_only,
     unprotected_reason,
 )
-from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.output.rich import (
+    console,
+    print_error,
+    print_message,
+    print_success,
+    print_warning,
+)
 from envdrift.utils import ensure_gitignore_entries, unignored_paths
 from envdrift.utils.text import styled_text
 
 
 def _print_line(template: str, *values: object) -> None:
-    """Print one line of envdrift's markup, with each value shown as it is."""
-    console.print(styled_text(template, *values))
+    """Print one line of envdrift's markup, with each value shown as it is.
+
+    A value can be an error that tells the user what to run: the command in it is never
+    broken across lines (#1101).
+    """
+    print_message(styled_text(template, *values), console)
 
 
 def _validate_partial_config_or_exit(config: EnvdriftConfig) -> None:
@@ -343,7 +353,7 @@ def push(
         console.print()
         print_warning("Some environments had errors:")
         for error in errors:
-            console.print(Text(f"  • {error}"))
+            print_message(Text(f"  • {error}"), console)
         raise typer.Exit(code=1)
 
     if check:
@@ -366,9 +376,12 @@ def push(
             "Edit source files (.clear and .secret), not the combined file.[/dim]"
         )
     if total_encrypted_files:
-        console.print(
-            "[dim]Secrets-only files are encrypted in place; "
-            "run 'envdrift pull-partial' to edit them.[/dim]"
+        print_message(
+            styled_text(
+                "[dim]Secrets-only files are encrypted in place; "
+                "run 'envdrift pull-partial' to edit them.[/dim]"
+            ),
+            console,
         )
 
 
@@ -512,7 +525,7 @@ def pull_cmd(
     if errors:
         print_warning("Some environments had errors:")
         for error in errors:
-            console.print(Text(f"  • {error}"))
+            print_message(Text(f"  • {error}"), console)
     else:
         print_success("Pull complete! Secret files are now decrypted for editing.")
 

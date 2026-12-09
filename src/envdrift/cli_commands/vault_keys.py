@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING, Never
 
 import typer
 
-from envdrift.output.rich import console, print_error, print_warning
-from envdrift.utils.text import styled_text
+from envdrift.output.rich import console, print_command, print_error, print_warning
 
 if TYPE_CHECKING:
     from .vault_helpers import VaultPullRequest, _BulkPushContext, _PushTarget
@@ -119,12 +118,11 @@ def _refuse_pull_overwrite(env_keys_path: Path, key_name: str) -> Never:
         f"it with the vault's key, and anything encrypted with the local key could not be "
         f"decrypted any more. Nothing was changed."
     )
-    console.print(
-        styled_text(
-            "  Push the local key first (envdrift vault-push), or re-run with --force to "
-            "replace it; --force backs up {} before writing.",
-            env_keys_path.name,
-        )
+    print_command(
+        console,
+        "  Push the local key first (envdrift vault-push), or re-run with --force to "
+        "replace it; --force backs up {} before writing.",
+        env_keys_path.name,
     )
     raise typer.Exit(code=1)
 

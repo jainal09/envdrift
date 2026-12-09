@@ -34,6 +34,7 @@ from envdrift.install_integrity import (
     sha256_file,
     verification_disabled,
 )
+from envdrift.output.rich import print_command
 from envdrift.utils.text import styled_text
 
 # emoji=False so a `:fire:`-like path is printed as it is.
@@ -337,9 +338,10 @@ def _register_current_project() -> None:
         success, message = register_project()
     except RegistryLockError as exc:
         console.print(styled_text("[red]✗[/red] Could not lock the agent registry: {}", exc))
-        console.print(
+        print_command(
+            console,
             "  The agent binary was installed; run "
-            "[bold]envdrift agent register[/bold] to register this project."
+            "[bold]envdrift agent register[/bold] to register this project.",
         )
         raise typer.Exit(1) from exc
     warn_registry_corruption(get_registry(), console)
@@ -414,7 +416,7 @@ def install_agent(
                     "[yellow]⚠ Warning:[/yellow] Agent is currently running. "
                     "Consider stopping it before reinstalling."
                 )
-                console.print(styled_text("  To stop: [bold]{} stop[/bold]", existing))
+                print_command(console, "  To stop: [bold]{} stop[/bold]", existing)
         except (subprocess.TimeoutExpired, OSError):
             # Unable to check status; proceed anyway
             pass
@@ -521,7 +523,7 @@ def install_agent(
             console.print("[green]✓[/green] Auto-start configured")
         else:
             console.print("[yellow]⚠[/yellow] Could not configure auto-start")
-            console.print(styled_text("  Run manually: [bold]{} install[/bold]", install_path))
+            print_command(console, "  Run manually: [bold]{} install[/bold]", install_path)
 
     # Register current project
     if not skip_register:
@@ -543,14 +545,14 @@ def install_agent(
             )
         )
         console.print("  Add it to your shell configuration (~/.bashrc, ~/.zshrc, etc.):")
-        console.print(styled_text('  [bold]export PATH="{}:$PATH"[/bold]', install_dir))
+        print_command(console, '  [bold]export PATH="{}:$PATH"[/bold]', install_dir)
 
     # Final instructions
     console.print("\n[bold green]✓ Installation complete![/bold green]")
     console.print("\nTo start the agent now:")
-    console.print(styled_text("  [bold]{} start[/bold]", install_path))
+    print_command(console, "  [bold]{} start[/bold]", install_path)
     console.print("\nTo check agent status:")
-    console.print("  [bold]envdrift agent status[/bold]")
+    print_command(console, "  [bold]envdrift agent status[/bold]")
 
 
 def _probe_agent_binary(agent_path: str) -> tuple[str | None, str | None]:
@@ -599,7 +601,7 @@ def _print_agent_check(agent_path: str) -> None:
     if broken_reason is not None:
         console.print(styled_text("  [red]✗ Broken installation at: {}[/red]", agent_path))
         console.print(Text(f"  The binary cannot run: {broken_reason}"))
-        console.print("  Run: [bold]envdrift install agent --force[/bold] to reinstall")
+        print_command(console, "  Run: [bold]envdrift install agent --force[/bold] to reinstall")
         return
 
     console.print(Text(f"  ✓ Installed at: {agent_path}"))
@@ -645,7 +647,7 @@ def check_installation() -> None:
         _print_agent_check(agent_path)
     else:
         console.print("  [yellow]✗ Not installed[/yellow]")
-        console.print("  Run: [bold]envdrift install agent[/bold]")
+        print_command(console, "  Run: [bold]envdrift install agent[/bold]")
 
     # Check registry
     console.print("\n[bold]Project Registry:[/bold]")
