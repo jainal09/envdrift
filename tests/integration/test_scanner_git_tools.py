@@ -289,6 +289,12 @@ class TestGitSecretsRealBinary:
         assert any("aws" in f.rule_id for f in result.findings), result.findings
         assert (hook_repo / ".git" / "config").read_text() == hook_config
 
+    @pytest.mark.xfail(
+        sys.platform == "darwin",
+        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
+        strict=False,
+        raises=AssertionError,
+    )
     def test_scan_grades_an_aws_secret_access_key_critical(self, scanner_test_env):
         """git-secrets' AWS provider also flags a secret access key: CRITICAL like gitleaks."""
         work_dir = scanner_test_env["work_dir"]
@@ -333,6 +339,12 @@ class TestGitSecretsRealBinary:
         assert result.findings, "git-secrets reported no history finding"
         assert {f.file_path for f in result.findings} == {work_dir / "prod" / "app.env"}
 
+    @pytest.mark.xfail(
+        sys.platform == "darwin",
+        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
+        strict=False,
+        raises=AssertionError,
+    )
     def test_scan_grades_a_hash_rocket_secret_access_key_critical(self, scanner_test_env):
         """Puppet, Ruby and PHP assign with ``=>``, which git-secrets' AWS pattern matches too.
 
@@ -355,6 +367,12 @@ class TestGitSecretsRealBinary:
             ("git-secrets-aws-secret-key", FindingSeverity.CRITICAL),
         )
 
+    @pytest.mark.xfail(
+        sys.platform == "darwin",
+        reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
+        strict=False,
+        raises=AssertionError,
+    )
     def test_scan_grades_a_region_name_as_a_password_not_an_aws_key(self, scanner_test_env):
         """A flagged line holding the letters "asia" is not an AWS key: HIGH, not CRITICAL.
 
