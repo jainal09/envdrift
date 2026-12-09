@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from pydantic import (
@@ -464,13 +464,22 @@ def _module_from(path: Path, name: str) -> Any:
     return module
 
 
+class _CachedSiblingCase(NamedTuple):
+    """The token the service's own module makes, the one a module cached from elsewhere makes,
+    and whether the app loads the file."""
+
+    own: str
+    cached: str
+    loads: bool
+
+
 @pytest.mark.parametrize(
-    ("own", "cached", "loads"),
-    [("made", "other", True), ("bad", "made", False)],
+    "case",
+    [_CachedSiblingCase("made", "other", True), _CachedSiblingCase("bad", "made", False)],
     ids=["the-services-module-makes-a-valid-token", "the-services-module-makes-a-bad-one"],
 )
 def test_a_module_cached_from_elsewhere_does_not_stand_in_for_the_services_own(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, own: str, cached: str, loads: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _CachedSiblingCase
 ) -> None:
     """The process holds an ``ed1160_sibling`` from another directory when validate runs.
 
@@ -482,9 +491,9 @@ def test_a_module_cached_from_elsewhere_does_not_stand_in_for_the_services_own(
     service, other = tmp_path / "service", tmp_path / "other"
     service.mkdir()
     other.mkdir()
-    (service / "ed1160_sibling.py").write_text(f'TOKEN = "{own}"\n', encoding="utf-8")
+    (service / "ed1160_sibling.py").write_text(f'TOKEN = "{case.own}"\n', encoding="utf-8")
     (service / "ed1160_settings.py").write_text(_TOKEN_SETTINGS, encoding="utf-8")
-    (other / "ed1160_sibling.py").write_text(f'TOKEN = "{cached}"\n', encoding="utf-8")
+    (other / "ed1160_sibling.py").write_text(f'TOKEN = "{case.cached}"\n', encoding="utf-8")
     elsewhere = _module_from(other / "ed1160_sibling.py", "ed1160_sibling")
     monkeypatch.setitem(sys.modules, "ed1160_sibling", elsewhere)
     _without_env(monkeypatch, "ED1160_TOKEN")
@@ -494,13 +503,13 @@ def test_a_module_cached_from_elsewhere_does_not_stand_in_for_the_services_own(
     app = subprocess.run(
         [sys.executable, "-c", start], cwd=service, env=app_env, capture_output=True, text=True
     )
-    assert (app.returncode == 0) is loads, app.stderr
+    assert (app.returncode == 0) is case.loads, app.stderr
     loader = SchemaLoader()
     schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
 
     result = Validator().validate(EnvParser().parse_string(""), schema, False)
 
-    assert result.valid is loads, result.type_errors
+    assert result.valid is case.loads, result.type_errors
     assert sys.modules["ed1160_sibling"] is elsewhere
     assert str(service.resolve()) not in sys.path
 
