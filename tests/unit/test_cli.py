@@ -2738,14 +2738,16 @@ class TestSyncCommand:
         result = runner.invoke(app, [*common_args, "--check-decryption"])
         assert result.exit_code == 1
 
-    def test_sync_check_decryption_without_dotenvx_exits_nonzero(self, monkeypatch):
+    def test_sync_check_decryption_without_dotenvx_exits_nonzero(self, monkeypatch, tmp_path: Path):
         """#473: --check-decryption with dotenvx absent must fail loudly, not exit 0.
 
         Without dotenvx the engine degrades every per-service test to SKIPPED,
         so the run exited 0 having verified nothing - the same
         cannot-verify-downgraded-to-success class the rest of #473 fixes.
         `decrypt --verify-vault` already fails loudly for the identical state.
+        Absent means where the check looks: an empty virtual environment, then PATH (#1100).
         """
+        monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "venv"))
         real_which = shutil.which
         monkeypatch.setattr(
             "shutil.which",
