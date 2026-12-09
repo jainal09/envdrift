@@ -4492,10 +4492,7 @@ def _read_by_another_choice(
     if kind not in ("missing", "extra_forbidden"):
         return False
     given = ns.field_inputs.get(field_name)
-    own = [(rel, is_enc) for name, rel, is_enc in ns.nested_var_order if name == field_name]
-    written = {rel for rel, is_enc in own if not is_enc}
-    sealed = [rel for rel, is_enc in own if is_enc]
-    encrypted = [rel for rel in sealed if _write_reaches(given, rel, written)]
+    encrypted = _encrypted_writes(ns, field_name, given)
     tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
     if not encrypted or tp is None:
         return False
@@ -4503,6 +4500,15 @@ def _read_by_another_choice(
     if kind == "missing":
         return _missing_field_reads_encrypted(tp, tail, keys, given)
     return _extra_key_read_by_path(tp, tail, keys, given)
+
+
+def _encrypted_writes(
+    ns: _NestedConstraintState, field_name: str, given: Any
+) -> list[tuple[str, ...]]:
+    """The paths of the field's encrypted nested variables the source writes into ``given``."""
+    own = [(rel, is_enc) for name, rel, is_enc in ns.nested_var_order if name == field_name]
+    written = {rel for rel, is_enc in own if not is_enc}
+    return [rel for rel, is_enc in own if is_enc and _write_reaches(given, rel, written)]
 
 
 def _write_reaches(
