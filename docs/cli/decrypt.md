@@ -296,7 +296,7 @@ it back (a full disk, for example), the file is left as dotenvx wrote it, never
 cut short. The message then says the file may now hold decrypted plaintext, marks
 it `skip-worktree` so a plain `git add .` won't stage it, and says whether that
 protection worked. When it did not, the advice depends on why:
-`git checkout -- <file>` for a tracked file, or `envdrift encrypt <file>` for a
+`git --literal-pathspecs checkout -- <file>` for a tracked file, or `envdrift encrypt <file>` for a
 file git has no copy of (untracked, or outside a git repository). The git commands
 act on the file the plaintext is in: for a symlink, the file it points to, with
 `git -C <directory>` when that file is not in the current directory.

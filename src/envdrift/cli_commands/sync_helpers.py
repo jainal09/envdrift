@@ -17,6 +17,7 @@ from envdrift.output.rich import console, print_error, print_success, print_warn
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
+from .keys_gitignore import KeysFilesOutOfGit, mapped_keys_files
 from .sync_config_helpers import require_profile_mappings
 
 if TYPE_CHECKING:
@@ -268,15 +269,18 @@ def _sync_pull_keys(
 
     console.print("[bold cyan]Step 1:[/bold cyan] Syncing keys from vault...")
     console.print()
-    try:
-        sync_result = engine.sync_all()
-    except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
-        print_error(f"Sync failed: {exc}")
-        raise typer.Exit(code=1) from None
+    # A keys file the sync writes holds a private key: git must not stage it (#1096).
+    stop = "Setup incomplete: git would stage a private key, so nothing was decrypted"
+    with KeysFilesOutOfGit(mapped_keys_files(context.filtered_config), stop):
+        try:
+            sync_result = engine.sync_all()
+        except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
+            print_error(f"Sync failed: {exc}")
+            raise typer.Exit(code=1) from None
 
-    for service_result in sync_result.services:
-        print_service_sync_status(service_result)
-    print_sync_result(sync_result)
+        for service_result in sync_result.services:
+            print_service_sync_status(service_result)
+        print_sync_result(sync_result)
     if sync_result.has_errors:
         print_error("Setup incomplete due to sync errors")
         raise typer.Exit(code=1)

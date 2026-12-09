@@ -39,7 +39,12 @@ Type validation mirrors what the real app does at startup:
   for `port`). `populate_by_name=True` and `validate_by_name=True` also accept the field's
   own name alongside an alias, and `validate_by_alias=False` binds only the field's name.
   Undeclared empty variables (`LEGACY_FLAG=`) are ignored as extras even under
-  `extra="forbid"`, matching `DotEnvSettingsSource`.
+  `extra="forbid"`, matching `DotEnvSettingsSource`. When `env_prefix` is set, a variable
+  that binds no field but whose name, folded unless `case_sensitive=True`, matches a field's
+  declared name is skipped the same way. With the default `env_prefix_target="variable"`
+  (or `"all"`), `port` binds `MYAPP_PORT` under `env_prefix="MYAPP_"`, so the app skips
+  `PORT=5`, which sets neither `port` nor an extra. Under `"alias"`, `port` binds `PORT`
+  itself.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
@@ -142,7 +147,15 @@ Type validation mirrors what the real app does at startup:
   never writes.
 - A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
   encrypted value, and a field validator sees one for each encrypted field declared before
-  its own, the fields `info.data` holds. No check can read a stand-in, since envdrift does not
+  its own, the fields `info.data` holds. So does a `default_factory` that takes the validated
+  data (`default_factory=lambda data: ...`), for each encrypted field declared before its
+  own, which is all the data pydantic gives it: left out, an encrypted field before it
+  failed on its ciphertext, pydantic then did not call the factory, and the file failed
+  although the app loads it. A field declared after the last such factory gets no stand-in
+  for it, and nor does one that only a factory reads whose own field the file supplies,
+  plainly (a JSON value its `AliasPath` reaches counts) or encrypted: the app never calls
+  that factory, and so it reads no encrypted nested variable either. No check can read a
+  stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
   encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
   validation error from them is not used. One that takes `info` can read the fields declared
@@ -159,10 +172,12 @@ Type validation mirrors what the real app does at startup:
   only once every field is valid, and an optional value was judged by its default, also
   where a field validator read it through `info.data`. With the stand-in they run on every
   plaintext value: `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY`
-  is not `None` passes. A value that a validator of the field's own can make `None` is
-  checked a second time as `None`, and validation fails if the checks then judge the file
-  otherwise: a check of `PORT` run only without a key passed a file whose key decrypts to
-  `disabled`, which its validator makes `None`. So is every encrypted value when the schema
+  is not `None` passes. A value whose field has a validator of its own is checked a second
+  time as `None`, since that validator may make it `None` and envdrift cannot tell which
+  validators can, so any one counts, an identity validator too. Validation fails if the
+  checks then judge the file otherwise: a check of `PORT` run only without a key passed a
+  file whose key decrypts to `disabled`, which its validator makes `None`. So is every
+  encrypted value when the schema
   sets `env_parse_none_str`: pydantic-settings makes `None` of that text for any field,
   whatever its type, before any validator runs, so the `mode="before"` validators see it
   too. Where a field's own checks reject that `None` (its type does, for a field that cannot
@@ -205,15 +220,115 @@ Type validation mirrors what the real app does at startup:
   fails validation, saying the model's validators could not run: its default, even a valid
   one, is not the value the app reads. With a stand-in in place, `validate` never reports
   `PASSED` for checks that did not run; with none, a validator that raises anything but a
-  validation error gives a warning instead (below).
+  validation error fails the file too (below).
 - Field and model validators run against the assembled settings values, and so do
   `model_post_init` and a pydantic v1 style `@root_validator`, even when the schema has no
   other check. A model-level rejection appears as a `Model validation` type error instead
   of a false pass.
-- If custom validation raises an unexpected non-validation exception, and no stand-in was
-  in place (one made for a name whose value is another field's plaintext never reaches the
-  model), validation stays crash-safe and reports only the exception type as a warning;
-  the exception message is omitted because it may contain setting values.
+- A field the file leaves unset is checked with the default the app gives it at startup,
+  even when the schema has no other check: its `default_factory` runs, and the value the
+  factory makes, or a plain default, is validated when the effective `validate_default`
+  says so (on in `BaseSettings`, and settable per field), as in the app. A factory that
+  raises, as one that reads an unset variable with `os.environ["NAME"]` does, fails the file
+  whatever `validate_default` says; one that falls back, as `os.getenv("NAME", "x")` does,
+  passes when its value does. A value the field's type rejects fails it only when the
+  default is validated: a factory's `"eighty"` for an `int`, `API_URL: str = None`, or
+  `float("inf")` under `allow_inf_nan=False`. A default of exactly its field's plain type needs no model build
+  of its own, but a model-level option such as `allow_inf_nan=False` still asks for one,
+  which judges that default too. When the file holds an encrypted value for a field, directly,
+  in a nested variable or inside the JSON value an `AliasPath` reads, the app reads the
+  decrypted value instead of calling the field's factory, so the ciphertext (or, for a
+  nested one, the container it sits in) takes the factory's place in the build, at the end
+  of the `AliasPath` for one, unjudged. For an `AliasPath`, that holds in each layout
+  (below) that gives the path its place: in one where the path misses, as where another
+  field reads a scalar at a spot the path goes on through, the factory runs, as it does in
+  the app with that JSON. The factory of a field the file leaves unset still runs. The
+  model is built with the `--service-dir` first on `sys.path` and the modules of it that
+  importing the schema ran, so a factory that imports a module beside the schema gets the
+  one the app gets. All the
+  `AliasPath`s that read one encrypted variable are laid out together, as one JSON value
+  the decrypted one can be, whatever order the fields are declared in.
+  Indices counted from the start and from the end get slots of their own. Where the fields
+  whose paths end at one spot all take only containers (a `list`, a `dict`, a model, a
+  `RootModel` of one, a `NamedTuple`, which pydantic reads from a list or from a mapping of
+  its fields, or a union of them), the spot holds an empty container of a kind every one of
+  them takes, not the ciphertext, so a container read whole above it sees what they read.
+  Where they all take a scalar, or share no kind of container, the spot holds the
+  ciphertext. At a key or an item inside the value, the fields whose paths end there and
+  each container read whole above it read one value, of a kind of JSON they all take: a
+  scalar, a mapping, a list, or null, which `None`, an optional type and `Literal[None]`
+  take, while `Any` takes every kind. A container read whole says what its items take by
+  its arguments (`list[str]`, `tuple[str, int]`, `dict[str, int]`), and a model by the
+  field that reads the key: any value at a key it ignores, none at one it forbids. Where
+  null is the only kind they share, the ciphertext stands for it, but only where every
+  container read whole above is known to take null there, which a `NamedTuple`, a
+  `TypedDict`, a `Counter`, or a model at a key it keeps as an extra or reads through an
+  `AliasPath` does not say. There `validate` fails such a file even where the app loads
+  the null ([#1193](https://github.com/jainal09/envdrift/issues/1193)). With no kind in
+  common, the spot holds no value, and under a container read whole its key is left out.
+  Where no JSON value suits every path, the layout is one the decrypted JSON can be, and
+  the paths it leaves out miss, so their factories run, as they do in the app with that
+  JSON. The likeliest layout comes first:
+  - a field that reads a plain scalar (`str`, `int`, ...) keeps its spot, and a longer path
+    through that spot misses; a field that can hold an object there reads the one the
+    longer path needs;
+  - a spot read both by key and by index is a mapping or a list, whichever more paths
+    need (a mapping on a tie).
+
+  When the model does not load the likeliest layout, the model is built on the other shapes
+  the decrypted JSON can take: at each spot a scalar, a mapping or a list, and under a
+  container a field reads whole, the same container without a key a path goes on by, a
+  list in which an index from the start and one from the end share an item (which holds a
+  value of a kind they all take, as above), and a list as long
+  as a fixed-length tuple read whole there, the items between the ones the paths read
+  holding any value, and each shorter list, in which the indices past its end miss and their
+  factories run (a `max_length=1` list or a `tuple[str]` read whole leaves `[1]` no item). A
+  list shorter than a whole reader's `min_length` still passes, since the decrypted JSON can
+  add the items, unless an index was left out of it, or an index from each end shares an
+  item in it, which more items would part, or an index from the end reads it while it is
+  shorter than a fixed-length tuple read whole there, which more items would move. The file
+  passes
+  when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
+  factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
+  shape that loads says only that the decrypted JSON can have that shape. Its values are
+  still ciphertext, so the checks on them, such as a `min_length` on a decrypted value, do
+  not run, and the app can still reject the plaintext. An error against a shape a layout
+  made up is not dropped with the field's other errors: a `list[str]` read whole at a spot
+  laid out as a mapping for a longer path, a model that forbids a key laid out for another
+  path, or one that needs a key a layout left out. A union read whole there passes when one
+  of its members takes that kind of container: `dict[str, int] | list[str]` takes the
+  mapping laid out for a longer path. Each layout suits one member at every key or item
+  it lays out, as the plaintext must: `tuple[str, list[str]] | tuple[list[str], str]` read
+  whole takes no `str` at both items. Another member's refusal of an item still fails a
+  layout, though ([#1194](https://github.com/jainal09/envdrift/issues/1194)). When no shape loads, the file fails with the likeliest
+  layout's errors, and such an error says no shape `validate` tried serves every field that
+  reads the value. Past 64 shapes, none of which loads, or a path of a field with a
+  `default_factory` that reads an index past 1000 from either end of a value the app
+  JSON-decodes, the file fails, as `validate` cannot judge it. A value the app keeps as
+  text (below) is laid out as no JSON, so its paths miss, whatever index they read. A
+  field with no factory takes no part in the layout: its value stays unjudged, as for any
+  encrypted value. The layout trials
+  build the model once for each shape tried, and the build that decides is the one the
+  result comes from, so a model whose own code keeps state across builds (a
+  `default_factory` that counts, or one that works only once) sees one trial build when the
+  likeliest layout loads, and more only when an encrypted value's shape is ambiguous. The
+  checks of an encrypted value as `None` (above) build the model again on top of that:
+  whenever the field has a validator of its own (any one, an identity validator too), and
+  under `env_parse_none_str`. The app decodes such a variable as the last field declared to
+  read it does, through the alias choice the file serves it by: under `NoDecode`, or
+  `enable_decoding=False` without `ForceDecode`, that field keeps the
+  decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
+  `validate` too. Past the kinds of JSON above, when two fields read one encrypted value
+  with types no one value satisfies (an `int` and a `list[str]` without factories, or a
+  `Literal["a"]` and a `Literal["b"]`), `validate` does not yet catch it
+  ([#1188](https://github.com/jainal09/envdrift/issues/1188)).
+- If building the model raises an unexpected non-validation exception (from a validator,
+  `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
+  name whose value is another field's plaintext never reaches the model), validation stays
+  crash-safe and fails the file with a `Model validation` error that names only the
+  exception type: that code runs when the app builds its settings from the file. The
+  exception message is omitted because it may contain setting values; re-run the model
+  directly to see it.
 - dotenvx's `DOTENV_PUBLIC_KEY*` artifact is exempt from the extra-variable check
   and the sensitive-name warning, so encrypted files validate cleanly against an
   `extra="forbid"` schema.
@@ -362,6 +477,12 @@ NEW_API_KEY="encrypted:YOUR_VALUE_HERE"
 DATABASE_URL=
 ```
 
+A missing optional variable is written commented out, with its default (`# WORKERS=4`).
+The template does not call a `default_factory` to show the default it makes: the line is
+`# TAGS=`, under a `# default: from default_factory` comment. Validation itself still
+calls the factory of a field the file leaves unset, in the model it builds, as the app's
+startup does.
+
 Each variable is written under the name its field binds to, so the template works once
 pasted into the file: `MYAPP_DATABASE_URL=` for a field `DATABASE_URL` under
 `env_prefix="MYAPP_"`, and the alias for an aliased field (prefixed when
@@ -506,6 +627,10 @@ MISSING OPTIONAL VARIABLES (have defaults):
   * WORKERS (default: 4)
 ```
 
+A default that a `default_factory` makes is shown as `(default: from default_factory)`:
+`-v` does not call the factory to show it. Validation itself still calls the factory of a
+field the file leaves unset, in the model it builds, as the app's startup does.
+
 ## Schema Requirements
 
 Your Pydantic Settings class should be importable. If you have module-level code that instantiates settings, check for `ENVDRIFT_SCHEMA_EXTRACTION`:
@@ -532,8 +657,8 @@ else:
 | Missing required vars              | Error         | Fields without defaults must exist                   |
 | Type mismatches                    | Error         | Values must be accepted by pydantic for the type     |
 | Field/model validator rejection    | Error         | Custom Pydantic validators must accept the settings  |
-| Unexpected validator exception     | Warning       | Type is reported without echoing its potentially sensitive message |
-| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, or none reaches its field |
+| Unexpected model-build exception   | Error         | A validator, `model_post_init` or `default_factory` raised; only the exception type is reported |
+| Model checks that could not run    | Error         | A check read an encrypted value or removed its stand-in, the stand-in stopped them, none could be built, none reaches its field, or more shapes of an encrypted JSON value than `validate` tries could serve the fields that read it |
 | Empty values for non-str fields    | Error         | `PORT=` crashes a real `int` field at startup        |
 | Complex fields with invalid JSON   | Error         | `list`/`dict`/nested fields are JSON-decoded         |
 | Extra vars (with `extra="forbid"`) | Error         | Unknown variables not allowed (`DOTENV_PUBLIC_KEY*` exempt) |

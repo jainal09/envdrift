@@ -273,15 +273,20 @@ Common rule IDs:
 > protects. The fix is **not** to encrypt the key file; remove it from git
 > (`git rm --cached <path>`), rotate the exposed key(s), and add `.env.keys` to
 > `.gitignore` (`envdrift push` / `pull-partial` do this automatically). The
-> finding gives that command with the key file's path, such as
-> `git --literal-pathspecs rm --cached 'my svc/.env.keys'`, so it runs as printed from
-> where guard ran; `--literal-pathspecs` keeps git from reading a `*` in the path as a
-> pattern that names other files too. The `unencrypted-env-file` finding names its file
-> the same way in `envdrift encrypt <path>`. git tracks a symlink under its own path,
-> apart from the file it leads to. For a key file that is a symlink, guard follows the link
-> to the file git tracks, so the command names that file and runs git in its folder, such
-> as `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a link to
-> `my svc/.env.keys`. If git tracks the link too, untrack it as well
+> finding gives that command for the key file's own folder, such as
+> `git -C 'my svc' --literal-pathspecs rm --cached .env.keys`, so it runs as printed from
+> where guard ran: git runs in that folder, where it finds the repository that tracks the
+> file, a submodule's say, whose files the superproject's git refuses to untrack.
+> `--literal-pathspecs` keeps git from reading a `*` in the name as a pattern that names
+> other files too. The `unencrypted-env-file` finding names its file by its path in
+> `envdrift encrypt <path>`. git tracks a symlink under its own path, apart from the file it
+> leads to. For a key file reached through a symlink (the key file itself, or a folder
+> guard scans), guard follows the link to the file git tracks, so the command names that
+> file in its own folder, `git -C 'my svc' --literal-pathspecs rm --cached .env.keys` for a
+> link to `my svc/.env.keys`, never the path through the link. For a file
+> `guard --staged` scans, it names the staged file's folder, or, when that folder was
+> deleted after the file was staged, the nearest one that still exists and the path below
+> it. If git tracks the link too, untrack it as well
 > (`git --literal-pathspecs rm --cached <link>`): in a clone without the key file the link
 > is broken, and dotenvx replaces it with a file that holds a new key, which
 > `git commit -a` then commits. On Windows, a path that cmd.exe or PowerShell would still

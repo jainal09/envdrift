@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import functools
 import inspect
+import itertools
 import json
 import re
 import sys
 import threading
-from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
+from collections import OrderedDict, defaultdict, deque
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, is_dataclass, replace
 from decimal import Decimal
 from enum import Enum
@@ -55,6 +70,7 @@ from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
     _peel_annotation_step,
+    _root_model_field,
     _unwrap_annotation,
     coerce_env_value,
     decoding_disabled,
@@ -67,7 +83,12 @@ from envdrift.core.parser import (
     EnvVar,
     strip_backtick_quotes,
 )
-from envdrift.core.schema import FieldMetadata, SchemaMetadata, _has_pre_type_model_validator
+from envdrift.core.schema import (
+    FieldMetadata,
+    SchemaMetadata,
+    _has_pre_type_model_validator,
+    service_dir_on_path,
+)
 
 SettingsError: type[Exception] = getattr(
     pydantic_settings,
@@ -507,6 +528,15 @@ def _no_key_note(var_name: str, names: tuple[str, ...], nested: tuple[str, ...])
     return _comment_lines(f"{var_name} is not in this template: " + ", and ".join(reasons))
 
 
+def _factory_note(fm: FieldMetadata | None) -> list[str]:
+    """The comment naming the ``default_factory`` that makes ``fm``'s default, if one does.
+
+    The template shows no default a factory makes: showing it would mean calling the
+    factory, which is the app's code (#1099).
+    """
+    return ["# default: from default_factory"] if fm and fm.default_factory is not None else []
+
+
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
     """Warn that the app may not see the first key of a BOM-saved file.
 
@@ -605,11 +635,19 @@ def _is_declared_or_exempt_var(
     schema_names: set[str],
     nested_prefixes: tuple[str, ...],
 ) -> bool:
-    """Whether ``name`` is bound by the schema or exempt from extra-var reporting."""
+    """Whether ``name`` is bound by the schema or exempt from extra-var reporting.
+
+    ``DotEnvSettingsSource`` passes no empty value through as an extra, and, with an
+    ``env_prefix`` set, no name that is a field's name as declared once folded (unless the
+    schema is case-sensitive): ``PORT=5`` for ``port`` under ``env_prefix="APP_"`` was an
+    extra, which failed a file the app loads under ``extra="forbid"`` (#1134).
+    """
     norm_name = _normalize_env_name(name, schema.case_sensitive)
     if norm_name in schema_names:
         return True
     if env_var.value == "" or is_dotenvx_public_key_var(name):
+        return True
+    if schema.env_prefix and norm_name in schema.fields:
         return True
     return bool(nested_prefixes) and norm_name.startswith(nested_prefixes)
 
@@ -911,7 +949,8 @@ class _NestedConstraintState:
     # The input key each field's nested pass writes its value under.
     field_keys: dict[str, str] = field(default_factory=dict)
     # Each field's encrypted nested variables, which the model's own checks cannot run on:
-    # reported once the pass knows the model reads them.
+    # reported once the pass knows the model reads them, and which fields the file supplies
+    # (``_record_nested_own_checks_errors``).
     own_check_vars: dict[str, list[EnvVar]] = field(default_factory=dict)
     # Fields whose nested input the source merges into a JSON value they read by a multi-part
     # ``AliasPath`` (#1133). The path matches its keys as the variables give them, exactly.
@@ -1792,15 +1831,22 @@ def _model_takes_key(model: type[pydantic.BaseModel], key: str, case_sensitive: 
 
 
 def _record_nested_own_checks_errors(
-    state: _NestedConstraintState, result: ValidationResult
+    schema: SchemaMetadata,
+    state: _NestedConstraintState,
+    supplied: Collection[str],
+    result: ValidationResult,
 ) -> None:
     """Fail closed on the encrypted nested inputs the model reads, if it has its own checks.
 
     Recorded once the nested pass knows what the model reads: ``DB=NIL`` reaches it as
-    None, whole, so an encrypted ``DB__TYPO`` beside it stops no check from running.
+    None, whole, so an encrypted ``DB__TYPO`` beside it stops no check from running. And
+    once it knows the fields the file supplies (``supplied``), whose factories never run:
+    a ``label`` given by ``LABEL__X=ready`` was not yet known to be, and its data factory
+    failed a file the app loads (#1160 review).
     """
     for field_name, enc_vars in state.own_check_vars.items():
-        _record_nested_own_checks_error(field_name, enc_vars, result)
+        if schema.own_checks_read(field_name, supplied):
+            _record_nested_own_checks_error(field_name, enc_vars, result)
 
 
 def _record_nested_own_checks_error(
@@ -1980,7 +2026,7 @@ def _ciphertext_parent_overrides(
 ) -> tuple[str, Any] | None:
     """The plaintext nested overrides of a ciphertext parent, to validate: key and value."""
     state.no_stand_in.add(field_name)
-    if schema.has_own_checks:
+    if schema.own_checks_read(field_name):
         state.own_check_vars[field_name] = nested_vars
     if not plain_vars:
         return None
@@ -2035,7 +2081,7 @@ def _collect_nested_constraint_values(
             if overrides and not _key_written_later(overrides[0], later, owners, ciphertext_fields):
                 values[overrides[0]] = overrides[1]
             continue
-        if enc_vars and schema.has_own_checks:
+        if enc_vars and schema.own_checks_read(field_name):
             state.own_check_vars[field_name] = enc_vars
         resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
         if resolved is not None:
@@ -2450,6 +2496,1054 @@ def _add_stand_ins(
     return {name for names in free.values() for name in names}
 
 
+# Where one ciphertext goes: the rest of its field's ``AliasPath`` after the key, the
+# ciphertext, and the kinds of JSON the field reads where the path ends (``_shape_of``).
+_Placement = tuple[tuple[Any, ...], str, frozenset[Any]]
+
+# The shape of a field that reads a scalar where its path ends.
+_SCALAR: frozenset[Any] = frozenset({"scalar"})
+
+# The kinds of JSON a container is, and every kind a field that takes any value reads.
+_CONTAINER_KINDS = frozenset({"mapping", "list"})
+_EVERY_KIND: frozenset[Any] = frozenset({"scalar", "mapping", "list", "null"})
+
+# What the items of a container read that its type does not say (``_said_of``): any kind,
+# for all validate knows, but no null it can vouch for (``_takes_null_at``).
+_UNSAID: frozenset[Any] = _EVERY_KIND | {"unsaid"}
+
+# What lays out the value of one spot (``_layouts``): its placements, then those going on.
+_LayoutKind = Callable[[list[_Placement], list[_Placement]], Iterator[Any]]
+
+# The most layouts of the factory fields' ciphertexts the model is built on
+# (``_input_the_model_loads``).
+_MAX_LAYOUTS = 64
+
+# The farthest index, from either end, into a list of an encrypted JSON value that a layout
+# makes room for (``_too_far``).
+_MAX_INDEX = 1000
+
+
+class _LaidOutText(str):
+    """A ciphertext a layout put where the paths reaching it end (``_leaf_layouts``)."""
+
+    __slots__ = ()
+
+
+class _LaidOutDict(dict):
+    """A mapping a layout made up for the paths that go on through it by key.
+
+    ``omitted`` holds the keys left out of it on purpose: the paths through them miss.
+    ``accepted`` holds the kinds every field that reads it whole takes (``_accepted_here``),
+    and ``name`` the key or index it sits under (``_name_children``).
+    """
+
+    def __init__(
+        self,
+        entries: Iterable[tuple[Any, Any]] = (),
+        omitted: Iterable[Any] = (),
+        accepted: frozenset[Any] = frozenset(),
+    ):
+        super().__init__(entries)
+        self.omitted = frozenset(omitted)
+        self.accepted = accepted
+        self.name: Any = None
+
+
+class _LaidOutList(list):
+    """A list a layout made up for the paths that go on through it by index.
+
+    ``omitted``, ``accepted`` and ``name`` are as for a ``_LaidOutDict``. ``closed`` marks a
+    list in which an index from the start and one from the end share an item: with more
+    items, they would read two (``_wants_what_was_omitted``).
+    """
+
+    def __init__(
+        self,
+        items: Iterable[Any] = (),
+        omitted: Iterable[Any] = (),
+        accepted: frozenset[Any] = frozenset(),
+        closed: bool = False,
+    ):
+        super().__init__(items)
+        self.omitted = frozenset(omitted)
+        self.accepted = accepted
+        self.closed = closed
+        self.name: Any = None
+
+
+# The kind of JSON each container a layout makes up is.
+_KIND_OF: dict[type, str] = {_LaidOutDict: "mapping", _LaidOutList: "list"}
+
+
+@dataclass(frozen=True)
+class _LayoutTrial:
+    """A build of the model on one layout, judged as the constraint pass judges its errors."""
+
+    model: type[BaseSettings]
+    schema: SchemaMetadata
+    left_out: Collection[str]
+    stand_ins: Collection[str]
+    nested_state: _NestedConstraintState
+    missing_required: Collection[str]
+    guarded: bool
+
+    def build(self, values: Mapping[str, Any]) -> _BuildOutcome:
+        """What building the model on ``values`` gives: the model, or what the build raised.
+
+        Built on a copy (``_fresh_input``), as a ``mode="before"`` validator may change what
+        it gets.
+        """
+        try:
+            with _guard_stand_in_type(self.guarded):
+                return _BuildOutcome(built=_build_model(self.model, _fresh_input(values)))
+        except Exception as exc:
+            return _BuildOutcome(error=exc)
+
+    def loads(self, outcome: _BuildOutcome) -> bool:
+        """Whether a build that gave ``outcome`` loaded the model but for errors validate drops.
+
+        A build that raised anything but a validation error did not.
+        """
+        from pydantic import ValidationError
+
+        if outcome.error is None:
+            return True
+        if not isinstance(outcome.error, ValidationError):
+            return False
+        judged = ValidationResult(valid=False, missing_required=set(self.missing_required))
+        _record_constraint_errors(
+            self.schema, outcome.error, judged, self.left_out, self.stand_ins, self.nested_state
+        )
+        return not judged.type_errors
+
+
+@dataclass(frozen=True)
+class _BuildOutcome:
+    """What one build of the model gave: the model built, or what the build raised."""
+
+    built: Any = None
+    error: Exception | None = None
+
+    def result(self) -> Any:
+        """The model built, or what the build raised, raised again."""
+        if self.error is not None:
+            raise self.error
+        return self.built
+
+
+def _built(
+    outcome: _BuildOutcome | None, model: type[BaseSettings], values: dict[str, Any], guarded: bool
+) -> Any:
+    """The model built from ``values``: the build a layout trial already ran, else a new one.
+
+    A model is built once per layout: built again, a ``default_factory`` or hook that keeps
+    state ran twice where the app runs it once (#1160 review).
+    """
+    if outcome is not None:
+        return outcome.result()
+    with _guard_stand_in_type(guarded):
+        return _build_model(model, values)
+
+
+def _factory_placements(
+    schema: SchemaMetadata,
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    stand_ins: Collection[str],
+    present: Collection[str] = (),
+) -> dict[str, list[_Placement]]:
+    """Where the ciphertext of each encrypted field a ``default_factory`` serves goes, by key.
+
+    Only for a field with no stand-in. Left out, the field took its default in the build, so
+    its factory ran where the app, which reads the decrypted value, never calls it: a factory
+    that raised failed a file the app loads (#1098 review). The ciphertext keeps the factory
+    from running. What the field makes of it is dropped with the field's other errors, as it
+    stays left out. It goes where the field reads it: for a key that heads the field's
+    ``AliasPath``, at the end of the path (``{"token": ...}`` under ``PAYLOAD`` for
+    ``AliasPath("PAYLOAD", "token")``). An encrypted nested leaf needs none of this: its
+    field's key holds the container seeded for it (``_store_nested_field_value``), so its
+    factory does not run.
+    """
+    by_key: dict[str, list[_Placement]] = {}
+    for field_name, (input_key, ciphertext) in ciphertext_fields.items():
+        field_meta = schema.fields[field_name]
+        if field_name in stand_ins or field_meta.default_factory is None:
+            continue
+        tail = _alias_path_tail(schema, field_name, input_key)
+        by_key.setdefault(input_key, []).append((tail, ciphertext, _shape_of(field_meta)))
+    return {
+        key: placements if _key_decoded(schema, key, present) else _as_text(placements)
+        for key, placements in by_key.items()
+    }
+
+
+def _as_text(placements: list[_Placement]) -> list[_Placement]:
+    """One leaf for all of ``placements``: the key's value is text, not JSON.
+
+    Every ``AliasPath`` into it misses, and the factories of those fields run, in the app
+    too: where the app does not JSON-decode the key (``_key_decoded``), or past
+    ``_MAX_INDEX`` (``_too_far``), where validate fails the file anyway.
+    """
+    return [((), ciphertext, _SCALAR) for _, ciphertext, _ in placements]
+
+
+def _key_decoded(schema: SchemaMetadata, key: str, present: Collection[str] = ()) -> bool:
+    """Whether the app JSON-decodes the value of ``key`` before its fields read it.
+
+    pydantic-settings prepares the value for each field that reads the key, in the order the
+    fields are declared, and keeps the last one's. It is decoded for a complex field, or one
+    that reads inside it through an ``AliasPath``, unless ``NoDecode`` or
+    ``enable_decoding=False`` keeps it text for that field: there an ``AliasPath`` into it
+    missed in the app, while validate laid out a value for it (#1160 review).
+    """
+    readers = [fm for fm in schema.fields.values() if _key_read(fm, key, present) == key]
+    if not readers:
+        return True
+    last = readers[-1]
+    if decoding_disabled(last.type_metadata, schema.enable_decoding, last.field_type):
+        return False
+    complex_value = field_complexity(last.field_type, last.type_metadata)[0]
+    return complex_value or bool(_alias_path_tail(schema, last.name, key))
+
+
+def _key_read(field_meta: FieldMetadata, key: str, present: Collection[str]) -> str | None:
+    """The key the app reads ``field_meta`` by, where ``key`` is one of its input keys.
+
+    The first of its input keys the file holds (``present``): a later ``AliasChoices("OTHER",
+    "PAYLOAD")`` field the file serves through ``OTHER`` leaves ``PAYLOAD`` to the fields
+    before it, and the app decodes it for them (#1160 review). ``key`` itself when
+    ``present`` is not known.
+    """
+    keys = _field_input_keys(field_meta)
+    if key not in keys:
+        return None
+    return next((name for name in keys if name in present), key)
+
+
+def _shape_of(field_meta: FieldMetadata) -> frozenset[Any]:
+    """The kinds of JSON the field reads where its path ends (``_container_kinds``).
+
+    Only ``"scalar"`` for a ``Json`` field, which decodes text of its own.
+    """
+    if _decodes_text(field_meta.type_metadata):
+        return _SCALAR
+    return _container_kinds(field_meta.field_type)
+
+
+def _decodes_text(metadata: Iterable[Any]) -> bool:
+    """Whether ``metadata`` holds pydantic's ``Json``, whose field reads JSON text."""
+    return any(isinstance(marker, pydantic.Json) for marker in metadata)  # type: ignore[misc]
+
+
+def _container_kinds(annotation: Any, items: bool = True) -> frozenset[Any]:
+    """The kinds of JSON the app's value for ``annotation`` can be, one per union member.
+
+    ``"mapping"``, ``"list"``, ``"scalar"`` or ``"null"`` (``_kinds_of_one``), with markers
+    beside ``"list"`` for the items (``_fixed_items``, ``_item_kinds``) unless ``items`` is
+    false. A ``RootModel`` reads what its ``root`` reads, and a union what each member reads,
+    ``None`` null (``_union_kinds``). The kinds of an item carry no markers of their own: only
+    its kinds are asked of it, and a type that holds itself, as ``type Tree = list[Tree]``
+    or a ``RootModel[list[Tree]]``, told its items' items until ``RecursionError`` (#1160
+    review).
+    """
+    inner, markers = _unwrap_annotation(annotation)
+    if _decodes_text(markers):
+        return _SCALAR
+    root = _root_model_field(inner)
+    if root is not None and root.annotation is not None:
+        return _container_kinds(root.annotation, items)
+    if get_origin(inner) in (Union, UnionType):
+        return _union_kinds(get_args(inner), items)
+    return _kinds_of_one(inner, items)
+
+
+def _union_kinds(members: tuple[Any, ...], items: bool) -> frozenset[Any]:
+    """The kinds of JSON a union reads: those of any member, and with ``items`` each member's
+    own beside them (``("members", ...)``), as a layout must suit one member whole
+    (``_members_of``)."""
+    kinds = [_container_kinds(member, items) for member in members]
+    merged = frozenset().union(*kinds)
+    return merged | {("members", tuple(kinds))} if items else merged
+
+
+def _kinds_of_one(annotation: Any, items: bool = True) -> frozenset[Any]:
+    """The kinds of JSON one type that is no union reads.
+
+    Null for ``None``, every kind for ``Any`` or ``object``, a ``Literal``'s values' kinds.
+    A ``str | None`` and a ``list[str] | None`` share null: where they read one item, the
+    app loads ``[null]``, and taken for a scalar and a list alone they shared nothing (#1160
+    review). A ``NamedTuple`` reads a list or a mapping (``_NAMED_TUPLE``).
+    """
+    if annotation in (Any, object):
+        return _ANY_KINDS
+    if annotation in (None, type(None)):
+        return frozenset({"null"})
+    if get_origin(annotation) is Literal:
+        return frozenset("null" if value is None else "scalar" for value in get_args(annotation))
+    if _is_named_tuple(annotation):
+        return _NAMED_TUPLE
+    told = _item_kinds(annotation) if items else ()
+    return frozenset({_kind_of(annotation), *_fixed_items(annotation), *told})
+
+
+# The kinds of JSON ``Any`` reads: every one, holding any value.
+_ANY_KINDS = _EVERY_KIND | {("each", _EVERY_KIND), ("values", _EVERY_KIND)}
+
+# The kinds of JSON a ``NamedTuple`` reads: pydantic takes its items in order or a mapping of
+# them by name, and what each reads its arguments do not say (``_UNSAID``). Taken for a list
+# alone, ``{"a": "x"}`` for one read whole beside a ``list[str]`` at ``[0]`` failed (#1160
+# review).
+_NAMED_TUPLE: frozenset[Any] = frozenset(
+    {"list", "mapping", ("each", _UNSAID), ("values", _UNSAID)}
+)
+
+
+def _is_named_tuple(annotation: Any) -> bool:
+    """Whether ``annotation`` is a ``NamedTuple`` class: a tuple with named fields."""
+    return (
+        isinstance(annotation, type)
+        and issubclass(annotation, tuple)
+        and hasattr(annotation, "_fields")
+    )
+
+
+def _item_kinds(annotation: Any) -> tuple[tuple[Any, ...], ...]:
+    """What the items of a container type read, beside its kind (``_kinds_said``).
+
+    ``("at", i, kinds)`` for each item of a fixed tuple, ``("model", model)`` for a model,
+    whose fields say what each key reads (``_model_kinds_at``), and what every item of
+    another container reads (``_uniform_items``).
+    """
+    args = get_args(annotation)
+    origin = get_origin(annotation) or annotation
+    if origin is tuple and _fixed_arguments(args):
+        return tuple(("at", index, _container_kinds(arg, False)) for index, arg in enumerate(args))
+    model = _nested_model_class(origin)
+    if model is not None:
+        return (("model", model),)
+    return _uniform_items(_kind_of(annotation), origin, args)
+
+
+def _uniform_items(kind: str, origin: Any, args: tuple[Any, ...]) -> tuple[tuple[Any, ...], ...]:
+    """``("each", kinds)`` for the items of a list type and ``("values", kinds)`` for the
+    values of a mapping type, as its arguments say (``_said_of``); nothing for a scalar."""
+    if kind == "list":
+        return (("each", _said_of(origin, _PLAIN_LISTS, args[:1])),)
+    if kind == "mapping":
+        return (("values", _said_of(origin, _PLAIN_MAPPINGS, args[1:2])),)
+    return ()
+
+
+# The list and mapping types whose items all read the one type they are given.
+_PLAIN_LISTS = frozenset(
+    {list, tuple, set, frozenset, deque, Sequence, MutableSequence, AbstractSet, MutableSet}
+)
+_PLAIN_MAPPINGS = frozenset({dict, Mapping, MutableMapping, defaultdict, OrderedDict})
+
+
+def _said_of(origin: Any, plain: frozenset[Any], args: tuple[Any, ...]) -> frozenset[Any]:
+    """The kinds of JSON the items of a container read: those of the type in ``args``.
+
+    Every kind for a bare one, and ``_UNSAID`` for a container that is no ``plain`` one,
+    such as a ``TypedDict``, a ``Counter`` or a subclass of ``list``, whose items read what
+    the arguments do not say.
+    """
+    if origin not in plain:
+        return _UNSAID
+    return _container_kinds(args[0], False) if args else _EVERY_KIND
+
+
+def _fixed_items(annotation: Any) -> tuple[tuple[str, int], ...]:
+    """``(("items", n),)`` for a tuple of ``n`` fixed items, whose JSON list has ``n``, else ``()``."""
+    if get_origin(annotation) is not tuple:
+        return ()
+    args = get_args(annotation)
+    return (("items", len(args)),) if _fixed_arguments(args) else ()
+
+
+def _fixed_arguments(args: tuple[Any, ...]) -> bool:
+    """Whether a tuple's arguments fix its items: some, and no ``...`` among them."""
+    return bool(args) and ... not in args
+
+
+def _kind_of(annotation: Any) -> str:
+    """The kind of JSON the app's value for one type is (``_container_kinds``).
+
+    ``"scalar"`` for a type the app takes no JSON for. A complex one is a container
+    (``field_complexity``): a sequence or a set reads a list, and a model, a mapping or a
+    dataclass a mapping.
+    """
+    if not field_complexity(annotation)[0]:
+        return "scalar"
+    origin = get_origin(annotation) or annotation
+    sequence = isinstance(origin, type) and issubclass(origin, (Sequence, AbstractSet))
+    return "list" if sequence else "mapping"
+
+
+def _with_factory_ciphertexts(
+    trial: _LayoutTrial,
+    values: dict[str, Any],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    result: ValidationResult,
+) -> tuple[dict[str, Any], _BuildOutcome | None]:
+    """``values`` with the ciphertexts of ``_factory_placements`` laid out under their keys.
+
+    All the paths that read one key are laid out at once (``_layouts``), so no field's place
+    hangs on the order the fields are declared in, and a value already under the key is kept
+    (``_kept_over``). The paths can find their values in more than one shape of the key's
+    JSON: the input is the first the model loads, else the likeliest
+    (``_input_the_model_loads``). One shape alone failed a file the app loads in another, and
+    an error against a shape it made up was dropped, which passed a file no JSON serves
+    (#1160 review). Past ``_MAX_LAYOUTS`` shapes, none of which loads, validate cannot judge
+    the file, which fails. With the input comes the trial's build of it, when one ran, for
+    ``_built`` to keep.
+    """
+    present = {*values, *(input_key for input_key, _ in ciphertext_fields.values())}
+    by_key = _factory_placements(trial.schema, ciphertext_fields, trial.stand_ins, present)
+    far = _too_far(by_key)
+    if far:
+        result.type_errors.setdefault(MODEL_ERROR_KEY, _too_far_message(far))
+        by_key = {key: _as_text(by_key[key]) if key in far else by_key[key] for key in by_key}
+    cut: list[bool] = []
+    token = _SEARCH_CUT.set(cut)
+    try:
+        inputs = _factory_inputs(values, by_key)
+        chosen, outcome, untried = _input_the_model_loads(trial, inputs, cut)
+    finally:
+        _SEARCH_CUT.reset(token)
+    if untried:
+        result.type_errors.setdefault(MODEL_ERROR_KEY, _untried_layouts(by_key))
+    return chosen, outcome
+
+
+def _too_far(by_key: Mapping[str, list[_Placement]]) -> list[str]:
+    """The keys a path reads at an index past ``_MAX_INDEX``, from either end.
+
+    A list that long is laid out item by item: ``AliasPath("PAYLOAD", 10_000_000)`` made one
+    of ten million items, which validate cannot judge in reasonable time (#1160 review).
+    """
+    steps = {
+        key: [step for tail, _, _ in placements for step in tail]
+        for key, placements in by_key.items()
+    }
+    return sorted(key for key, found in steps.items() if any(_far(step) for step in found))
+
+
+def _far(step: Any) -> bool:
+    """Whether ``step`` is an index past ``_MAX_INDEX`` from either end."""
+    return isinstance(step, int) and abs(step) > _MAX_INDEX
+
+
+def _too_far_message(keys: Collection[str]) -> str:
+    """Why the file fails when a path reads past ``_MAX_INDEX`` (``_too_far``)."""
+    return (
+        f"a field with a default_factory reads the encrypted {', '.join(keys)} at an index past "
+        f"{_MAX_INDEX}, more items than validate lays out, so it could not judge this file"
+    )
+
+
+def _input_the_model_loads(
+    trial: _LayoutTrial, inputs: Iterator[dict[str, Any]], cut: Collection[bool] = ()
+) -> tuple[dict[str, Any], _BuildOutcome | None, bool]:
+    """The first of ``inputs`` the model loads, else the first; its build; whether some went untried.
+
+    With one input, nothing is built here. Else the first, the likeliest layout, is built
+    first, and the others only when the model does not load it, ``_MAX_LAYOUTS`` in all at
+    most. The file passes when the model loads any: the app loads it when its decrypted
+    JSON has that shape. A model whose own code keeps state across builds sees one build
+    per layout tried. When the search left layouts out (``cut``, ``_live``), the first is
+    built even alone, and the ones tried not loading say some went untried.
+    """
+    first = next(inputs)
+    others = itertools.islice(inputs, _MAX_LAYOUTS)
+    second = next(others, None)
+    if second is None and not cut:
+        return first, None, False
+    first_outcome = trial.build(first)
+    if trial.loads(first_outcome):
+        return first, first_outcome, False
+    rest = others if second is None else itertools.chain([second], others)
+    for tried, values in enumerate(rest, start=2):
+        if tried > _MAX_LAYOUTS:
+            return first, first_outcome, True
+        outcome = trial.build(values)
+        if trial.loads(outcome):
+            return values, outcome, False
+    return first, first_outcome, bool(cut)
+
+
+def _untried_layouts(by_key: Mapping[str, list[_Placement]]) -> str:
+    """Why the file fails when ``_input_the_model_loads`` stopped before the model loaded."""
+    return (
+        "the fields with a default_factory that read the encrypted "
+        f"{', '.join(sorted(by_key))} can find their values in more than {_MAX_LAYOUTS} shapes "
+        "of its JSON, and the model loads none of those validate tried, so it could not judge "
+        "this file"
+    )
+
+
+def _factory_inputs(
+    values: dict[str, Any], by_key: Mapping[str, list[_Placement]]
+) -> Iterator[dict[str, Any]]:
+    """``values`` with each key of ``by_key`` holding a layout of its placements, likeliest first."""
+    options = [functools.partial(_layouts, group) for group in by_key.values()]
+    for laid_out in _each_combination(options):
+        held = dict(zip(by_key, laid_out, strict=True))
+        _name_children(held)
+        yield {
+            **values,
+            **{key: _kept_over(values.get(key, _UNSET), value) for key, value in held.items()},
+        }
+
+
+def _alias_path_tail(schema: SchemaMetadata, field_name: str, input_key: str) -> tuple[Any, ...]:
+    """What follows ``input_key`` in the ``AliasPath`` the field reads it by, or ``()``.
+
+    Empty for a key the field reads whole: its name, a plain alias, or a path of one name.
+    """
+    field_meta = schema.fields[field_name]
+    if schema.model_class is None or _nested_binding_for_input_key(field_meta, input_key) is None:
+        return ()
+    info = schema.model_class.model_fields[field_name]
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    choices = alias.choices if isinstance(alias, pydantic.AliasChoices) else [alias]
+    paths = (c.path for c in choices if isinstance(c, pydantic.AliasPath))
+    return next((tuple(path[1:]) for path in paths if path[0] == input_key), ())
+
+
+_UNSET = object()
+
+
+def _layouts(placements: list[_Placement]) -> Iterator[Any]:
+    """Each JSON value this spot can hold for the placements that reach it, likeliest first.
+
+    A leaf (``_leaf_layouts``), in which every path that goes on misses, or a container for
+    the paths that go on: a mapping for those that go on by key (``_keyed_layouts``), a list
+    for those that go on by index (``_indexed_layouts``), and the others miss. The likeliest
+    comes first (``_kinds_here``). Nothing here depends on the order of ``placements``.
+    """
+    going_on = [placement for placement in placements if placement[0]]
+    for kind in _kinds_here(placements, going_on):
+        yield from kind(placements, going_on)
+
+
+def _kinds_here(placements: list[_Placement], going_on: list[_Placement]) -> list[_LayoutKind]:
+    """The kinds of value this spot can hold, the likeliest first.
+
+    A leaf (``_leaf_first``), else the container more of the paths going on need, a mapping
+    on a tie. The others follow, the containers first: the model may load one shape alone.
+    """
+    by_index = sum(isinstance(tail[0], int) for tail, _, _ in going_on)
+    counts = [(_keyed_layouts, len(going_on) - by_index), (_indexed_layouts, by_index)]
+    containers = [kind for kind, count in sorted(counts, key=lambda kind: -kind[1]) if count]
+    if _leaf_first(placements, going_on):
+        return [_leaf_layouts, *containers]
+    return [*containers, _leaf_layouts]
+
+
+def _leaf_first(placements: list[_Placement], going_on: list[_Placement]) -> bool:
+    """Whether the likeliest value here is a leaf.
+
+    It is when a path that ends here has a field that takes no container, or when no path
+    goes on: the app's JSON then has a scalar here, the paths that go on miss, and their
+    factories run, in the app too.
+    """
+    return not going_on or any(
+        not tail and not shape & _CONTAINER_KINDS for tail, _, shape in placements
+    )
+
+
+# The empty container of each kind a leaf can be, and the type of the steps by which a path
+# goes on into it.
+_EMPTY_CONTAINERS: dict[str, tuple[type, type]] = {
+    "mapping": (_LaidOutDict, str),
+    "list": (_LaidOutList, int),
+}
+
+
+def _leaf_layouts(placements: list[_Placement], going_on: list[_Placement]) -> Iterator[Any]:
+    """Each leaf this spot can hold, in which every path that goes on misses.
+
+    Fields whose paths end at one spot read one value, as they read one ciphertext: one whose
+    field reads a scalar, when one does. Fields that all take only containers read an empty
+    one, of each kind they all take (``_empty_leaf``): a container read whole above them sees
+    what they read. A ciphertext passed there as the ``str`` a ``dict[str, str]`` read whole
+    wants, while the field it served reads a list (#1160 review).
+    """
+    accepted = _accepted_here(placements)
+    kinds = [kind for kind in _EMPTY_CONTAINERS if kind in accepted]
+    if kinds and "scalar" not in accepted:
+        yield from (_empty_leaf(kind, going_on, accepted) for kind in kinds)
+        return
+    yield _ciphertext_leaf(placements)
+
+
+def _ciphertext_leaf(placements: list[_Placement]) -> _LaidOutText:
+    """The ciphertext of a field that takes no container here, when one does, else of any path."""
+    scalars = [
+        leaf for tail, leaf, shape in placements if not tail and not shape & _CONTAINER_KINDS
+    ]
+    return _LaidOutText(min(scalars or [leaf for _, leaf, _ in placements]))
+
+
+def _empty_leaf(kind: str, going_on: list[_Placement], accepted: frozenset[Any]) -> Any:
+    """An empty container of ``kind``, which every field ending at its spot takes.
+
+    It leaves out on purpose (``omitted``) the steps the paths going on into it take, so an
+    error that wants them back is no error the decrypted JSON can avoid.
+    """
+    container, step = _EMPTY_CONTAINERS[kind]
+    omitted = (tail[0] for tail, _, _ in going_on if isinstance(tail[0], step))
+    return container((), omitted, accepted)
+
+
+def _keyed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> Iterator[Any]:
+    """Each mapping in which every key the paths go on by holds a layout of those paths.
+
+    Under a field that reads this spot whole, a key can be left out too (``omitted``): the
+    paths through it then miss, and their factories run, as in the app with that JSON. The
+    field read whole may refuse the key, as a ``dict[str, str]`` refuses a list in it. Each
+    key holds a value of a kind both take (``_item_plans``, ``_item_choices``).
+    """
+    keyed = [placement for placement in going_on if not isinstance(placement[0][0], int)]
+    by_key = _by_first_step(keyed, lambda key: key)
+    accepted = _accepted_here(placements)
+    omittable = _read_whole_here(placements)
+    readers = _whole_readers(placements, "mapping")
+    for plans in _item_plans(by_key, readers, "mapping", omittable):
+        options = [
+            functools.partial(_item_choices, group, plan, omittable)
+            for group, plan in zip(by_key.values(), plans, strict=True)
+        ]
+        for laid_out in _each_combination(options):
+            yield _mapping_of(dict(zip(by_key, laid_out, strict=True)), accepted)
+
+
+def _whole_readers(placements: list[_Placement], kind: str) -> list[frozenset[Any]]:
+    """The shapes of the fields whose paths end here and that read a ``kind`` here, whole."""
+    return [shape for tail, _, shape in placements if not tail and kind in shape]
+
+
+def _read_whole_here(placements: list[_Placement]) -> bool:
+    """Whether a path that ends here has a field that reads a container here, whole."""
+    return any(not tail and shape & _CONTAINER_KINDS for tail, _, shape in placements)
+
+
+def _accepted_here(placements: list[_Placement]) -> frozenset[Any]:
+    """The kinds of JSON every field whose path ends here takes: none when no path does."""
+    ending = [shape for tail, _, shape in placements if not tail]
+    return frozenset.intersection(*ending) if ending else frozenset()
+
+
+def _mapping_of(held: dict[Any, Any], accepted: frozenset[Any]) -> _LaidOutDict:
+    """The mapping of the layouts in ``held``, which leaves out each key held as ``_UNSET``."""
+    omitted = [key for key, value in held.items() if value is _UNSET]
+    kept = {key: value for key, value in held.items() if value is not _UNSET}
+    _name_children(kept)
+    return _LaidOutDict(kept.items(), omitted, accepted)
+
+
+def _name_children(held: Mapping[Any, Any]) -> None:
+    """Tell each container a layout made up in ``held`` the key or index it sits under."""
+    for name, value in held.items():
+        if type(value) in _KIND_OF:
+            value.name = name
+
+
+def _indexed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> Iterator[Any]:
+    """Each list in which every index the paths go on by holds a layout of those paths.
+
+    Positive indices take the first slots and negative ones the last, in each length the
+    app's JSON can have (``_list_lengths``). The slots no path reads are JSON nulls.
+    """
+    indexed = [placement for placement in going_on if isinstance(placement[0][0], int)]
+    accepted = _accepted_here(placements)
+    readers = _whole_readers(placements, "list")
+    for size in _list_lengths(indexed, placements):
+        yield from _lists_of_size(indexed, size, accepted, readers)
+
+
+def _list_lengths(indexed: list[_Placement], placements: list[_Placement]) -> list[int]:
+    """The lengths a list laid out for the indices of ``indexed`` can have, likeliest first.
+
+    First a list just long enough that no two different indices share a slot. Then each
+    shorter one in which every index still has an item, where a positive and a negative
+    index share one (``_lists_of_size``). Then a list as long as a fixed-length tuple read
+    whole here (``_fixed_lengths``), up to ``_MAX_INDEX``. Last each shorter one still, in
+    which the indices past its end miss, and their factories run, as in the app with that
+    JSON: a list of at most one item, or a ``tuple[str]``, read whole beside ``[0]`` and
+    ``[1]``, where only ``[1]``'s factory makes a value, loads ``["a"]``, and every longer
+    list failed the file (#1160 review). A length in which some item can hold no value the
+    fields reading it all take yields no list (``_item_choices``).
+    """
+    first, last = _list_ends(indexed)
+    kept = range(first + last - 1, 0, -1)
+    reach = max(first, last)
+    longer = _longer_lengths(placements, first + last)
+    return [
+        first + last,
+        *(s for s in kept if s >= reach),
+        *longer,
+        *(s for s in kept if s < reach),
+    ]
+
+
+def _longer_lengths(placements: list[_Placement], size: int) -> list[int]:
+    """The lengths of fixed-length tuples read whole here past ``size``, up to ``_MAX_INDEX``."""
+    return sorted(length for length in _fixed_lengths(placements) if size < length <= _MAX_INDEX)
+
+
+def _fitting(indexed: list[_Placement], size: int) -> list[_Placement]:
+    """The placements of ``indexed`` whose index has an item in a list of ``size``."""
+    return [placement for placement in indexed if -size <= placement[0][0] < size]
+
+
+def _fixed_lengths(placements: list[_Placement]) -> set[int]:
+    """The lengths of the fixed-length tuples read whole here (``_fixed_items``).
+
+    The app's JSON list then has that length, with the items no path reads between the ones
+    counted from the start and from the end: ``tuple[dict[str, str], str, list[str]]`` read
+    whole beside ``t[0].x`` and ``t[-1][0]`` loads ``[{"x": "a"}, "middle", ["b"]]``, while
+    in a list of two items the last list stood where the tuple wants its ``str`` (#1160
+    review).
+    """
+    shapes = [shape for tail, _, shape in placements if not tail]
+    return {item[1] for shape in shapes for item in shape if _counts_items(item)}
+
+
+def _counts_items(item: Any) -> bool:
+    """Whether ``item`` of a shape is a fixed tuple's ``("items", n)`` (``_fixed_items``)."""
+    return isinstance(item, tuple) and item[0] == "items"
+
+
+def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
+    """How far the indices of ``indexed`` reach: from the start, and from the end."""
+    first = max((tail[0] + 1 for tail, _, _ in indexed if tail[0] >= 0), default=0)
+    return first, max((-tail[0] for tail, _, _ in indexed if tail[0] < 0), default=0)
+
+
+def _lists_of_size(
+    indexed: list[_Placement], size: int, accepted: frozenset[Any], readers: list[frozenset[Any]]
+) -> Iterator[Any]:
+    """Each list of ``size`` items whose every index of ``indexed`` holds a layout of its paths.
+
+    Where a positive and a negative index reach one item, their paths share it: with
+    ``tuple[str]`` read whole, ``t[0]`` and ``t[-1]`` are one item of ``["x"]``, which the app
+    loads, and the list of two separate items failed the tuple (#1160 review). An index past
+    the end is left out on purpose (``omitted``): a reader that wants more items would make
+    its path reach one.
+    """
+    fits = _fitting(indexed, size)
+    omitted = {placement[0][0] for placement in indexed} - {placement[0][0] for placement in fits}
+    by_slot = _by_first_step(fits, lambda index: index % size)
+    for plans in _item_plans(by_slot, readers, "list"):
+        options = [
+            functools.partial(_item_choices, group, plan, False)
+            for group, plan in zip(by_slot.values(), plans, strict=True)
+        ]
+        for laid_out in _each_combination(options):
+            held = dict(zip(by_slot, laid_out, strict=True))
+            _name_children(held)
+            items = (held.get(slot) for slot in range(size))
+            yield _LaidOutList(items, omitted, accepted, _closed(fits, size, readers))
+
+
+def _closed(fits: list[_Placement], size: int, readers: list[frozenset[Any]]) -> bool:
+    """Whether a list of ``size`` holds all the items it can: more would move the items an
+    index from the end reaches.
+
+    Where it shares an item with an index from the start (``_shares_an_item``), or is
+    shorter than a tuple of fixed length read whole, which is tried at its own length: a
+    ``tuple[str, str, list[str]]`` read whole beside a ``str`` at ``t[-1]`` passed on
+    ``[C]``, while its ``t[-1]`` must be a list (#1160 review).
+    """
+    from_the_end = any(index < 0 for (index, *_), _, _ in fits)
+    fixed = [item[1] for shape in readers for item in shape if _counts_items(item)]
+    return _shares_an_item(fits, size) or (from_the_end and size < max(fixed, default=0))
+
+
+def _shares_an_item(fits: list[_Placement], size: int) -> bool:
+    """Whether an index from the start and one from the end reach one item of ``size``."""
+    slots = [
+        {index % size for (index, *_), _, _ in fits if (index < 0) is end} for end in (False, True)
+    ]
+    return bool(slots[0] & slots[1])
+
+
+def _by_first_step(
+    placements: list[_Placement], slot: Callable[[Any], Any]
+) -> dict[Any, list[_Placement]]:
+    """The placements by the slot their first step reaches, each with that step taken."""
+    groups: dict[Any, list[_Placement]] = {}
+    for tail, leaf, holds_object in placements:
+        groups.setdefault(slot(tail[0]), []).append((tail[1:], leaf, holds_object))
+    return groups
+
+
+def _each_combination(options: list[Callable[[], Iterator[Any]]]) -> Iterator[tuple[Any, ...]]:
+    """Each choice of one value per item, the likeliest of each first, made as it is asked.
+
+    ``options[i]()`` starts the choices of item ``i`` anew (``_item_choices``).
+    ``itertools.product`` makes every choice of each item before the first combination, and
+    their number grows with each spot the paths share. One iterator per item on a stack, not
+    one call: a call per item raised ``RecursionError`` for 1200 encrypted fields (#1160
+    review). An item that can hold nothing leaves no combination, found before any is
+    made: else the items before it were combined in every way, each time to no end, 2**26
+    times for a list of 27 (#1160 review). The choices started to find that out are the
+    first the combinations use (``_started_choices``): started anew, each level of a path of
+    24 keys found its first choice twice, 2**24 times in all (#1160 review).
+    """
+    if not options:
+        yield ()
+        return
+    fresh = _started_choices(options)
+    if fresh is None:
+        return
+    stack = [fresh[0]]
+    deepest = 0  # the items below it are started anew, the first time from ``fresh``
+    chosen: list[Any] = []
+    while stack:
+        head = next(stack[-1], _SPENT)
+        if head is _SPENT:
+            stack.pop()
+            del chosen[len(stack) - 1 :]
+        elif len(stack) == len(options):
+            yield (*chosen, head)
+        else:
+            chosen.append(head)
+            depth = len(stack)
+            stack.append(fresh[depth] if depth > deepest else options[depth]())
+            deepest = max(deepest, depth)
+
+
+def _started_choices(options: list[Callable[[], Iterator[Any]]]) -> list[Iterator[Any]] | None:
+    """The choices of each item, started, the first found: None when an item has none."""
+    started: list[Iterator[Any]] = []
+    for option in options:
+        choices = option()
+        first = next(choices, _SPENT)
+        if first is _SPENT:
+            return None
+        started.append(itertools.chain([first], choices))
+    return started
+
+
+# What an iterator of ``_each_combination`` gives once it has given every choice.
+_SPENT = object()
+
+
+# What an item of a container can hold (``_item_plan``): the kinds of JSON every field that
+# reads it takes, and whether null can stand there.
+_ItemPlan = tuple[frozenset[Any], bool]
+
+
+def _item_plans(
+    by_step: Mapping[Any, list[_Placement]],
+    readers: list[frozenset[Any]],
+    kind: str,
+    omittable: bool = False,
+) -> Iterator[tuple[_ItemPlan, ...]]:
+    """The plan of each item of a container (``_item_plan``), for each choice of one member of
+    each union read whole that reads a ``kind`` (``_members_of``), no plan twice.
+
+    The value laid out must suit one member whole: taken item by item, a ``tuple[str,
+    list[str]] | tuple[list[str], str]`` took a ``str`` at both of its items, which no member
+    takes, and passed a file no JSON serves (#1160 review). The members are combined reader
+    by reader, each way they narrow the items once (``_member_view``): 24 readers of
+    ``list[int] | list[str]`` were combined 2**24 ways, to one plan (#1160 review). A way in
+    which an item can hold no value is dropped at once (``_live``), before the rest are cut
+    to ``_MAX_LAYOUTS``: cut first, the only way 7 readers of two 7-item tuples left the
+    items their ``list[str]`` fields need was lost, and the file failed on a factory (#1160
+    review).
+    """
+    groups = list(by_step.values())
+    steps = list(by_step)
+    above: list[tuple[tuple[frozenset[Any] | None, bool], ...]] = [((None, True),) * len(steps)]
+    for shape in readers:
+        views = dict.fromkeys(_member_view(member, steps) for member in _members_of(shape, kind))
+        narrowed = dict.fromkeys(_narrowed(state, view) for state in above for view in views)
+        above = _live(list(narrowed), groups, omittable)
+    seen: set[tuple[_ItemPlan, ...]] = set()
+    for state in above:
+        told = zip(by_step.values(), state, strict=True)
+        plans = tuple(_item_plan(group, *narrowed) for group, narrowed in told)
+        if plans not in seen:
+            seen.add(plans)
+            yield plans
+
+
+def _live(
+    states: list[tuple[Any, ...]], groups: list[list[_Placement]], omittable: bool
+) -> list[tuple[Any, ...]]:
+    """The first ``_MAX_LAYOUTS`` of ``states`` in which every item can hold a value.
+
+    Under a reader of a mapping whole, an item can be left out (``omittable``), so every
+    state can. A search that leaves some out past the bound is told (``_SEARCH_CUT``), so
+    that a file no layout tried loads fails as one validate could not judge, not on a
+    factory that ran in a layout that dropped them.
+    """
+    live = [state for state in states if omittable or _all_hold_values(state, groups)]
+    cut = _SEARCH_CUT.get()
+    if cut is not None and len(live) > _MAX_LAYOUTS:
+        cut.append(True)
+    return live[:_MAX_LAYOUTS]
+
+
+def _all_hold_values(state: tuple[Any, ...], groups: list[list[_Placement]]) -> bool:
+    """Whether every item of ``state`` can hold a value (``_item_plan``, ``_item_choices``)."""
+    plans = (_item_plan(group, *told) for group, told in zip(groups, state, strict=True))
+    return all(common & (_CONTAINER_KINDS | {"scalar"}) or null for common, null in plans)
+
+
+# The layout searches under way (``_with_factory_ciphertexts``), each told when a layout was
+# left out past ``_MAX_LAYOUTS`` (``_live``).
+_SEARCH_CUT: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_SEARCH_CUT", default=None
+)
+
+
+def _member_view(member: frozenset[Any], steps: list[Any]) -> tuple[Any, ...]:
+    """What a member read whole says each item ``steps`` names takes (``_item_kinds_at``,
+    ``None`` for nothing), and whether it is known to take null there (``_takes_null_at``)."""
+    return tuple((_item_kinds_at(member, step), _takes_null_at(member, step)) for step in steps)
+
+
+def _narrowed(state: tuple[Any, ...], view: tuple[Any, ...]) -> tuple[Any, ...]:
+    """What every reader so far, and then the member of ``view``, lets each item hold."""
+    return tuple(
+        (_both(kinds, told), vouched and takes)
+        for (kinds, vouched), (told, takes) in zip(state, view, strict=True)
+    )
+
+
+def _both(kinds: frozenset[Any] | None, told: frozenset[Any] | None) -> frozenset[Any] | None:
+    """The kinds both allow, where ``None`` allows any."""
+    if kinds is None or told is None:
+        return told if kinds is None else kinds
+    return kinds & told
+
+
+def _members_of(shape: frozenset[Any], kind: str) -> list[frozenset[Any]]:
+    """The members of a union read whole, of ``shape``, that read a ``kind`` (``_union_kinds``):
+    the shape itself for a type that is no union."""
+    unions = [item[1] for item in shape if isinstance(item, tuple) and item[0] == "members"]
+    if not unions:
+        return [shape]
+    return [
+        member for nested in unions[0] for member in _members_of(nested, kind) if kind in member
+    ]
+
+
+def _item_plan(group: list[_Placement], above: frozenset[Any] | None, vouched: bool) -> _ItemPlan:
+    """What an item of a container can hold: the kinds of JSON the fields ending there and the
+    readers of the container whole all take (``_common_kinds``, ``above`` for the readers),
+    and whether null can stand there, which every reader must be known to take
+    (``vouched``)."""
+    common = _common_kinds(group, above)
+    return common, "null" in common and vouched
+
+
+def _item_choices(group: list[_Placement], plan: _ItemPlan, omittable: bool) -> Iterator[Any]:
+    """The values an item of a container can hold, likeliest first, then none.
+
+    The fields ending at the item and the readers of the container whole read one value
+    there, of a kind they all take (``plan``). A scalar or a container is laid out
+    (``_layouts``), and the readers judge it. Null is not: it stands as a ciphertext, only
+    where every reader is known to take null there: a ``str | None`` and a ``list[str] |
+    None`` read ``[null]``, under a ``tuple[None]`` too (#1160 review). With no kind in
+    common, the item holds nothing, as a ``str`` under a ``tuple[None]``. Under a reader of
+    a mapping whole, the item can be left out (``omittable``), as ``_UNSET``.
+    """
+    common, null_stands = plan
+    if common & (_CONTAINER_KINDS | {"scalar"}):
+        yield from _layouts(group)
+    elif null_stands:
+        yield _ciphertext_leaf(group)
+    if omittable:
+        yield _UNSET
+
+
+def _common_kinds(group: list[_Placement], above: frozenset[Any] | None) -> frozenset[Any]:
+    """The kinds of JSON every field ending at an item takes, and the readers above (``above``).
+
+    Every kind when no field ends there: the item then holds what the paths through it need.
+    Readers that say nothing of the item (``_item_kinds_at``) take any: ``above`` is None.
+    """
+    ending = [shape & _EVERY_KIND for tail, _, shape in group if not tail]
+    if not ending:
+        return _EVERY_KIND
+    return frozenset.intersection(*ending, *([above] if above is not None else []))
+
+
+def _item_kinds_at(shape: frozenset[Any], step: Any) -> frozenset[Any] | None:
+    """The kinds of JSON a reader of a container whole, of ``shape``, takes at item ``step``.
+
+    Any of a union's members' (``_kinds_said``); None when the reader says nothing of it.
+    """
+    said = _all_said(shape, step)
+    return frozenset().union(*said) if said else None
+
+
+def _takes_null_at(shape: frozenset[Any], step: Any) -> bool:
+    """Whether a reader of a container whole, of ``shape``, is known to take null at ``step``.
+
+    It must say what the item takes, and every member of a union that says must take null,
+    none leaving it unsaid (``_UNSAID``): a ``NamedTuple`` whose one item reads a ``str``
+    passed a ``[null]`` it refuses, and a model a key its field refuses null at (#1160
+    review).
+    """
+    said = _all_said(shape, step)
+    return bool(said) and all("null" in kinds and "unsaid" not in kinds for kinds in said)
+
+
+def _all_said(shape: frozenset[Any], step: Any) -> list[frozenset[Any]]:
+    """What each marker of ``shape`` says item ``step`` of its container takes, where it says."""
+    said = (_kinds_said(item, step) for item in shape if isinstance(item, tuple))
+    return [kinds for kinds in said if kinds is not None]
+
+
+def _kinds_said(item: tuple[Any, ...], step: Any) -> frozenset[Any] | None:
+    """The kinds of JSON the marker ``item`` says item ``step`` of its container takes, or None."""
+    if isinstance(step, int):
+        return item[-1] if item[0] == "each" or item[:2] == ("at", step) else None
+    if item[0] == "model":
+        return _model_kinds_at(item[1], step)
+    return item[-1] if item[0] == "values" else None
+
+
+def _model_kinds_at(model: type[pydantic.BaseModel], key: str) -> frozenset[Any]:
+    """The kinds of JSON ``model`` takes at its key ``key``: what its field there reads.
+
+    Every kind at a key it ignores, none at one it forbids, and ``_UNSAID`` at one it keeps as
+    an extra or reads into through an ``AliasPath`` (``_model_field_for_key``).
+    """
+    info = _model_field_for_key(model, key, case_sensitive=True)
+    if info is None:
+        return _EXTRA_KINDS.get(model.model_config.get("extra"), _EVERY_KIND)
+    if info is _PATH_HEAD:
+        return _UNSAID
+    return _SCALAR if _decodes_text(info.metadata) else _container_kinds(info.annotation, False)
+
+
+# What a model takes at a key it has no field for, by its ``extra``: any kind where it ignores
+# the key.
+_EXTRA_KINDS: dict[Any, frozenset[Any]] = {"forbid": frozenset(), "allow": _UNSAID}
+
+
+def _kept_over(existing: Any, laid_out: Any) -> Any:
+    """``laid_out`` under ``existing``: what ``existing`` holds wins, mapping by mapping.
+
+    ``existing`` is ``_UNSET`` where nothing is. A stand-in is kept as it is: its type is read
+    with ``type()``, since ``isinstance`` reads its ``__class__``, which raises. A mapping
+    both hold is the file's, not one a layout made up.
+    """
+    if existing is _UNSET:
+        return laid_out
+    if type(existing) is not dict or not isinstance(laid_out, dict):
+        return existing
+    kept = {key: _kept_over(value, laid_out.get(key, _UNSET)) for key, value in existing.items()}
+    return {**laid_out, **kept}
+
+
 def _report_lost_stand_ins(built: Any, placed: Collection[str], result: ValidationResult) -> None:
     """Fail each field of ``placed`` that the model did not end with its stand-in in.
 
@@ -2615,6 +3709,30 @@ def _checks_that_find_none(
     return {}
 
 
+def _unjudged(exc: Exception, model_class: type[BaseSettings], placed: Collection[str]) -> str:
+    """Why the model's own validators could not judge the file, when its build raised ``exc``.
+
+    ``exc`` is a ``_ModelNotBuiltFromFileError``, an ``_EncryptedValueReadError`` or a
+    ``_StandInMonitoringUnavailableError``.
+    """
+    if isinstance(exc, _ModelNotBuiltFromFileError):
+        return (
+            f"{model_class.__name__}.__init__ does not build the model from only the "
+            "pydantic-settings sources envdrift gives it, so the model's own validators "
+            "could not judge this file"
+        )
+    if isinstance(exc, _EncryptedValueReadError):
+        return (
+            f"a check read the encrypted {exc}, which envdrift cannot decrypt, so the "
+            "model's own validators could not judge this file"
+        )
+    return (
+        "all Python sys.monitoring tool IDs are in use, so envdrift could not guard "
+        f"encrypted stand-ins ({', '.join(sorted(placed))}) while running the model's "
+        "own validators"
+    )
+
+
 def _record_unfinished_checks(
     exc: Exception,
     placed: Collection[str],
@@ -2629,7 +3747,14 @@ def _record_unfinished_checks(
     ciphertext text here), and either way the checks did not finish, which is no PASS
     (#1034). Likewise, when ``_check_base_types`` deferred post-decode type checking to a
     pre-type validator or nested delimiter resolution (``deferred_fields``), an unfinished
-    validator run must fail closed rather than turn a crashed check into a PASS.
+    validator run must fail closed rather than turn a crashed check into a PASS. With
+    neither, ``exc`` came from the model's own code run on the file's values: a validator,
+    ``model_post_init``, the ``default_factory`` of a field the file leaves unset or of an
+    encrypted one whose path misses in every layout of its key's JSON
+    (``_with_factory_ciphertexts``), or a model pydantic cannot build yet.
+    The app runs that code when it builds its settings from the file, so a warning passed a
+    file it may not start with, and ``--ci`` with it (#1098). Each error names only the
+    exception's type, since its message may hold setting values.
     """
     if placed:
         result.type_errors.setdefault(
@@ -2644,9 +3769,10 @@ def _record_unfinished_checks(
             "finish before deferred field checks completed",
         )
     else:
-        result.warnings.append(
-            f"Model-level validation raised {type(exc).__name__}; "
-            "re-run the model directly for details"
+        result.type_errors.setdefault(
+            MODEL_ERROR_KEY,
+            f"building the model from this file raised {type(exc).__name__} and did not "
+            "finish (re-run the model directly for details)",
         )
 
 
@@ -2701,18 +3827,92 @@ def _report_nested_stand_ins(
     return nested
 
 
+def _read_by_own_checks(
+    schema: SchemaMetadata,
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+    supplied: Collection[str] = (),
+) -> dict[str, tuple[str, str]]:
+    """The encrypted fields that a check of the model's own can read.
+
+    Every one, when the model has checks of its own (``SchemaMetadata.has_own_checks``).
+    Else the ones a ``default_factory`` that takes the validated data can read: those
+    declared before the last such factory that runs, one whose own field the file does not
+    supply (``SchemaMetadata.fields_read_by_data_factories``, ``_supplied_fields``). A later
+    field needs no stand-in: a stand-in it could not get, inside a JSON value, failed a file
+    the app loads (#1190).
+    """
+    if schema.has_own_checks:
+        return dict(ciphertext_fields)
+    readable = schema.fields_read_by_data_factories(supplied)
+    return {name: entry for name, entry in ciphertext_fields.items() if name in readable}
+
+
+def _supplied_fields(
+    schema: SchemaMetadata,
+    values: Mapping[str, Any],
+    ciphertext_fields: Mapping[str, tuple[str, str]],
+) -> set[str]:
+    """The fields the file gives a value: the app reads it, and never calls their factories.
+
+    A plaintext value the field reads whole, or one its ``AliasPath`` reaches in the decoded
+    JSON (``_reaches``), or an encrypted value it reads whole: not an encrypted one its path
+    goes into, which the decrypted JSON may not hold. ``META={"label": "ready"}`` supplies
+    a field read at ``META.label``, while validate still asked stand-ins of the fields its
+    factory could have read (#1160 review).
+    """
+    encrypted = {
+        name
+        for name, (key, _) in ciphertext_fields.items()
+        if not _alias_path_tail(schema, name, key)
+    }
+    plain = {
+        name
+        for name, field_meta in schema.fields.items()
+        if any(
+            key in values and _reaches(values[key], _alias_path_tail(schema, name, key))
+            for key in _field_input_keys(field_meta)
+        )
+    }
+    return encrypted | plain
+
+
+def _reaches(value: Any, tail: tuple[Any, ...]) -> bool:
+    """Whether pydantic's ``AliasPath`` finds a value at ``tail`` inside ``value``."""
+    for step in tail:
+        found = _step_into(value, step)
+        if found is _UNSET:
+            return False
+        value = found
+    return True
+
+
+def _step_into(value: Any, step: Any) -> Any:
+    """``value[step]``, an index of a list or a key of a mapping, else ``_UNSET``."""
+    if isinstance(step, int):
+        return _item_at(value, step) if isinstance(value, list) else _UNSET
+    return value.get(step, _UNSET) if isinstance(value, Mapping) else _UNSET
+
+
+def _item_at(items: list[Any], index: int) -> Any:
+    """``items[index]``, counted from either end, else ``_UNSET``."""
+    return items[index] if -len(items) <= index < len(items) else _UNSET
+
+
 def _model_with_stand_ins(
     schema: SchemaMetadata,
     model_class: type[BaseSettings],
     ciphertext_fields: Mapping[str, tuple[str, str]],
     result: ValidationResult,
     excluded_fields: Collection[str] = (),
+    supplied: Collection[str] = (),
 ) -> tuple[type[BaseSettings], set[str]]:
     """The model the constraint pass validates with, and the fields given a stand-in.
 
     Every field whose value is encrypted gets one when the model has checks of its own:
     model-level ones (``SchemaMetadata.has_model_checks``) or a field validator, which can
-    read another field through ``info.data`` (``SchemaMetadata.has_field_checks``). Left
+    read another field through ``info.data`` (``SchemaMetadata.has_field_checks``). A
+    ``default_factory`` that takes the validated data gets them for the fields declared
+    before it (``_read_by_own_checks``). Left
     out, a required one was reported missing, which stopped the checks that run once every
     field is valid (#1034), and an optional one was judged by its default: a validator that
     requires the value failed a file whose value is only encrypted (#1032), and one that
@@ -2726,10 +3926,11 @@ def _model_with_stand_ins(
     validation, saying the model's own validators could not run: its default, even a valid
     one, is not the value the app reads.
     """
-    if not ciphertext_fields or not schema.has_own_checks:
+    read = _read_by_own_checks(schema, ciphertext_fields, supplied)
+    if not read:
         return model_class, set()
-    nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
-    eligible = ciphertext_fields.keys() - nested - set(excluded_fields)
+    nested = _report_nested_stand_ins(schema, read, result)
+    eligible = read.keys() - nested - set(excluded_fields)
     needed = {name: ciphertext_fields[name][1] for name in eligible}
     if not needed:
         return model_class, set()
@@ -2920,10 +4121,22 @@ def _as_judged(
     """``err`` as the constraint pass judges it: None when a passing union field drops it.
 
     A union field's error is judged without its member's tag (``_without_union_member``).
+    An error against a shape a layout made up is marked and judged as it is: its location
+    names the field the head of an ``AliasPath`` maps to, which may be another field, and a
+    union there that passed dropped it (#1160 review).
     """
-    if entry is None or entry[0] in passing:
+    if entry is None:
+        return None
+    if _against_the_layout(err):
+        return {**err, _AGAINST_THE_LAYOUT: True}
+    if entry[0] in passing:
         return None
     return _without_union_member(err) if entry[0] in unions else err
+
+
+# Where ``_as_judged`` marks an error against a shape a layout made up. It is judged on its
+# own location, as no union of a field the location may name passes it.
+_AGAINST_THE_LAYOUT = "envdrift_against_the_layout"
 
 
 def _is_union_of_several(tp: Any) -> bool:
@@ -2969,13 +4182,29 @@ def _unions_passing_with_encrypted_inputs(
         if field_name not in unions or len(loc) < 2:
             continue
         member_err = _without_union_member(err)
-        covered = _suppress_for_encryption(member_err, field_name, member_err["loc"], ctx)
+        covered = _member_error_covered(err, member_err, field_name, ctx)
         by_member.setdefault(field_name, {}).setdefault(str(loc[1]), []).append(covered)
     return {
         field_name
         for field_name, members in by_member.items()
         if any(all(covered) for covered in members.values())
     }
+
+
+def _member_error_covered(
+    err: Mapping[str, Any],
+    member_err: Mapping[str, Any],
+    field_name: str,
+    ctx: _ConstraintErrorContext,
+) -> bool:
+    """Whether a union member's error ``err`` stands only where an encrypted input does.
+
+    ``member_err`` is ``err`` without the member's tag. An error against a shape a layout
+    made up never does, judged on ``err``'s own location (``_against_the_layout``).
+    """
+    if _against_the_layout(err):
+        return False
+    return _suppress_for_encryption(member_err, field_name, member_err["loc"], ctx)
 
 
 def _encrypted_children_cover_too_short(
@@ -3202,6 +4431,71 @@ def _suppress_for_encryption(
     return field_name in ctx.left_out
 
 
+# What a container a layout made up can be short of that the decrypted JSON can hold: an
+# entry, more entries, or a discriminator's tag.
+_FILLED_IN_BY_THE_PLAINTEXT = frozenset({"missing", "too_short", "union_tag_not_found"})
+
+
+def _against_the_layout(err: Mapping[str, Any]) -> bool:
+    """Whether ``err`` rejects a shape a layout made up, which says nothing of the plaintext.
+
+    Its input is a container a layout made up, and it wants more than entries the decrypted
+    JSON can add (``_FILLED_IN_BY_THE_PLAINTEXT``), or ones the layout left out on purpose
+    (``_wants_what_was_omitted``), or a model forbids a key a layout made up. Dropped with the
+    field's other errors, it passed ``whole: list[str]`` on the mapping laid out for
+    ``AliasPath("PAYLOAD", "a", "b")``, while no JSON at ``a`` serves both paths (#1160
+    review). The layout fails, and the model is built on another
+    (``_input_the_model_loads``). The type of the input is read with ``type()``: it may be a
+    stand-in.
+    """
+    given, kind = err.get("input"), err.get("type")
+    if kind == "extra_forbidden":
+        return type(given) in (_LaidOutText, _LaidOutDict, _LaidOutList)
+    if type(given) not in _KIND_OF:
+        return False
+    if kind in _FILLED_IN_BY_THE_PLAINTEXT:
+        return _wants_what_was_omitted(err, given)
+    return not _another_member_takes_it(err, given)
+
+
+# The errors by which a type refuses a value of another kind of JSON.
+_OTHER_KIND = frozenset({"literal_error", "enum", "is_instance_of"})
+
+
+def _another_member_takes_it(err: Mapping[str, Any], given: Any) -> bool:
+    """Whether ``err`` is one union member's refusal of the kind of ``given``, which another
+    member of each field that reads ``given`` whole takes.
+
+    The member's tag follows where ``given`` sits in the location, as in
+    ``("PAYLOAD", "u", "list[str]")``. The union then passes on another member: a
+    ``dict[str, int] | list[str]`` read whole at ``u`` failed on its ``list[str]`` member
+    against the mapping laid out for ``PAYLOAD.u.k``, while the app loads ``{"u": {"k":
+    "5"}}`` (#1187). A refusal by a container read whole above ``given`` ends at its key, as
+    in ``("PAYLOAD", "u")``, and stays one.
+    """
+    loc = err.get("loc") or ()
+    refuses = str(err.get("type")).endswith("_type") or err.get("type") in _OTHER_KIND
+    return (
+        refuses and bool(loc) and loc[-1] != given.name and _KIND_OF[type(given)] in given.accepted
+    )
+
+
+def _wants_what_was_omitted(err: Mapping[str, Any], given: Any) -> bool:
+    """Whether the entries ``err`` wants may be ones a layout left out of ``given`` on purpose.
+
+    ``given`` is a ``_LaidOutDict`` or a ``_LaidOutList``. A mapping's missing key is one
+    when it is in ``omitted``. Any entry a list wants may be, when some index was: the
+    plaintext's list reaches it once long enough. And so may any entry of a ``closed`` list:
+    with more items, the indices that share an item part. A ``tuple[str, list[str]]`` read
+    whole beside ``str`` fields at ``t[0]`` and ``t[-1]`` passed on ``[C]``, while no file
+    loads (#1160 review).
+    """
+    if type(given) is _LaidOutList:
+        return bool(given.omitted) or given.closed
+    loc = err.get("loc") or ()
+    return err.get("type") == "missing" and bool(loc) and loc[-1] in given.omitted
+
+
 def _seeded_mapping_covered(
     err: Mapping[str, Any],
     field_name: str,
@@ -3233,6 +4527,11 @@ def _missing_or_extra_message(
     return False, None
 
 
+_AGAINST_EVERY_LAYOUT = (
+    "no shape validate tried for the encrypted value's JSON serves every field that reads it"
+)
+
+
 def _constraint_message(
     err: Mapping[str, Any],
     entry: tuple[str, str],
@@ -3242,9 +4541,11 @@ def _constraint_message(
 
     Top-level missing and extra are reported via missing_required / extra_vars; nested ones
     (``len(loc) > 1``, e.g. under ``env_nested_delimiter`` or ``AliasPath``) are reported here
-    unless the nested leaf was encrypted.
+    unless the nested leaf was encrypted. An error against a shape a layout made up is
+    never excused (``_as_judged``).
     """
-    if _suppress_for_encryption(err, entry[0], tuple(err.get("loc") or ()), ctx):
+    flagged = bool(err.get(_AGAINST_THE_LAYOUT))
+    if not flagged and _suppress_for_encryption(err, entry[0], tuple(err.get("loc") or ()), ctx):
         return None
     return _reported_message(err, entry, ctx)
 
@@ -3257,6 +4558,8 @@ def _reported_message(
     """What to record for ``err``, which no encrypted input excuses: None for nothing."""
     field_name, message = entry
     loc = tuple(err.get("loc") or ())
+    if err.get(_AGAINST_THE_LAYOUT):
+        return f"{message} ({_AGAINST_EVERY_LAYOUT})"
     handled, special_msg = _missing_or_extra_message(
         err.get("type"), field_name, message, len(loc) > 1, ctx
     )
@@ -3406,7 +4709,8 @@ class Validator:
         if check_encryption:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
-        self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
+        with service_dir_on_path(schema.service_dir, schema.service_modules):
+            self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
 
         # Determine overall validity
         # Note: unencrypted_secrets are warnings, not errors
@@ -3614,45 +4918,35 @@ class Validator:
         nested_state = _collect_nested_constraint_values(
             schema, env_by_name, values, ciphertext_fields, result, key_owners
         )
-        _record_nested_own_checks_errors(nested_state, result)
+        supplied = _supplied_fields(schema, values, ciphertext_fields)
+        _record_nested_own_checks_errors(schema, nested_state, supplied, result)
         _record_undeclared_encrypted_keys(schema, nested_state, result)
         _record_encrypted_mapping_key_errors(schema, nested_state, result)
         model, stand_ins = _model_with_stand_ins(
-            schema, model_class, ciphertext_fields, result, nested_state.no_stand_in
+            schema, model_class, ciphertext_fields, result, nested_state.no_stand_in, supplied
         )
         placed = _add_stand_ins(values, ciphertext_fields, stand_ins)
         _report_own_checks_with_info(schema, placed, result)
         left_out = (ciphertext_fields.keys() - stand_ins) | nested_state.left_out
+        trial = _LayoutTrial(
+            model, schema, left_out, stand_ins, nested_state, result.missing_required, bool(placed)
+        )
+        values, outcome = _with_factory_ciphertexts(trial, values, ciphertext_fields, result)
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
-            with _guard_stand_in_type(bool(placed)):
-                built = _build_model(model, values)
+            built = _built(outcome, model, values, bool(placed))
             _report_lost_stand_ins(built, placed, result)
         except ValidationError as exc:
             writers = _key_writers(schema, key_owners, ciphertext_fields)
             _record_constraint_errors(
                 schema, exc, result, left_out, stand_ins, nested_state, writers
             )
-        except _ModelNotBuiltFromFileError:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"{model_class.__name__}.__init__ does not build the model from only the "
-                "pydantic-settings sources envdrift gives it, so the model's own validators "
-                "could not judge this file",
-            )
-        except _EncryptedValueReadError as exc:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                f"a check read the encrypted {exc}, which envdrift cannot decrypt, so the "
-                "model's own validators could not judge this file",
-            )
-        except _StandInMonitoringUnavailableError:
-            result.type_errors.setdefault(
-                MODEL_ERROR_KEY,
-                "all Python sys.monitoring tool IDs are in use, so envdrift could not guard "
-                f"encrypted stand-ins ({', '.join(sorted(placed))}) while running the model's "
-                "own validators",
-            )
+        except (
+            _ModelNotBuiltFromFileError,
+            _EncryptedValueReadError,
+            _StandInMonitoringUnavailableError,
+        ) as exc:
+            result.type_errors.setdefault(MODEL_ERROR_KEY, _unjudged(exc, model_class, placed))
         except Exception as exc:
             _record_unfinished_checks(exc, placed, deferred_fields, result)
         else:  # a field that lost its stand-in already fails the file
@@ -3746,7 +5040,8 @@ class Validator:
             python-dotenv reads it; a field no name of which a .env line can bind gets a
             comment saying so instead of a line that binds nothing (#951 review). Each line of
             a description or a default is a comment: a default spanning lines left its later
-            lines live (#1010).
+            lines live (#1010). A default a `default_factory` makes is named in a comment of
+            its own: the factory is not called to show it (#1099).
         """
         lines = []
 
@@ -3778,6 +5073,7 @@ class Validator:
                 elif default is not None:
                     lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
+                    lines.extend(_factory_note(field_meta))
                     # A quoted key can span lines: each of them stays a comment.
                     lines.extend(_comment_lines(f"{env_key}="))
                 lines.append("")

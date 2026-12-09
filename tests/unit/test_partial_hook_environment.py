@@ -36,6 +36,7 @@ from envdrift.core.partial_encryption import (
     push_partial_encryption,
     unprotected_reason,
 )
+from tests.helpers import write_hook
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -327,11 +328,9 @@ def _commit_with_a_marking_hook(
         "print('MARKED=' + str(marked)); marked or print('REASON=' + unprotected_reason(path))"
     )
     python = Path(sys.executable).as_posix()
-    (hooks / "pre-commit").write_text(f'#!/bin/sh\nexec "{python}" -c "{mark}"\n', encoding="utf-8")
-    (hooks / "pre-commit").chmod(0o755)
+    write_hook(hooks / "pre-commit", f'#!/bin/sh\nexec "{python}" -c "{mark}"\n')
     if kind.startswith("aborted"):
-        (hooks / "commit-msg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        (hooks / "commit-msg").chmod(0o755)
+        write_hook(hooks / "commit-msg", "#!/bin/sh\nexit 1\n")
     env = _outside_the_hook()
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)

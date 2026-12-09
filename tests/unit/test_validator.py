@@ -1751,8 +1751,12 @@ NEW_FEATURE_FLAG=enabled
         assert "NOTES" not in result.type_errors
         assert result.valid is True
 
-    def test_constraint_pass_survives_non_validation_error(self, tmp_path):
-        """An unexpected model error warns without echoing setting values."""
+    def test_constraint_pass_fails_closed_on_non_validation_error(self, tmp_path):
+        """An unexpected model error fails the file without echoing setting values.
+
+        The app raises it when it builds the settings, and does not start. validate
+        recorded only a warning, so ``--ci`` passed the file (#1098).
+        """
         sentinel = "do-not-echo-" + "sensitive-value"
 
         class Settings(BaseSettings):
@@ -1769,11 +1773,13 @@ NEW_FEATURE_FLAG=enabled
         schema = SchemaLoader().extract_metadata(Settings)
         result = Validator().validate(env, schema, check_encryption=False)
 
-        assert result.valid is True
-        assert sentinel not in "\n".join(result.warnings)
-        assert result.warnings == [
-            "Model-level validation raised RuntimeError; re-run the model directly for details"
-        ]
+        assert result.valid is False
+        assert result.type_errors == {
+            MODEL_ERROR_KEY: "building the model from this file raised RuntimeError and did "
+            "not finish (re-run the model directly for details)"
+        }
+        assert result.warnings == []
+        assert sentinel not in str(result)
 
     def test_validate_constraint_pass_keeps_base_type_message(self, tmp_path):
         """A field failing both the base-type check and Pydantic keeps the

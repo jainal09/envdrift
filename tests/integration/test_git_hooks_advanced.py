@@ -435,83 +435,144 @@ def test_hook_allows_encrypted_secret_with_plaintext_clear(git_hook_env):
     )
 
 
-@pytest.mark.integration
-def test_hook_pre_push_lock_check(git_hook_env):
-    """Test that pre-push hook verifies lock --check passes.
+# lock asks no vault with --check, but it wants a provider and a mapping to check.
+_PRE_PUSH_CONFIG = textwrap.dedent(
+    """\
+    [git_hook_check]
+    method = "direct git hook"
 
-    This test creates a scenario where some files are not encrypted,
-    and verifies that the pre-push hook blocks the push.
+    [encryption]
+    backend = "dotenvx"
+
+    [encryption.dotenvx]
+    auto_install = true
+
+    [vault]
+    provider = "aws"
+
+    [vault.aws]
+    region = "us-east-1"
+
+    [vault.sync]
+    [[vault.sync.mappings]]
+    folder_path = "."
+    environment = "production"
+    secret_name = "test/dotenv-key"
     """
-    work_dir = git_hook_env["work_dir"]
-    env = git_hook_env["env"]
+)
 
-    # Create envdrift config
-    config = textwrap.dedent(
-        """\
-        [git_hook_check]
-        method = "direct git hook"
 
-        [encryption]
-        backend = "dotenvx"
+def _commit_a_plaintext_secret(work_dir: Path, env: dict[str, str]) -> tuple[Path, Path, str]:
+    """Commit ``.env.production`` encrypted, then decrypted past the pre-commit hook.
 
-        [encryption.dotenvx]
-        auto_install = true
-
-        [vault.sync]
-        [[vault.sync.mappings]]
-        folder_path = "."
-        environment = "production"
-        secret_name = "test/dotenv-key"
-        """
-    )
-    (work_dir / "envdrift.toml").write_text(config)
-
-    # Create and encrypt a .env file to install hooks
+    Encrypting the file installs the hooks. Returns the file, a bare remote that is
+    ``origin``, and the branch to push.
+    """
+    (work_dir / "envdrift.toml").write_text(_PRE_PUSH_CONFIG)
     env_file = work_dir / ".env.production"
     env_file.write_text("API_KEY=supersecret123\n")
     _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
 
-    # Verify pre-push hook was installed
     pre_push = work_dir / ".git" / "hooks" / "pre-push"
     assert pre_push.exists(), "pre-push hook should be installed"
     assert "envdrift lock --check" in pre_push.read_text()
+    # With every file encrypted, lock --check passes on this config.
+    _run_envdrift(["lock", "--check"], cwd=work_dir, env=env)
 
-    # Commit the encrypted file
     _run_git(["add", env_file.name, "envdrift.toml"], cwd=work_dir)
     _run_git(["commit", "-m", "Initial commit"], cwd=work_dir)
-
-    # Now decrypt the file to create a "lock check" failure scenario
     _run_envdrift(["decrypt", env_file.name], cwd=work_dir, env=env)
-
-    # Verify file is decrypted
-    content = env_file.read_text()
-    assert "encrypted:" not in content.lower(), "File should be decrypted"
-
+    assert "encrypted:" not in env_file.read_text().lower(), "File should be decrypted"
     # Stage and commit the decrypted file (pre-commit passes because we bypass it)
     _run_git(["add", env_file.name], cwd=work_dir)
     _run_git(["commit", "-m", "Decrypted file", "--no-verify"], cwd=work_dir)
 
-    # Set up a fake remote
     remote_dir = work_dir.parent / "remote.git"
     remote_dir.mkdir()
     _run_git(["init", "--bare"], cwd=remote_dir)
     _run_git(["remote", "add", "origin", str(remote_dir)], cwd=work_dir)
-
     # Get current branch name (handles both "master" and "main" defaults)
-    branch_result = _run_git(["branch", "--show-current"], cwd=work_dir)
-    current_branch = branch_result.stdout.strip()
+    branch = _run_git(["branch", "--show-current"], cwd=work_dir).stdout.strip()
+    return env_file, remote_dir, branch
+
+
+def _remote_has(remote_dir: Path, branch: str) -> subprocess.CompletedProcess:
+    """``git rev-parse`` of ``branch`` in the remote: exit 0 and its commit when it has it."""
+    args = ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"]
+    return _run_git(args, cwd=remote_dir, check=False)
+
+
+@pytest.mark.integration
+def test_hook_pre_push_lock_check(git_hook_env):
+    """The pre-push hook runs lock --check, which refuses a push while a file is plaintext.
+
+    The config names a vault provider, so lock --check gets as far as the encryption check.
+    Without one it stopped at "Azure provider requires --vault-url", and the test passed for
+    that reason whatever the hook checked (#1093). The refused push names the plaintext file,
+    and once the file is encrypted again the push goes through.
+    """
+    work_dir = git_hook_env["work_dir"]
+    env = git_hook_env["env"]
+    env_file, remote_dir, current_branch = _commit_a_plaintext_secret(work_dir, env)
 
     # Try to push - should fail due to lock --check
-    result = _run_git(
-        ["push", "origin", current_branch],
-        cwd=work_dir,
-        check=False,
-    )
+    result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
 
-    assert result.returncode != 0, "Push should be blocked by pre-push hook"
-    assert "lock --check failed" in result.stderr or "lock --check failed" in result.stdout, (
-        "Error message should mention lock check failure"
-    )
+    out = " ".join((result.stdout + result.stderr).split())  # Rich wraps at any width
+    assert result.returncode != 0, f"Push should be blocked by pre-push hook: {out}"
+    assert "lock --check failed" in out, out
+    # The reason is the plaintext file, not a config lock --check cannot use.
+    assert ".env.production - would be encrypted" in out, out
+    assert "Found 1 file(s) that need encryption" in out, out
+    assert "requires --vault-url" not in out, out
+    assert _remote_has(remote_dir, current_branch).returncode != 0, "pushed"
+
+    # Encrypted again, in the commit too, the push goes through.
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    _run_git(["add", env_file.name], cwd=work_dir)
+    _run_git(["commit", "--amend", "-m", "Encrypted again"], cwd=work_dir)
+    result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    pushed = _remote_has(remote_dir, current_branch).stdout.strip()
+    assert pushed == _run_git(["rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+    shown = _run_git(["show", f"{pushed}:{env_file.name}"], cwd=remote_dir).stdout
+    assert "encrypted:" in shown.lower(), shown
+
+
+class _PlaintextCommitPushedError(AssertionError):
+    """The pre-push hook let a commit that holds a plaintext secret through (#1168)."""
+
+
+@pytest.mark.integration
+@pytest.mark.xfail(
+    strict=False,
+    raises=_PlaintextCommitPushedError,
+    reason="the pre-push hook checks the working tree, not the commits it pushes (see #1168)",
+)
+def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_env):
+    """A plaintext commit made past the pre-commit hook does not reach the remote.
+
+    The pre-push hook runs lock --check, which reads the working tree only: once a later
+    commit encrypted the file again, the push went through, and the remote had the
+    plaintext secret in its history (#1168). Only that push is the expected failure
+    (``raises``): a failure anywhere else, in the setup say, fails the test.
+    """
+    work_dir = git_hook_env["work_dir"]
+    env = git_hook_env["env"]
+    env_file, remote_dir, current_branch = _commit_a_plaintext_secret(work_dir, env)
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    _run_git(["add", env_file.name], cwd=work_dir)
+    _run_git(["commit", "-m", "Encrypted again"], cwd=work_dir)
+    plaintext = _run_git(["show", f"HEAD~1:{env_file.name}"], cwd=work_dir).stdout
+    assert "API_KEY=supersecret123" in plaintext, "the pushed range holds no plaintext commit"
+
+    result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
+
+    if result.returncode == 0:
+        out = " ".join((result.stdout + result.stderr).split())
+        raise _PlaintextCommitPushedError(f"the plaintext commit was pushed: {out}")
+    assert _remote_has(remote_dir, current_branch).returncode != 0, "the remote has the branch"
 
 
 @pytest.mark.integration

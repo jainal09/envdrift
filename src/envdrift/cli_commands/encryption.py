@@ -221,7 +221,9 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
     named by the link, the error gave a `git rm --cached` that matched no file git tracks.
     So it names that file. The command untracks it where git finds it, in its folder
     (``_git_for_written_file``): git is asked in the repository there, a submodule's say,
-    and run from the superproject the command was refused.
+    and run from the superproject the command was refused. git reads the name literally
+    (``--literal-pathspecs``): read as a pathspec, ``[x].keys`` also matched ``x.keys`` in
+    a git newer than 2.43, and the command untracked that file too (#1123).
     """
     from envdrift.core.partial_encryption import (
         _git_for_written_file,
@@ -231,7 +233,7 @@ def _stageable_keys_message(keys_file: Path, reason: str | None) -> str:
 
     held, name, holds = keys_file, str(keys_file), "which holds the private key"
     git, word = _git_for_written_file(keys_file)
-    untrack = f"`{git} rm --cached -- {word}`"
+    untrack = f"`{git} --literal-pathspecs rm --cached -- {word}`"
     # On Windows, a word the shell still changes in double quotes needs a warning (#1000).
     note = expansion_note(git, word)
     if _through_symlink(keys_file):
@@ -272,7 +274,8 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
     git stages the link as a link, a blob that holds the path it points to, not the key.
     But in a clone where nothing is at that path, dotenvx writes a new keys file in the
     link's place, and `git commit -a` then commits the key. ``reason`` is
-    ``unignored_paths``'s: None when git says it does not ignore the link.
+    ``unignored_paths``'s: None when git says it does not ignore the link. git reads the
+    link's name literally, as in ``_stageable_keys_message`` (#1123).
     """
     from envdrift.core.partial_encryption import _shown
 
@@ -283,7 +286,7 @@ def _stageable_link_message(link: Path, reason: str | None) -> str:
             "cannot make sure `git add .` would not stage it. Never commit it."
         )
     git, word = _git_for_link(link)
-    untrack = f"`{git} rm --cached -- {word}`"
+    untrack = f"`{git} --literal-pathspecs rm --cached -- {word}`"
     note = expansion_note(git, word)
     try:
         tracked: bool | None = git_tracks(link, follow_symlinks=False)

@@ -186,7 +186,10 @@ envdrift lock --check
 Include partial encryption files in the locking process. When set:
 
 1. **No longer skips combined files** - Partial encryption combined files (e.g., `.env.production`) get encrypted like regular files
-2. **Encrypts `.secret` files** - Ensures partial encryption secret files are also locked
+2. **Encrypts `.secret` files** - Ensures partial encryption secret files are also locked, and lifts the
+   `skip-worktree` mark `pull-partial` set, as `push` does. Run from a `pre-commit` hook of `git commit <path>` or
+   `git commit -a`, the index git keeps may keep that mark: lock then names the file and exits 1
+   (see [push](push.md#safety-guarantees))
 3. **Deletes combined files** - Removes the merged combined files after locking
 
 This is useful when you want to lock everything and clean up generated files before committing.
@@ -284,9 +287,10 @@ Ctrl-C during the sync) or skips that mapping's file. For each keys file, `lock`
 `.gitignore` (saying so) and then asks git whether it ignores it. An entry has no effect on
 a file git already tracks, nor on one that a later `!` rule re-includes, so in those cases
 `lock` exits 1 and names the file, never saying the files are ready to commit. For a
-committed keys file it says to run `git -C <folder> rm --cached -- <name>`, commit that, and
-rotate the keys its history holds: git runs in the keys file's folder, where it finds the
-repository that tracks the file (a submodule's, say). For a `!` rule, it says to remove or
+committed keys file it says to run `git -C <folder> --literal-pathspecs rm --cached -- <name>`,
+commit that, and rotate the keys its history holds: git runs in the keys file's folder, where
+it finds the repository that tracks the file (a submodule's, say), and reads the name
+literally, so a `*`, `?` or `[` in it names no other file. For a `!` rule, it says to remove or
 narrow it. A `.gitignore` that cannot be read or written is an error too. `--check` changes
 nothing — even with `--sync-keys` — so it writes no keys file and adds no `.gitignore`
 entry. A keys file that is a symlink is two paths to git, the

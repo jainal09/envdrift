@@ -163,6 +163,29 @@ def write_checksums_for(
     return checksums_path.resolve().as_uri()
 
 
+def dotenvx_only_in_a_virtual_environment(venv: Path) -> dict[str, str]:
+    """Put the real dotenvx in ``venv``'s bin; return the variables that find it only there.
+
+    They are ``VIRTUAL_ENV``, set to ``venv``, and a ``PATH`` without any folder that holds
+    a dotenvx. The bin is where envdrift's installer puts dotenvx, and it need not be on
+    PATH: the virtual environment is not activated, or envdrift runs as a uv or pipx tool.
+    """
+    import shutil
+
+    real = shutil.which("dotenvx")
+    assert real is not None, "needs the dotenvx binary"
+    windows = os.name == "nt"
+    binary = venv / ("Scripts" if windows else "bin") / ("dotenvx.exe" if windows else "dotenvx")
+    binary.parent.mkdir(parents=True)
+    try:
+        binary.symlink_to(real)
+    except OSError:  # Windows without the privilege to make a symlink
+        shutil.copy2(real, binary)
+    folders = os.environ.get("PATH", "").split(os.pathsep)
+    kept = [folder for folder in folders if shutil.which("dotenvx", path=folder) is None]
+    return {"VIRTUAL_ENV": str(venv), "PATH": os.pathsep.join(kept)}
+
+
 def native_path(posix: str) -> str:
     """``posix``, a relative path with ``/`` separators, as envdrift prints it here.
 
@@ -171,6 +194,17 @@ def native_path(posix: str) -> str:
     need this.
     """
     return str(Path(posix))
+
+
+def write_hook(path: Path, script: str) -> None:
+    """Write the git hook ``script`` to ``path`` as it is, and make it executable.
+
+    ``write_text`` turns each ``\\n`` into CRLF on Windows, where sh then runs
+    ``exec envdrift push\\r``; ``newline=""`` keeps LF line ends on every OS, as envdrift's own
+    hook writer does.
+    """
+    path.write_text(script, encoding="utf-8", newline="")
+    path.chmod(0o755)
 
 
 def run_printed(

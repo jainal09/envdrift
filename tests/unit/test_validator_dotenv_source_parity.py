@@ -105,6 +105,68 @@ def test_nested_input_of_a_complex_field_feeds_no_fallback(
     assert result.valid is expected_valid, (result.missing_required, result.type_errors)
 
 
+class _PrefixedForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="forbid")
+    port: int = 1
+
+
+class _UpperPrefixedForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="forbid")
+    PORT: int = 1
+
+
+class _CaseSensitivePrefixedForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", case_sensitive=True, extra="forbid")
+    port: int = 1
+
+
+class _PrefixedAliasForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="forbid")
+    api_key: str = Field(alias="TOKEN")
+
+
+class _AliasForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="forbid")
+    api_key: str = Field(alias="TOKEN")
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "extra"),
+    [
+        (_PrefixedForbidSettings, "PORT=5\n", set()),
+        (_PrefixedForbidSettings, "Port=5\nAPP_PORT=7\n", set()),
+        (_CaseSensitivePrefixedForbidSettings, "port=5\n", set()),
+        # A field's name, not a name it binds: ``api_key`` reads ``TOKEN``.
+        (_PrefixedAliasForbidSettings, "TOKEN=t\napi_key=k\n", set()),
+        # Folded, the name is ``port``, which is no field's name as declared.
+        (_UpperPrefixedForbidSettings, "PORT=5\n", {"PORT"}),
+        (_CaseSensitivePrefixedForbidSettings, "PORT=5\n", {"PORT"}),
+        # Without an env_prefix, no name is skipped.
+        (_AliasForbidSettings, "TOKEN=t\napi_key=k\n", {"api_key"}),
+    ],
+)
+def test_a_field_name_under_an_env_prefix_is_no_extra(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    extra: set[str],
+) -> None:
+    """With an ``env_prefix``, the dotenv source skips a name that is a field's name (#1134).
+
+    It passes a .env name through as an extra only when the name, folded unless the model
+    is case-sensitive, is no field's name as declared. ``PORT=5`` for ``port`` under
+    ``env_prefix="APP_"`` is skipped, and the app loads the file under ``extra="forbid"``:
+    validate failed it, reporting ``PORT`` as an extra.
+    """
+    _without_env(monkeypatch, "PORT", "APP_PORT", "TOKEN", "API_KEY", "APP_API_KEY")
+    expected_valid = not extra
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+
+
 class _Opts(BaseModel):
     host: str
     port: int
