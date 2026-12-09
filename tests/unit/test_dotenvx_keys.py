@@ -627,6 +627,7 @@ def test_rewrite_public_keys_keeps_a_dropped_line_that_binds_a_header_name(
         f"{BOM}A=1\n{_HEADER}=02aa\nB=1\n",
         f"A=1\n{BOM}{_HEADER}=02aa\nB=1\n",
         f"A=1\n\n\n  export {_HEADER} = 02aa # note\nB=1\n",
+        f"A=1\n{BOM}{_HEADER}=02aa\nCOPY=${{A}}\n",
     ],
     ids=[
         "a-line-it-keeps-binds-the-name",
@@ -634,6 +635,7 @@ def test_rewrite_public_keys_keeps_a_dropped_line_that_binds_a_header_name(
         "a-bom-the-file-starts-with",
         "a-bom-before-the-header",
         "blank-lines-export-and-a-comment",
+        "an-expansion-of-another-name",
     ],
 )
 def test_rewrite_public_keys_leaves_out_only_the_header_s_own_binding(text: str):
@@ -641,9 +643,35 @@ def test_rewrite_public_keys_leaves_out_only_the_header_s_own_binding(text: str)
 
     A line binding the header's name that the rewrite keeps compares equal, and whatever
     comes before the name (line ends, a BOM, blank lines, ``export``), python-dotenv's
-    binding of the header is found where dotenvx reads the header.
+    binding of the header is found where dotenvx reads the header. An expansion that reads
+    no header does not stop the rewrite.
     """
     assert rewrite_public_keys(text, PUB1) == text.replace("02aa", f'"{PUB1}"')
+
+
+@pytest.mark.parametrize("lead", ["", "  "], ids=["at-the-line-start", "after-spaces"])
+def test_rewrite_public_keys_keeps_a_header_an_expansion_reads_with_its_bom(
+    lead: str, tmp_path: Path
+):
+    """python-dotenv reads a BOM before a name as part of the name, in a ``${...}`` too.
+
+    The check compared the names expansions read with dotenvx's header names, which hold
+    no BOM, so it missed that ``COPY`` reads the header, and the rewrite changed ``COPY``
+    from ``02aa`` to the new key. The names python-dotenv reads where the headers are are
+    compared too now.
+    """
+    import io
+
+    from dotenv import dotenv_values
+
+    text = f"A=1\n{lead}{BOM}{_HEADER}=02aa\nCOPY=${{{BOM}{_HEADER}}}\n"
+    rewritten = text.replace("02aa", f'"{PUB1}"')
+    assert dotenv_values(stream=io.StringIO(text))["COPY"] == "02aa"
+    assert dotenv_values(stream=io.StringIO(rewritten))["COPY"] == PUB1
+
+    assert rewrite_public_keys(text, PUB1) == text
+    with pytest.raises(KeyReuseError, match="could not rewrite it safely"):
+        _plan(text, f"{NAME}={K1}\n", tmp_path)
 
 
 # --- after dotenvx: the outcome check (#938) -----------------------------------

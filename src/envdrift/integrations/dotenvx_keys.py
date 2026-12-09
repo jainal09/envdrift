@@ -782,9 +782,10 @@ def _keeps_what_python_dotenv_loads(text: str, rewritten: str) -> bool:
     That holds in every environment, with ``load_dotenv`` and ``dotenv_values`` alike, when
     both texts hold the same bindings, in the same order and with the same values as
     written, each header's own binding aside, and no ``${...}`` expansion reads a header,
-    whose value changes. A header's own binding is the one python-dotenv reads where
-    dotenvx reads the header: any other binding of its name is compared, such as a line of
-    a backtick-quoted header value, which python-dotenv reads as an assignment of its own.
+    whose value changes, by any name python-dotenv reads it under (``_names_at``). A
+    header's own binding is the one python-dotenv reads where dotenvx reads the header: any
+    other binding of its name is compared, such as a line of a backtick-quoted header
+    value, which python-dotenv reads as an assignment of its own.
     Comparing what each text loads under one environment missed what depends on it: with
     ``B`` set in the environment, ``load_dotenv`` expands ``A=${B}`` to it, and a dropped
     ``A`` line that hid that value from ``C=${A}`` changed ``C``. A name alone on a line may
@@ -792,12 +793,25 @@ def _keeps_what_python_dotenv_loads(text: str, rewritten: str) -> bool:
     nothing python-dotenv loads.
     """
     before, after = _bindings(text), _bindings(rewritten)
-    headers = _header_names(text)
+    headers, rewritten_headers = _header_names(text), _header_names(rewritten)
     read = _expanded_names([*before, *after])
-    if read & set(headers.values()):
+    if read & {
+        *headers.values(),
+        *_names_at(before, headers),
+        *_names_at(after, rewritten_headers),
+    }:
         return False
     unused = _unused_bare_names(before, read)
-    return _compared(before, headers, unused) == _compared(after, _header_names(rewritten), unused)
+    return _compared(before, headers, unused) == _compared(after, rewritten_headers, unused)
+
+
+def _names_at(bindings: list[_Binding], headers: dict[int, str]) -> set[str]:
+    """The names of ``bindings`` where ``headers`` are, as python-dotenv reads them.
+
+    It reads a BOM before a name as part of the name, in a ``${...}`` of it too, so such a
+    name is not dotenvx's: an expansion that reads it reads the header all the same.
+    """
+    return {name for at, name, _ in bindings if at in headers}
 
 
 def _expanded_names(bindings: list[_Binding]) -> set[str]:
