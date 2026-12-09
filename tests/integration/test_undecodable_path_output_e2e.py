@@ -319,3 +319,53 @@ def test_decrypt_names_a_file_whose_own_name_dotenvx_cannot_open(tmp_path: Path)
     assert "envdrift-decrypt-" not in flat
     assert env_file.read_bytes() == before
     assert keys_file.read_bytes() == keys_before
+
+
+@needs_dotenvx
+@pytest.mark.xfail(
+    strict=False,
+    reason="sync --check-decryption prints a bare 'Decryption: FAILED' when its check could "
+    "not run, the cause only in the debug log (see #1192)",
+)
+def test_sync_check_decryption_says_why_a_temp_folder_stops_the_check(
+    folder: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """The check decrypts a copy of the file in the temp folder, so a ``TMPDIR`` whose name
+    holds a byte that is not UTF-8 stops it before dotenvx runs. sync printed only
+    ``Decryption: FAILED``, the line a key that does not decrypt the file gets, with the
+    cause in the debug log alone. It should say why, and name the user's file.
+    """
+    pytest.importorskip("hvac")
+    from tests.integration.kv2_standin import TOKEN, KV2StandIn
+
+    from envdrift.integrations.dotenvx_keys import assignment_values
+
+    svc = tmp_path / "project" / "svc"
+    svc.mkdir(parents=True)
+    _, keys_file = _encrypted_into(svc, tmp_path, ".env.production")
+    (key,) = assignment_values(
+        keys_file.read_text(encoding="utf-8"), "DOTENV_PRIVATE_KEY_PRODUCTION"
+    )
+    monkeypatch.setenv("TMPDIR", str(folder))
+    no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
+
+    with KV2StandIn() as vault:
+        vault.put("app-key", {"value": f"DOTENV_PRIVATE_KEY_PRODUCTION={key}"})
+        (svc.parent / "envdrift.toml").write_text(
+            f'[vault]\nprovider = "hashicorp"\n[vault.hashicorp]\nurl = "{vault.url}"\n'
+            '[vault.sync]\n[[vault.sync.mappings]]\nsecret_name = "app-key"\n'
+            'folder_path = "svc"\nenvironment = "production"\n',
+            encoding="utf-8",
+        )
+        code, output = _envdrift(
+            svc.parent,
+            "sync",
+            "--check-decryption",
+            env={"VAULT_TOKEN": TOKEN, "NO_PROXY": no_proxy, "no_proxy": no_proxy},
+        )
+
+    flat = " ".join(output.split())
+    assert code == 1, output
+    assert "Decryption: FAILED" in flat
+    assert "holds a byte that is not UTF-8" in flat
+    assert "svc/.env.production" in flat
