@@ -160,7 +160,8 @@ def _load_command_context(request: Any, runtime: Any) -> SyncCommandContext:
 
 def _raise_hook_errors(errors: list[str]) -> None:
     for error in errors:
-        print_error(error)
+        # An error can name what to install (pip install pyyaml): never broken (#1101).
+        print_error(error, soft_wrap=True)
     if errors:
         raise typer.Exit(code=1)
 

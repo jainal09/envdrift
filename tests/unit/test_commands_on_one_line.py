@@ -552,16 +552,30 @@ def _missing_gitleaks(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
     return console.export_text()
 
 
-def _missing_boto3(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
-    from envdrift.vault import aws
+def _missing_aws_extra(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    """``vault-push`` for AWS without the ``aws`` extra: the error names what to install."""
+    monkeypatch.setitem(sys.modules, "envdrift.vault.aws", None)  # the extra is not installed
+    result = runner.invoke(
+        app,
+        ["vault-push", "--direct", "app-key", "value", "-p", "aws", "--region", "us-east-1"],
+        env={"COLUMNS": str(width)},
+    )
+    assert result.exit_code == 1, result.output
+    return result.output
 
-    out = io.StringIO()
-    monkeypatch.setattr(rich_output, "diagnostic_console", Console(file=out, width=width))
-    monkeypatch.setattr(aws, "AWS_AVAILABLE", False)  # what the module records without boto3
-    with pytest.raises(ImportError) as missing:
-        aws._get_boto3()
-    rich_output.print_error(str(missing.value))
-    return out.getvalue()
+
+def _vault_push_usage(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    result = runner.invoke(app, ["vault-push", "-p", "aws"], env={"COLUMNS": str(width)})
+    assert result.exit_code == 1, result.output
+    return result.output
+
+
+def _vault_push_direct_usage(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    result = runner.invoke(
+        app, ["vault-push", "--direct", "-p", "aws"], env={"COLUMNS": str(width)}
+    )
+    assert result.exit_code == 1, result.output
+    return result.output
 
 
 @pytest.mark.parametrize(
@@ -570,14 +584,162 @@ def _missing_boto3(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
         (_vault_pull_refusal, 36, "envdrift vault-push"),
         (_missing_dotenvx, 60, 'curl -sfS "https://dotenvx.sh?directory=$HOME/.local/bin" | sh'),
         (_missing_gitleaks, 34, "brew install gitleaks"),
-        (_missing_boto3, 30, "pip install envdrift[aws]"),
+        (_missing_aws_extra, 30, "pip install envdrift[aws]"),
+        (_vault_push_usage, 40, "envdrift vault-push <folder> <secret-name> --env <environment>"),
+        (_vault_push_direct_usage, 40, "envdrift vault-push --direct <secret-name> <value>"),
     ],
-    ids=["vault-pull-refusal", "install-instructions", "guard-scanner-error", "vault-extra"],
+    ids=[
+        "vault-pull-refusal",
+        "install-instructions",
+        "guard-scanner-error",
+        "vault-extra",
+        "vault-push-usage",
+        "vault-push-direct-usage",
+    ],
 )
-def test_each_printed_install_or_recovery_command_is_whole(
+def test_each_printed_install_or_recovery_command_is_whole_and_bare(
     monkeypatch: pytest.MonkeyPatch, printer, width: int, command: str
 ) -> None:
-    """The commands the sweep found printed through plain Rich, or unmarked, at a narrow width."""
+    """Each command stays on one line at a narrow width, as its message wrote it.
+
+    No backtick is printed around it: copied with the command, a backtick is command
+    substitution to a POSIX shell. These messages named the command bare on main, and the
+    lines that hold one are printed whole instead (#1101).
+    """
     output = printer(monkeypatch, width)
 
-    assert _whole(output, command), output
+    lines = [line for line in output.splitlines() if command in line]
+    assert lines, output
+    assert not any("`" in line for line in lines), lines
+
+
+# The install hints on main, which JSON, SARIF and exceptions carry as they are: a command in
+# them is named bare, never in backticks (#1101 review).
+_MAIN_PYYAML_HINT = (
+    "PyYAML is required for pre-commit integration. Install with: pip install pyyaml"
+)
+_MAIN_DETECT_SECRETS_MISSING = (
+    "detect-secrets not found. Install with: pip install detect-secrets or enable auto_install=True"
+)
+
+
+def test_the_pyyaml_hint_names_its_command_bare(monkeypatch: pytest.MonkeyPatch) -> None:
+    from envdrift.integrations import precommit
+
+    monkeypatch.setitem(sys.modules, "yaml", None)  # how Python marks a module it cannot import
+
+    with pytest.raises(ImportError) as missing:
+        precommit._require_yaml()
+
+    assert str(missing.value) == _MAIN_PYYAML_HINT
+
+
+def _detect_secrets_result(monkeypatch: pytest.MonkeyPatch):
+    """A scan in which detect-secrets is not the pinned version, and is then missing."""
+    from envdrift.scanner import detect_secrets
+    from envdrift.scanner.base import AggregatedScanResult, ScanResult
+
+    monkeypatch.setattr(detect_secrets, "_installed_version", lambda: "0.0.1")
+    warnings = detect_secrets._version_warnings()
+    monkeypatch.setattr(detect_secrets.DetectSecretsScanner, "is_installed", lambda _self: False)
+    with pytest.raises(detect_secrets.DetectSecretsNotFoundError) as missing:
+        detect_secrets.DetectSecretsScanner(auto_install=False)._ensure_installed()
+    results = [
+        ScanResult(scanner_name="detect-secrets", warnings=warnings),
+        ScanResult(scanner_name="detect-secrets", error=str(missing.value)),
+    ]
+    aggregated = AggregatedScanResult(
+        results=results,
+        total_findings=0,
+        unique_findings=[],
+        scanners_used=["detect-secrets"],
+        total_duration_ms=1,
+    )
+    pinned = detect_secrets._get_detect_secrets_version()
+    return aggregated, warnings, str(missing.value), pinned
+
+
+def test_detect_secrets_machine_output_keeps_mains_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """JSON and SARIF carry the install commands as main wrote them, with no backticks."""
+    from envdrift.scanner.output import format_json, format_sarif
+
+    aggregated, warnings, missing, pinned = _detect_secrets_result(monkeypatch)
+    fix = f"Install the pinned version: pip install detect-secrets=={pinned}"
+
+    assert any(fix in warning for warning in warnings), warnings
+    assert missing == _MAIN_DETECT_SECRETS_MISSING
+    for document in (format_json(aggregated), format_sarif(aggregated)):
+        assert "`" not in document, document
+        assert fix in document and "Install with: pip install detect-secrets" in document
+
+
+def test_guard_prints_the_detect_secrets_commands_whole_and_bare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from envdrift.scanner.output import format_rich
+
+    aggregated, _warnings, _missing, pinned = _detect_secrets_result(monkeypatch)
+    console = Console(record=True, force_terminal=False, color_system=None, width=40)
+
+    format_rich(aggregated, console)
+
+    output = console.export_text()
+    assert _whole(output, f"pip install detect-secrets=={pinned}"), output
+    assert _whole(output, "pip install detect-secrets or"), output
+    assert "`" not in output, output
+
+
+@pytest.mark.parametrize(
+    ("module", "scanner", "path_getter", "command"),
+    [
+        ("gitleaks", "GitleaksScanner", "get_gitleaks_path", "brew install gitleaks"),
+        ("trivy", "TrivyScanner", "get_trivy_path", "brew install trivy"),
+        ("trufflehog", "TrufflehogScanner", "get_trufflehog_path", "brew install trufflehog"),
+        ("talisman", "TalismanScanner", "get_talisman_path", "brew install talisman"),
+        (
+            "infisical",
+            "InfisicalScanner",
+            "get_infisical_path",
+            "brew install infisical/get-cli/infisical",
+        ),
+        ("kingfisher", "KingfisherScanner", None, "brew install kingfisher"),
+        ("git_secrets", "GitSecretsScanner", "_existing_binary", "brew install git-secrets"),
+    ],
+)
+def test_a_missing_scanner_names_its_install_command_bare(
+    monkeypatch: pytest.MonkeyPatch, module: str, scanner: str, path_getter, command: str
+) -> None:
+    """The error JSON, SARIF and guard's list carry: the command as main wrote it."""
+    import importlib
+
+    scanner_module = importlib.import_module(f"envdrift.scanner.{module}")
+    nowhere = Path(__file__).parent / "no-such-folder"
+    monkeypatch.setenv("PATH", str(nowhere))
+    if path_getter == "_existing_binary":  # git-secrets: on PATH, or where it installs itself
+        monkeypatch.setattr(scanner_module, path_getter, lambda: None)
+    elif path_getter:
+        monkeypatch.setattr(scanner_module, path_getter, lambda: nowhere / module)
+
+    with pytest.raises(Exception, match="not found") as missing:
+        getattr(scanner_module, scanner)(auto_install=False)._find_binary()
+
+    assert f"Install with: {command}" in str(missing.value), missing.value
+    assert "`" not in str(missing.value), missing.value
+
+
+def test_the_venv_hint_names_its_command_bare(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On Windows with no virtual environment and no APPDATA, the error says what to run."""
+    from envdrift.integrations import dotenvx
+
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "lib")])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dotenvx.platform, "system", lambda: "Windows")
+
+    with pytest.raises(RuntimeError) as missing:
+        dotenvx.get_venv_bin_dir(create=False)
+
+    assert str(missing.value).endswith("activate a virtual environment with: python -m venv .venv")

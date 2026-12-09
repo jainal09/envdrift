@@ -571,7 +571,7 @@ class GitSecretsScanner(ScannerBackend):
                 ) from e
 
         raise GitSecretsNotFoundError(
-            "git-secrets not found. Install with: `brew install git-secrets`"
+            "git-secrets not found. Install with: brew install git-secrets"
         )
 
     def install(

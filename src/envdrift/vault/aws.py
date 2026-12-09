@@ -33,7 +33,7 @@ except ImportError:
 def _get_boto3() -> Any:
     """Get boto3 module, raising ImportError if not available."""
     if not AWS_AVAILABLE or _boto3 is None:
-        raise ImportError("boto3 not installed. Install with: `pip install envdrift[aws]`")
+        raise ImportError("boto3 not installed. Install with: pip install envdrift[aws]")
     return _boto3
 
 

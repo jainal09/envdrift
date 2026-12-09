@@ -363,7 +363,9 @@ def _report_not_installed(encryption_backend) -> None:
 
     install_error = getattr(encryption_backend, "install_error", None)
     if isinstance(install_error, str) and install_error:
-        print_error(f"{encryption_backend.name} auto-install failed: {install_error}")
+        print_error(
+            f"{encryption_backend.name} auto-install failed: {install_error}", soft_wrap=True
+        )
     print_install_guidance(encryption_backend, console)
 
 
@@ -665,7 +667,8 @@ def _ensure_encrypt_hook_setup(
     if not hook_errors:
         return
     for error in hook_errors:
-        print_error(error)
+        # An error can name what to install (pip install pyyaml): never broken (#1101).
+        print_error(error, soft_wrap=True)
     raise typer.Exit(code=1)
 
 
@@ -1144,7 +1147,7 @@ def _verify_decryption_with_vault(
         print_error(f"Vault error: {e}")
         return False
     except ImportError as e:
-        print_error(f"Import error: {e}")
+        print_error(f"Import error: {e}", soft_wrap=True)
         return False
     except Exception as e:
         import logging
@@ -1266,7 +1269,8 @@ def decrypt_cmd(
     hook_errors = ensure_git_hook_setup(config=envdrift_config, config_path=config_path)
     if hook_errors:
         for error in hook_errors:
-            print_error(error)
+            # An error can name what to install (pip install pyyaml): never broken (#1101).
+            print_error(error, soft_wrap=True)
         raise typer.Exit(code=1)
 
     # Auto-detect backend if not specified

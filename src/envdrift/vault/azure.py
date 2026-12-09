@@ -71,7 +71,7 @@ def _verify_challenge_resource() -> bool:
 def _get_azure_classes() -> tuple[Any, Any]:
     """Get Azure classes, raising ImportError if not available."""
     if not AZURE_AVAILABLE or _DefaultAzureCredential is None or _SecretClient is None:
-        raise ImportError("Azure SDK not installed. Install with: `pip install envdrift[azure]`")
+        raise ImportError("Azure SDK not installed. Install with: pip install envdrift[azure]")
     return _DefaultAzureCredential, _SecretClient
 
 

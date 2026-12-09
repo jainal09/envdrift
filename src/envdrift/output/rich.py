@@ -80,17 +80,23 @@ def print_success(message: str) -> None:
     print_message(styled_text("[green][OK][/green] {}", message), console)
 
 
-def print_error(message: str) -> None:
+def print_error(message: str, *, soft_wrap: bool = False) -> None:
     """
     Print a message prefixed with a red "ERROR" badge to stderr.
 
     The message is treated as literal text: bracketed substrings (e.g. TOML
     table names like ``[vault.sync]`` or a path like ``cfg[/x]/.env``),
     backslashes and ``:emoji:`` codes are printed exactly as they are, never
-    interpreted as console markup. A command in it is never broken across
-    lines (:func:`print_message`).
+    interpreted as console markup. A command in it in backticks is never
+    broken across lines (:func:`print_message`). With ``soft_wrap``, no part
+    of it is: for a message that names a command without backticks, as a usage
+    line or an install hint does, so the command copies as one line (#1101).
     """
-    print_message(styled_text("[red][ERROR][/red] {}", message), diagnostic_console)
+    text = styled_text("[red][ERROR][/red] {}", message)
+    if soft_wrap:
+        diagnostic_console.print(text, soft_wrap=True)
+    else:
+        print_message(text, diagnostic_console)
 
 
 def print_warning(message: str) -> None:

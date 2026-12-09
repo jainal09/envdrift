@@ -38,7 +38,7 @@ def _get_gcp_modules() -> tuple[Any, Any]:
     if not GCP_AVAILABLE or _secretmanager is None or _google_exceptions is None:
         raise ImportError(
             "GCP Secret Manager support requires additional dependencies. "
-            "Install with: `pip install envdrift[gcp]`"
+            "Install with: pip install envdrift[gcp]"
         )
     return _secretmanager, _google_exceptions
 

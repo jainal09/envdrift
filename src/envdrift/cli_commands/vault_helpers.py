@@ -197,7 +197,8 @@ def build_authenticated_client(settings: VaultSettings) -> VaultClient:
         client = get_vault_client(settings.provider, **_vault_client_kwargs(settings))
         client.authenticate()
     except (ImportError, ValueError, VaultError) as e:
-        print_error(_client_failure_message(e))
+        # An ImportError names the extra to install: never broken at the width (#1101).
+        print_error(_client_failure_message(e), soft_wrap=isinstance(e, ImportError))
         raise typer.Exit(code=1) from None
     return client
 
@@ -591,7 +592,8 @@ def _single_push_value(request: VaultPushRequest) -> tuple[str, str]:
     if request.direct:
         if not request.folder or not request.secret_name:
             print_error(
-                "Direct mode requires: `envdrift vault-push --direct <secret-name> <value>`"
+                "Direct mode requires: envdrift vault-push --direct <secret-name> <value>",
+                soft_wrap=True,
             )
             raise typer.Exit(code=1)
         return str(request.folder), request.secret_name
@@ -610,7 +612,8 @@ def _file_push_value(request: VaultPushRequest) -> tuple[str, str]:
 def _missing_file_push_inputs() -> Never:
     """Exit with the shared single-service usage error."""
     print_error(
-        "Required: `envdrift vault-push <folder> <secret-name> --env <environment>` (or use --all)"
+        "Required: envdrift vault-push <folder> <secret-name> --env <environment> (or use --all)",
+        soft_wrap=True,
     )
     raise typer.Exit(code=1)
 

@@ -279,16 +279,17 @@ def _print_scanner_errors(result: AggregatedScanResult, console: Console) -> lis
 
 
 def _print_notice_list(console: Console, title: str, color: str, lines: list[Text]) -> None:
-    """Print ``title`` and each of ``lines`` under it, the commands in them kept whole.
+    """Print ``title`` and each of ``lines`` under it, each line never broken in two.
 
-    A line names the command that installs a missing scanner (`brew install gitleaks`), or the
-    pinned detect-secrets: in a panel, Rich broke it at the box's width (#1101).
+    A line can name the command that installs a missing scanner (brew install gitleaks), or the
+    pinned detect-secrets, as the scanner wrote it: in a panel, Rich broke it at the box's
+    width (#1101). Each line is printed whole, and the terminal wraps it on screen.
     """
     if not lines:
         return
     console.print(styled_text(f"[bold {color}]{{}}:[/bold {color}]", title))
     for line in lines:
-        print_message(Text("  ").append_text(line), console)
+        print_command(console, "  {}", line)
     console.print()
 
 

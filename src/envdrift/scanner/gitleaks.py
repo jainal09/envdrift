@@ -524,7 +524,7 @@ class GitleaksScanner(ScannerBackend):
                 ) from e
 
         raise GitleaksNotFoundError(
-            "gitleaks not found. Install with: `brew install gitleaks` or enable auto_install=True"
+            "gitleaks not found. Install with: brew install gitleaks or enable auto_install=True"
         )
 
     def install(

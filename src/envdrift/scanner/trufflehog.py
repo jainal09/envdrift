@@ -598,7 +598,7 @@ class TrufflehogScanner(ScannerBackend):
                 ) from e
 
         raise TrufflehogNotFoundError(
-            "trufflehog not found. Install with: `brew install trufflehog` "
+            "trufflehog not found. Install with: brew install trufflehog "
             "or enable auto_install=True"
         )
 
