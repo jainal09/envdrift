@@ -398,48 +398,6 @@ def _narrow(monkeypatch: pytest.MonkeyPatch, module: object, width: int) -> io.S
     return out
 
 
-_LOCK_CONFIG = """\
-[vault]
-provider = "azure"
-
-[vault.azure]
-vault_url = "https://dummy.vault.azure.net/"
-
-[vault.sync]
-default_vault_name = "dummy"
-
-[[vault.sync.mappings]]
-secret_name = "unused"
-folder_path = "."
-environment = "production"
-
-[partial_encryption]
-enabled = true
-
-[[partial_encryption.environments]]
-name = "production"
-clear_file = ".env.production.clear"
-secret_file = ".env.production.secret"
-combined_file = ".env.production"
-"""
-
-
-def test_lock_check_names_the_partial_encryption_commands_whole(project: Path) -> None:
-    """``lock --check`` skipped the combined file and broke ``envdrift lock --all`` in two."""
-    _git(project, "init", "-q")
-    (project / "envdrift.toml").write_text(_LOCK_CONFIG, encoding="utf-8")
-    (project / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
-    (project / ".env.production.secret").write_text("API_KEY=x\n", encoding="utf-8")
-    (project / ".env.production").write_text("DEBUG=false\nAPI_KEY=x\n", encoding="utf-8")
-
-    result = runner.invoke(app, ["lock", "--check"], env={"COLUMNS": "40"})
-
-    assert result.exit_code == 0, result.output
-    assert "for partial encryption" in " ".join(result.output.split()), result.output
-    assert _whole(result.output, "envdrift lock --all"), result.output
-    assert _whole(result.output, "envdrift push"), result.output
-
-
 def test_the_agent_register_hint_after_a_locked_registry_is_whole(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

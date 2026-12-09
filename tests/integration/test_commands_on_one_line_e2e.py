@@ -161,3 +161,46 @@ def test_sops_plaintext_advice_names_each_file_on_one_line(
         ["envdrift", "encrypt", name],
         ["sops", "edit", name],
     ]
+
+
+_LOCK_CONFIG = """\
+[vault]
+provider = "azure"
+
+[vault.azure]
+vault_url = "https://dummy.vault.azure.net/"
+
+[vault.sync]
+default_vault_name = "dummy"
+
+[[vault.sync.mappings]]
+secret_name = "unused"
+folder_path = "."
+environment = "production"
+
+[partial_encryption]
+enabled = true
+
+[[partial_encryption.environments]]
+name = "production"
+clear_file = ".env.production.clear"
+secret_file = ".env.production.secret"
+combined_file = ".env.production"
+"""
+
+
+@needs_dotenvx
+def test_lock_check_names_the_partial_encryption_commands_whole(
+    git_repo: Path, integration_env: dict[str, str], envdrift_cmd: list[str]
+) -> None:
+    """``lock --check`` skipped the combined file and broke ``envdrift lock --all`` in two."""
+    (git_repo / "envdrift.toml").write_text(_LOCK_CONFIG, encoding="utf-8")
+    (git_repo / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
+    (git_repo / ".env.production.secret").write_text("API_KEY=x\n", encoding="utf-8")
+    (git_repo / ".env.production").write_text("DEBUG=false\nAPI_KEY=x\n", encoding="utf-8")
+
+    result = _envdrift(envdrift_cmd, integration_env, git_repo, "lock", "--check")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "for partial encryption" in " ".join(result.stdout.split()), result.stdout
+    assert {"envdrift lock --all", "envdrift push"} <= _commands(result)
