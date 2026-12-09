@@ -1694,7 +1694,7 @@ class TestCombinedFilesSecurity:
         import shutil
         import subprocess
 
-        from envdrift.utils.git import ensure_gitignore_entries
+        from envdrift.utils.gitignore import ensure_gitignore_entries
 
         if shutil.which("git") is None:
             pytest.skip("git not available")

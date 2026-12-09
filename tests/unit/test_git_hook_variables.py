@@ -14,16 +14,15 @@ import pytest
 
 from envdrift.utils.git import (
     _hook_env,
-    ensure_gitignore_entries,
     get_file_from_git,
     get_git_root,
     has_git_head,
     is_file_modified,
     is_file_tracked,
     is_git_repo,
-    unignored_paths,
     without_git_location,
 )
+from envdrift.utils.gitignore import ensure_gitignore_entries, unignored_paths
 
 _needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
