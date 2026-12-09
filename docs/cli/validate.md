@@ -225,10 +225,12 @@ Type validation mirrors what the real app does at startup:
   null is the only kind they share, the ciphertext stands for it, but only where every
   container read whole above is known to take null there, which a `NamedTuple`, a
   `TypedDict`, a `Counter`, or a model at a key it keeps as an extra or reads through an
-  `AliasPath` does not say. With no kind in common, the spot holds no value, and under a
-  container read whole its key is left out. Where no JSON value suits every path, the
-  layout is one the decrypted JSON can be, and the paths it leaves out miss, so their
-  factories run, as they do in the app with that JSON. The likeliest layout comes first:
+  `AliasPath` does not say. There `validate` fails such a file even where the app loads
+  the null ([#1193](https://github.com/jainal09/envdrift/issues/1193)). With no kind in
+  common, the spot holds no value, and under a container read whole its key is left out.
+  Where no JSON value suits every path, the layout is one the decrypted JSON can be, and
+  the paths it leaves out miss, so their factories run, as they do in the app with that
+  JSON. The likeliest layout comes first:
   - a field that reads a plain scalar (`str`, `int`, ...) keeps its spot, and a longer path
     through that spot misses; a field that can hold an object there reads the one the
     longer path needs;

@@ -537,3 +537,75 @@ def test_a_named_tuple_read_whole_takes_a_mapping_of_its_fields(
     result = _encrypted_payload_result(_NamedTupleBesideAnIndexSettings)
 
     assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _NullableText(NamedTuple):
+    a: str | None
+
+
+class _NullableKeyDict(TypedDict, total=False):
+    k: str | None
+
+
+class _KeepsExtras(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class _ReadsIntoKeyWithADefault(BaseModel):
+    x: str = Field("d", validation_alias=AliasPath("k", 0))
+
+
+class _UnsaidNullCase(NamedTuple):
+    """Settings whose ``a`` and ``b`` share only null, the payload the app loads, and the
+    reader above them that does not say it takes null there."""
+
+    settings_cls: Any
+    payload: str
+    reader: str
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _UnsaidNullCase(
+            _ends_reading(_OneText | list[str | None], str | None, list[str] | None),
+            '{"t": [null]}',
+            "a union with a NamedTuple member",
+        ),
+        _UnsaidNullCase(
+            _ends_reading(_NullableText, str | None, list[str] | None),
+            '{"t": [null]}',
+            "a NamedTuple",
+        ),
+        _UnsaidNullCase(_key_read_twice(_NullableKeyDict), '{"k": null}', "a TypedDict"),
+        _UnsaidNullCase(_key_read_twice(_KeepsExtras), '{"k": null}', 'an extra="allow" model'),
+        _UnsaidNullCase(
+            _key_read_twice(_ReadsIntoKeyWithADefault),
+            '{"k": null}',
+            "a model that reads the key through an AliasPath",
+        ),
+    ],
+    ids=[
+        "a-union-with-a-named-tuple",
+        "a-named-tuple",
+        "a-typed-dict",
+        "a-model-that-keeps-extras",
+        "a-model-that-reads-into-the-key",
+    ],
+)
+def test_a_null_two_fields_share_passes_under_a_reader_that_takes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _UnsaidNullCase
+) -> None:
+    """The fields read only null in common, and the container read whole above takes it.
+
+    The app loads the null. validate vouches for null only where the reader says it takes
+    it, which these do not say, and fails the file (#1193).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(case.settings_cls, tmp_path, case.payload)
+
+    result = _encrypted_payload_result(case.settings_cls)
+
+    if not result.valid:
+        pytest.xfail(f"validate vouches for no null under {case.reader} (see #1193)")
+    assert (result.type_errors, result.valid) == ({}, True)
