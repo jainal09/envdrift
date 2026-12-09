@@ -14,6 +14,7 @@ from envdrift.output.rich import console, print_error
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
+from .keys_gitignore import KeysFilesOutOfGit, mapped_keys_files
 from .sync_config_helpers import require_profile_mappings
 
 if TYPE_CHECKING:
@@ -223,6 +224,9 @@ def execute_sync(request: SyncRequest, runtime: SyncRuntime) -> None:
     context = _load_sync_context(request, runtime)
     engine = _new_sync_engine(request, context)
     _print_sync_header(request, context)
-    result = _run_sync_engine(engine)
-    _print_sync_result(result)
+    # A keys file the sync writes holds a private key: git must not stage it (#1096). --verify
+    # writes none, so it adds nothing to .gitignore.
+    with KeysFilesOutOfGit(mapped_keys_files(context.config)):
+        result = _run_sync_engine(engine)
+        _print_sync_result(result)
     _raise_sync_result_errors(request, result)

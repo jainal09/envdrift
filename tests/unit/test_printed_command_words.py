@@ -34,6 +34,7 @@ from envdrift.scanner.base import EXIT_CRITICAL_FINDINGS, EXIT_HIGH_FINDINGS
 from envdrift.scanner.native import NativeScanner
 from envdrift.utils import shell
 from envdrift.vault.base import SecretValue
+from tests.helpers import run_printed
 from tests.scanner.finding_paths_helpers import symlink
 
 runner = CliRunner()
@@ -465,7 +466,7 @@ def test_verify_vault_git_restore_runs_as_printed(
     assert env_path.read_text(encoding="utf-8") == committed
 
 
-_UNTRACK = re.compile(r"`(git (?:-C .+? )?rm --cached -- [^`]+)`")
+_UNTRACK = re.compile(r"`(git (?:-C .+? )?--literal-pathspecs rm --cached -- [^`]+)`")
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="asks git whether it tracks the file")
@@ -474,7 +475,8 @@ def test_the_untrack_advice_for_a_tracked_keys_file_warns_about_its_name(
 ) -> None:
     """encrypt and lock print a ``git rm --cached`` for a keys file git tracks (#1057).
 
-    git runs in the keys file's folder, so the folder is a printed word too.
+    git runs in the keys file's folder, so the folder is a printed word too, and reads the
+    name literally (#1123).
     """
     from envdrift.cli_commands.encryption import protect_keys_file
 
@@ -488,7 +490,8 @@ def test_the_untrack_advice_for_a_tracked_keys_file_warns_about_its_name(
     untrack = _UNTRACK.search(_flat(problem))
     assert untrack, problem
     argv = _argv(untrack.group(1))
-    assert argv == ["git", "-C", str(keys.parent), "rm", "--cached", "--", keys.name], problem
+    git = ["git", "-C", str(keys.parent), "--literal-pathspecs"]
+    assert argv == [*git, "rm", "--cached", "--", keys.name], problem
     assert _noted(problem) is _needs_note(windows, keys), problem
 
 
@@ -511,8 +514,45 @@ def test_the_untrack_advice_for_a_tracked_keys_link_warns_about_its_name(
     untrack = _UNTRACK.search(_flat(problem))
     assert untrack, problem
     argv = _argv(untrack.group(1))
-    assert argv == ["git", "-C", str(link.parent), "rm", "--cached", "--", link.name], problem
+    git = ["git", "-C", str(link.parent), "--literal-pathspecs"]
+    assert argv == [*git, "rm", "--cached", "--", link.name], problem
     assert _noted(problem) is _needs_note(windows, link), problem
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_the_untrack_advice_untracks_only_the_keys_file_it_names(
+    project: Path, tmp_path: Path, kind: str
+) -> None:
+    """A git newer than 2.43 read ``[x].keys`` as a pathspec that matched ``x.keys`` too (#1123).
+
+    The untrack advice of encrypt and lock named a keys file (or a link to one, the name of
+    ``[vault.sync] env_keys_filename`` say) as a pathspec, so ``git rm --cached`` unstaged
+    every tracked file the name fits as a pattern. git reads it literally now.
+    """
+    from envdrift.cli_commands.encryption import protect_keys_file
+
+    keys = Path("svc") / "[x].keys"
+    keys.parent.mkdir()
+    (keys.parent / "x.keys").write_text("# another file the name fits\n", encoding="utf-8")
+    if kind == "file":
+        keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+    else:
+        target = tmp_path / "shared.keys"
+        target.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=abc\n", encoding="utf-8")
+        symlink(project / keys, target)
+    for args in (["init", "-q"], ["add", "-A"], [*_IDENTITY, "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    problem = protect_keys_file(keys) or ""
+
+    untrack = _UNTRACK.search(_flat(problem))
+    assert untrack, problem
+    assert _argv(untrack.group(1))[3] == "--literal-pathspecs", problem
+    ran = run_printed(untrack.group(1), project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == "svc/x.keys\n"
 
 
 @pytest.mark.parametrize("env_name", ["my app.env", "my $HOME app.env"])
@@ -589,7 +629,9 @@ def test_guard_findings_name_the_file_as_one_argument(
 ) -> None:
     """Both commands a guard finding gives warn about a name a Windows shell changes.
 
-    Native reports the resolved path of the folder it walks; guard shows it relative.
+    Native reports the resolved path of the folder it walks; guard shows it relative. The
+    ``git rm --cached`` runs git in the key file's folder, which is the word that holds the
+    name (#1122).
     """
     subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
     env_path.write_text(_SECRET, encoding="utf-8")
@@ -602,28 +644,24 @@ def test_guard_findings_name_the_file_as_one_argument(
     encrypt = next(c for c in _quoted_commands(findings["unencrypted-env-file"]))
     untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
     assert _argv(encrypt) == ["envdrift", "encrypt", str(env_path)]
-    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
+    git = ["git", "-C", str(keys.parent), "--literal-pathspecs"]
+    assert _argv(untrack) == [*git, "rm", "--cached", keys.name]
     for rule in ("unencrypted-env-file", "committed-private-key"):
         assert _noted(findings[rule]) is _needs_note(windows, env_path), findings[rule]
 
 
-# Guard shows a file below a symlinked scan path through the link, and renames the path the
-# command names to that one, which git does not track either.
-_THROUGH_A_LINKED_FOLDER = pytest.param(
-    "linked folder",
-    marks=pytest.mark.xfail(strict=False, reason="names the path through the link (see #1122)"),
-)
-
-
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-@pytest.mark.parametrize("through", ["link", _THROUGH_A_LINKED_FOLDER])
+@pytest.mark.parametrize("through", ["link", "linked folder"])
 def test_guard_untrack_advice_names_the_file_git_tracks(
     windows: bool, project: Path, env_path: Path, through: str
 ) -> None:
     """Through a symlink, the key file's ``git rm --cached`` named a path git does not track.
 
     git tracks the file the link leads to, so ``git rm --cached alias/.env.keys`` matched no
-    file, and the key stayed in the index. The command names that file, in its folder.
+    file, and the key stayed in the index. The command names that file, in its folder. Below
+    a symlinked scan path guard shows the file through the link, and renamed the path the
+    command named to that one, which git does not track either (#1122): the command now
+    names the folder and the file apart, and guard renames neither.
     """
     subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
     keys = env_path.parent / ".env.keys"
@@ -648,7 +686,11 @@ def test_guard_untrack_advice_names_the_file_git_tracks(
 def test_guard_staged_untrack_advice_names_the_staged_file(
     windows: bool, project: Path, env_path: Path
 ) -> None:
-    """``guard --staged`` scans a copy of the key file: the command names the staged file."""
+    """``guard --staged`` scans a copy of the key file: the command names the staged file.
+
+    The copy is in a temporary folder, deleted after the scan, so the command runs git in
+    the staged file's folder, never in the copy's (#1122).
+    """
     subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
     keys = env_path.parent / ".env.keys"
     keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
@@ -657,9 +699,87 @@ def test_guard_staged_untrack_advice_names_the_staged_file(
     findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
 
     untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
-    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
+    git = ["git", "-C", str(keys.parent), "--literal-pathspecs"]
+    assert _argv(untrack) == [*git, "rm", "--cached", keys.name]
     note = _noted(findings["committed-private-key"])
     assert note is _needs_note(windows, keys), findings["committed-private-key"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+def test_guard_staged_untrack_advice_runs_after_its_folder_is_deleted(project: Path) -> None:
+    """A key file staged in a folder deleted since: git cannot enter that folder.
+
+    ``git -C 'my svc'`` failed (``cannot change to 'my svc'``) and the key stayed staged, so the
+    command runs git in the nearest folder that still exists and names the path below it.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = Path("my svc") / ".env.keys"
+    keys.parent.mkdir()
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", str(keys)], cwd=project, check=True)
+    shutil.rmtree(keys.parent)
+
+    findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", str(keys)]
+    ran = run_printed(untrack, project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+def test_guard_staged_untrack_advice_untracks_a_key_file_at_the_root(project: Path) -> None:
+    """A staged key file in the working directory: git runs there, as it does for ``guard``."""
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, capture_output=True)
+    keys = project / ".env.keys"
+    keys.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--force", ".env.keys"], cwd=project, check=True)
+
+    findings = _guard_findings("--staged", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    assert _argv(untrack) == ["git", "--literal-pathspecs", "rm", "--cached", ".env.keys"]
+    ran = run_printed(untrack, project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True)
+    assert listed.stdout == ""
+    assert keys.exists()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="runs the printed git command")
+def test_guard_untrack_advice_untracks_a_key_file_in_a_submodule(
+    project: Path, tmp_path: Path
+) -> None:
+    """git refuses a path inside a submodule from the superproject (#1122).
+
+    Scanned from the superproject, the command named ``my sub/.env.keys``, which matched no
+    file git tracks there, so the key stayed in the submodule's index. It runs git in the
+    key file's folder, where git finds the submodule's repository.
+    """
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    (upstream / ".env.keys").write_text(
+        "DOTENV_PRIVATE_KEY_PRODUCTION=" + "a" * 64 + "\n", encoding="utf-8"
+    )
+    for args in (["init", "-q"], ["add", "--force", ".env.keys"], ["commit", "-q", "-m", "k"]):
+        subprocess.run(["git", *_IDENTITY, *args], cwd=upstream, check=True, capture_output=True)
+    allow_local = ["-c", "protocol.file.allow=always"]  # git refuses a local one otherwise
+    for args in (["init", "-q"], [*allow_local, "submodule", "add", "-q", str(upstream), "my sub"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    findings = _guard_findings("my sub", exit_code=EXIT_CRITICAL_FINDINGS)
+
+    untrack = next(c for c in _quoted_commands(findings["committed-private-key"]))
+    git = ["git", "-C", "my sub", "--literal-pathspecs"]
+    assert _argv(untrack) == [*git, "rm", "--cached", ".env.keys"]
+    ran = run_printed(untrack, project)
+    assert ran.returncode == 0, ran.stderr
+    listed = subprocess.run(
+        ["git", "ls-files"], cwd=project / "my sub", capture_output=True, text=True
+    )
+    assert listed.stdout == ""
 
 
 def test_guard_warns_about_a_name_only_the_shown_path_holds(windows: bool, project: Path) -> None:

@@ -12,6 +12,7 @@ from envdrift.output.rich import console, print_error
 from envdrift.utils.text import styled_text
 from envdrift.vault.base import SecretNotFoundError, VaultError
 
+from .keys_gitignore import keys_file_states, mapped_keys_files, written_keys_files
 from .sync_helpers import SyncCommandContext, _new_sync_engine
 
 if TYPE_CHECKING:
@@ -59,7 +60,7 @@ def _sync_lock_keys(
         verify_only=request.check_only,
         verify_skipped_secrets=True,
     )
-    before = _keys_file_contents(context)
+    before = keys_file_states(mapped_keys_files(context.sync_config))
     try:
         sync_result = engine.sync_all()
     except (VaultError, SyncConfigError, SecretNotFoundError) as exc:
@@ -108,13 +109,6 @@ def _note_synced_keys_files(
             state.keys_files.append(keys_file)
 
 
-def _keys_file_contents(context: SyncCommandContext) -> dict[Path, bytes | str | None]:
-    """What each mapping's keys file holds before the key sync (``_file_state``), by path."""
-    name = context.sync_config.env_keys_filename or ".env.keys"
-    paths = dict.fromkeys(mapping.folder_path / name for mapping in context.sync_config.mappings)
-    return {path: _file_state(path) for path in paths}
-
-
 def _note_changed_keys_files(before: dict[Path, bytes | str | None], state: _LockState) -> None:
     """Keep each keys file the sync created or changed, whether or not it finished.
 
@@ -123,19 +117,9 @@ def _note_changed_keys_files(before: dict[Path, bytes | str | None], state: _Loc
     had written were left for ``git add .`` to stage (CodeRabbit, PR #1107). One whose
     content is the same as before is not the sync's, and gets no ``.gitignore`` entry.
     """
-    for path, content in before.items():
-        if _file_state(path) != content and path not in state.keys_files:
+    for path in written_keys_files(before):
+        if path not in state.keys_files:
             state.keys_files.append(path)
-
-
-def _file_state(path: Path) -> bytes | str | None:
-    """The bytes of the file ``path``; None when there is none, why when it cannot be read."""
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f"unreadable: {exc}"
 
 
 def _ephemeral_vault_keys(sync_result: Any) -> dict[EphemeralKeyId, str]:
