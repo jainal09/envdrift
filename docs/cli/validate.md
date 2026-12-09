@@ -120,9 +120,11 @@ Type validation mirrors what the real app does at startup:
 - A schema's model validators (of any mode) and `model_post_init` see a stand-in for each
   encrypted value, and a field validator sees one for each encrypted field declared before
   its own, the fields `info.data` holds. So does a `default_factory` that takes the validated
-  data (`default_factory=lambda data: ...`): left out, an encrypted field before it failed on
-  its ciphertext, pydantic then did not call the factory, and the file failed although the
-  app loads it. No check can read a stand-in, since envdrift does not
+  data (`default_factory=lambda data: ...`), for each encrypted field declared before its
+  own, which is all the data pydantic gives it: left out, an encrypted field before it
+  failed on its ciphertext, pydantic then did not call the factory, and the file failed
+  although the app loads it. A field declared after the last such factory gets no stand-in
+  for it. No check can read a stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
   encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
   validation error from them is not used. One that takes `info` can read the fields declared
@@ -139,10 +141,12 @@ Type validation mirrors what the real app does at startup:
   only once every field is valid, and an optional value was judged by its default, also
   where a field validator read it through `info.data`. With the stand-in they run on every
   plaintext value: `PORT=0` fails beside an encrypted `API_KEY`, and a check that `API_KEY`
-  is not `None` passes. A value that a validator of the field's own can make `None` is
-  checked a second time as `None`, and validation fails if the checks then judge the file
-  otherwise: a check of `PORT` run only without a key passed a file whose key decrypts to
-  `disabled`, which its validator makes `None`. So is every encrypted value when the schema
+  is not `None` passes. A value whose field has a validator of its own is checked a second
+  time as `None`, since that validator may make it `None` and envdrift cannot tell which
+  validators can, so any one counts, an identity validator too. Validation fails if the
+  checks then judge the file otherwise: a check of `PORT` run only without a key passed a
+  file whose key decrypts to `disabled`, which its validator makes `None`. So is every
+  encrypted value when the schema
   sets `env_parse_none_str`: pydantic-settings makes `None` of that text for any field,
   whatever its type, before any validator runs, so the `mode="before"` validators see it
   too. Where a field's own checks reject that `None` (its type does, for a field that cannot
@@ -222,8 +226,11 @@ Type validation mirrors what the real app does at startup:
 
   When the model does not load the likeliest layout, the model is built on the other shapes
   the decrypted JSON can take: at each spot a scalar, a mapping or a list, and under a
-  container a field reads whole, the same container without a key a path goes on by, and a
-  list in which an index from the start and one from the end share an item. The file passes
+  container a field reads whole, the same container without a key a path goes on by, a
+  list in which an index from the start and one from the end share an item (unless fields
+  from both ends would then read that item as different kinds of JSON), and a list as long
+  as a fixed-length tuple read whole there, the items between the ones the paths read
+  holding any value. The file passes
   when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
   factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
   shape that loads says only that the decrypted JSON can have that shape. Its values are
@@ -241,11 +248,11 @@ Type validation mirrors what the real app does at startup:
   result comes from, so a model whose own code keeps state across builds (a
   `default_factory` that counts, or one that works only once) sees one trial build when the
   likeliest layout loads, and more only when an encrypted value's shape is ambiguous. The
-  checks of an encrypted value as `None` (above) build the model again on top of that, with
-  a validator of the field's own that can make the value `None`, or under
-  `env_parse_none_str`. The app decodes such a variable as the last field declared to read
-  it does, through the alias choice the file serves it by: under
-  `NoDecode`, or `enable_decoding=False` without `ForceDecode`, that field keeps the
+  checks of an encrypted value as `None` (above) build the model again on top of that:
+  whenever the field has a validator of its own (any one, an identity validator too), and
+  under `env_parse_none_str`. The app decodes such a variable as the last field declared to
+  read it does, through the alias choice the file serves it by: under `NoDecode`, or
+  `enable_decoding=False` without `ForceDecode`, that field keeps the
   decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
   `validate` too. When two fields read one encrypted value with types no one value
   satisfies, `validate` does not yet catch it

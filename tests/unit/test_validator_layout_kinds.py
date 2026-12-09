@@ -56,6 +56,7 @@ class _Point:
         (RootModel[list[str]], {"list"}),
         (RootModel[dict[str, int] | None], {"mapping"}),
         (set[str], {"list"}),
+        (tuple[str, int], {"list", ("items", 2)}),
     ],
     ids=[
         "list",
@@ -71,6 +72,7 @@ class _Point:
         "a-root-model",
         "an-optional-root-model",
         "a-set",
+        "a-fixed-tuple",
     ],
 )
 def test_the_json_a_field_reads_where_its_path_ends(annotation: Any, kinds: set[str]) -> None:

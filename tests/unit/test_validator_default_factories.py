@@ -332,14 +332,29 @@ def test_a_factory_that_takes_the_data_needs_no_stand_in_for_a_later_field(
 ) -> None:
     """``label``'s factory gets only the fields before its own, so never the encrypted ``token``.
 
-    validate still asks a stand-in of every encrypted field, cannot give one inside a JSON
-    value, and fails a file the app loads (#1190).
+    validate asked a stand-in of every encrypted field, could not give one inside a JSON
+    value, and failed a file the app loads (#1190).
     """
     _without_env(monkeypatch, "PAYLOAD", "LABEL")
     assert _app_loads(_DataFactoryBeforeAPathSettings, tmp_path, '{"token": "x"}')
 
     result = _encrypted_payload_result(_DataFactoryBeforeAPathSettings)
 
-    if not result.valid:
-        pytest.xfail("every encrypted field gets a stand-in for a data factory (see #1190)")
-    assert result.type_errors == {}
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _DataFactoryAfterAPathSettings(BaseSettings):
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+    label: int = Field(default_factory=lambda data: len(data))
+
+
+def test_a_factory_that_takes_the_data_still_needs_a_stand_in_for_an_earlier_field() -> None:
+    """Declared after ``token``, ``label``'s factory can read it, and validate cannot stand in.
+
+    The stand-ins are scoped by declaration order, not dropped (#1190): validate still says
+    the model's checks could not run on a value they can read.
+    """
+    result = _encrypted_payload_result(_DataFactoryAfterAPathSettings)
+
+    assert result.valid is False
+    assert "cannot stand in for it" in result.type_errors["token"]

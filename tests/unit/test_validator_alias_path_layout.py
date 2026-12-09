@@ -596,3 +596,53 @@ def test_a_list_read_whole_may_want_more_items_than_the_paths_reach(
     result = _encrypted_payload_result(settings_cls)
 
     assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _MixedTupleSettings(BaseSettings):
+    t: tuple[dict[str, str], str, list[str]] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")
+    )
+    x: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0, "x"))
+    y: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", -1, 0))
+
+
+def test_a_fixed_length_tuple_read_whole_gets_a_list_of_its_length(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``t`` is a tuple of three items of different types, read whole beside ``t[0].x`` and ``t[-1][0]``.
+
+    The app loads ``{"t": [{"x": "a"}, "middle", ["b"]]}``. validate tried lists of two and
+    one items: in two, the last list stood where the tuple wants its ``str``, and in one,
+    the paths could not share the item, so a factory raised (#1160 review). A list of the
+    tuple's own length, with the middle item free, serves them all.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_MixedTupleSettings, tmp_path, '{"t": [{"x": "a"}, "middle", ["b"]]}')
+
+    result = _encrypted_payload_result(_MixedTupleSettings)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+class _ListOfTextBothEndsSettings(BaseSettings):
+    whole: list[str] = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+    first: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", 0))
+    last: list[str] = Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", -1))
+
+
+def test_indices_from_both_ends_share_no_item_they_read_as_different_kinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``whole: list[str]``, ``first: str`` at ``[0]`` and ``last: list[str]`` at ``[-1]``.
+
+    ``last`` reads an item of the list ``whole`` wants text in, so no plaintext loads. In a
+    list of one item, ``[0]`` and ``[-1]`` are that item, which ``first`` wants as text and
+    ``last`` as a list: validate judged each on the ciphertext and passed the file (#1160
+    review). Such a length is not tried.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert not _some_payload_loads(_ListOfTextBothEndsSettings, [(), (0,), (-1,)])
+
+    result = _encrypted_payload_result(_ListOfTextBothEndsSettings)
+
+    assert result.valid is False

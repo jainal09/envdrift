@@ -1970,7 +1970,7 @@ def _ciphertext_parent_overrides(
 ) -> tuple[str, Any] | None:
     """The plaintext nested overrides of a ciphertext parent, to validate: key and value."""
     state.no_stand_in.add(field_name)
-    if schema.has_own_checks:
+    if schema.own_checks_read(field_name):
         state.own_check_vars[field_name] = nested_vars
     if not plain_vars:
         return None
@@ -2022,7 +2022,7 @@ def _collect_nested_constraint_values(
             if overrides and not _key_written_later(overrides[0], later, owners, ciphertext_fields):
                 values[overrides[0]] = overrides[1]
             continue
-        if enc_vars and schema.has_own_checks:
+        if enc_vars and schema.own_checks_read(field_name):
             state.own_check_vars[field_name] = enc_vars
         resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
         if resolved is not None:
@@ -2439,10 +2439,10 @@ def _add_stand_ins(
 
 # Where one ciphertext goes: the rest of its field's ``AliasPath`` after the key, the
 # ciphertext, and the kinds of JSON the field reads where the path ends (``_shape_of``).
-_Placement = tuple[tuple[Any, ...], str, frozenset[str]]
+_Placement = tuple[tuple[Any, ...], str, frozenset[Any]]
 
 # The shape of a field that reads a scalar where its path ends.
-_SCALAR = frozenset({"scalar"})
+_SCALAR: frozenset[Any] = frozenset({"scalar"})
 
 # What lays out the value of one spot (``_layouts``): its placements, then those going on.
 _LayoutKind = Callable[[list[_Placement], list[_Placement]], Iterator[Any]]
@@ -2474,7 +2474,7 @@ class _LaidOutDict(dict):
         self,
         entries: Iterable[tuple[Any, Any]] = (),
         omitted: Iterable[Any] = (),
-        accepted: frozenset[str] = frozenset(),
+        accepted: frozenset[Any] = frozenset(),
     ):
         super().__init__(entries)
         self.omitted = frozenset(omitted)
@@ -2492,7 +2492,7 @@ class _LaidOutList(list):
         self,
         items: Iterable[Any] = (),
         omitted: Iterable[Any] = (),
-        accepted: frozenset[str] = frozenset(),
+        accepted: frozenset[Any] = frozenset(),
     ):
         super().__init__(items)
         self.omitted = frozenset(omitted)
@@ -2648,7 +2648,7 @@ def _key_read(field_meta: FieldMetadata, key: str, present: Collection[str]) -> 
     return next((name for name in keys if name in present), key)
 
 
-def _shape_of(field_meta: FieldMetadata) -> frozenset[str]:
+def _shape_of(field_meta: FieldMetadata) -> frozenset[Any]:
     """The kinds of JSON the field reads where its path ends (``_container_kinds``).
 
     Only ``"scalar"`` for a field the app does not take JSON for.
@@ -2658,20 +2658,29 @@ def _shape_of(field_meta: FieldMetadata) -> frozenset[str]:
     return _container_kinds(field_meta.field_type)
 
 
-def _container_kinds(annotation: Any) -> frozenset[str]:
+def _container_kinds(annotation: Any) -> frozenset[Any]:
     """The kinds of JSON the app's value for ``annotation`` can be, one per union member.
 
-    ``"mapping"``, ``"list"`` or ``"scalar"`` (``_kind_of``). A ``RootModel`` reads what its
-    ``root`` reads, and an optional type what its type reads.
+    ``"mapping"``, ``"list"`` or ``"scalar"`` (``_kind_of``), and ``("items", n)`` beside
+    ``"list"`` for a tuple of ``n`` fixed items (``_fixed_items``). A ``RootModel`` reads what
+    its ``root`` reads, and an optional type what its type reads.
     """
     inner, _ = _unwrap_annotation(annotation)
     root = _root_model_field(inner)
     if root is not None and root.annotation is not None:
         return _container_kinds(root.annotation)
     if get_origin(inner) not in (Union, UnionType):
-        return frozenset({_kind_of(inner)})
+        return frozenset({_kind_of(inner), *_fixed_items(inner)})
     members = [arg for arg in get_args(inner) if arg is not type(None)]
     return frozenset().union(*(_container_kinds(member) for member in members))
+
+
+def _fixed_items(annotation: Any) -> tuple[tuple[str, int], ...]:
+    """``(("items", n),)`` for a tuple of ``n`` fixed items, whose JSON list has ``n``, else ``()``."""
+    args = get_args(annotation)
+    if get_origin(annotation) is not tuple or not args or ... in args:
+        return ()
+    return (("items", len(args)),)
 
 
 def _kind_of(annotation: Any) -> str:
@@ -2881,7 +2890,7 @@ def _ciphertext_leaf(placements: list[_Placement]) -> _LaidOutText:
     return _LaidOutText(min(scalars or [leaf for _, leaf, _ in placements]))
 
 
-def _empty_leaf(kind: str, going_on: list[_Placement], accepted: frozenset[str]) -> Any:
+def _empty_leaf(kind: str, going_on: list[_Placement], accepted: frozenset[Any]) -> Any:
     """An empty container of ``kind``, which every field ending at its spot takes.
 
     It leaves out on purpose (``omitted``) the steps the paths going on into it take, so an
@@ -2911,13 +2920,13 @@ def _read_whole_here(placements: list[_Placement]) -> bool:
     return any(not tail and shape != _SCALAR for tail, _, shape in placements)
 
 
-def _accepted_here(placements: list[_Placement]) -> frozenset[str]:
+def _accepted_here(placements: list[_Placement]) -> frozenset[Any]:
     """The kinds of JSON every field whose path ends here takes: none when no path does."""
     ending = [shape for tail, _, shape in placements if not tail]
     return frozenset.intersection(*ending) if ending else frozenset()
 
 
-def _mapping_of(held: dict[Any, Any], accepted: frozenset[str]) -> _LaidOutDict:
+def _mapping_of(held: dict[Any, Any], accepted: frozenset[Any]) -> _LaidOutDict:
     """The mapping of the layouts in ``held``, which leaves out each key held as ``_UNSET``."""
     omitted = [key for key, value in held.items() if value is _UNSET]
     kept = {key: value for key, value in held.items() if value is not _UNSET}
@@ -2935,16 +2944,59 @@ def _name_children(held: Mapping[Any, Any]) -> None:
 def _indexed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> Iterator[Any]:
     """Each list in which every index the paths go on by holds a layout of those paths.
 
-    Positive indices take the first slots and negative ones the last, first in a list just
-    long enough that no two different indices share a slot, then in each shorter list in
-    which every index still has an item (``_lists_of_size``): the app's JSON can be any of
-    those lengths. The slots no path reads are JSON nulls.
+    Positive indices take the first slots and negative ones the last, in each length the
+    app's JSON can have (``_list_lengths``). The slots no path reads are JSON nulls.
     """
     indexed = [placement for placement in going_on if isinstance(placement[0][0], int)]
-    first, last = _list_ends(indexed)
     accepted = _accepted_here(placements)
-    for size in range(first + last, max(first, last) - 1, -1):
+    for size in _list_lengths(indexed, placements):
         yield from _lists_of_size(indexed, size, accepted)
+
+
+def _list_lengths(indexed: list[_Placement], placements: list[_Placement]) -> list[int]:
+    """The lengths a list laid out for the indices of ``indexed`` can have, likeliest first.
+
+    First a list just long enough that no two different indices share a slot. Then each
+    shorter one in which every index still has an item, where a positive and a negative
+    index share one (``_lists_of_size``), unless fields from both ends would then read one
+    value of no common kind (``_clashes``). Then a list as long as a fixed-length tuple read
+    whole here (``_fixed_lengths``), up to ``_MAX_INDEX``.
+    """
+    first, last = _list_ends(indexed)
+    shorter = range(first + last - 1, max(first, last) - 1, -1)
+    longer = [size for size in _fixed_lengths(placements) if first + last < size <= _MAX_INDEX]
+    kept = [size for size in shorter if not _clashes(indexed, size)]
+    return [first + last, *kept, *sorted(longer)]
+
+
+def _clashes(indexed: list[_Placement], size: int) -> bool:
+    """Whether a list of ``size`` gives fields from both ends one item they take no one kind of.
+
+    Then they read one value no plaintext suits, which validate does not judge (#1188): a
+    ``str`` at ``[0]`` and a ``list[str]`` at ``[-1]`` passed on the one item of a list of
+    one, a file the app cannot load, while the list of two separate items failed it (#1160
+    review). Such a length is not tried.
+    """
+    groups = _by_first_step(indexed, lambda index: index % size).values()
+    return any(_ending_in_nothing_common(group) for group in groups)
+
+
+def _ending_in_nothing_common(group: list[_Placement]) -> bool:
+    """Whether two or more fields end at the spot of ``group`` and take no one kind of JSON."""
+    return sum(1 for tail, _, _ in group if not tail) > 1 and not _accepted_here(group)
+
+
+def _fixed_lengths(placements: list[_Placement]) -> set[int]:
+    """The lengths of the fixed-length tuples read whole here (``_fixed_items``).
+
+    The app's JSON list then has that length, with the items no path reads between the ones
+    counted from the start and from the end: ``tuple[dict[str, str], str, list[str]]`` read
+    whole beside ``t[0].x`` and ``t[-1][0]`` loads ``[{"x": "a"}, "middle", ["b"]]``, while
+    in a list of two items the last list stood where the tuple wants its ``str`` (#1160
+    review).
+    """
+    shapes = [shape for tail, _, shape in placements if not tail]
+    return {item[1] for shape in shapes for item in shape if isinstance(item, tuple)}
 
 
 def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
@@ -2953,7 +3005,7 @@ def _list_ends(indexed: list[_Placement]) -> tuple[int, int]:
     return first, max((-tail[0] for tail, _, _ in indexed if tail[0] < 0), default=0)
 
 
-def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[str]) -> Iterator[Any]:
+def _lists_of_size(indexed: list[_Placement], size: int, accepted: frozenset[Any]) -> Iterator[Any]:
     """Each list of ``size`` items whose every index of ``indexed`` holds a layout of its paths.
 
     Where a positive and a negative index reach one item, their paths share it: with
@@ -3311,6 +3363,23 @@ def _report_nested_stand_ins(
     return nested
 
 
+def _read_by_own_checks(
+    schema: SchemaMetadata, ciphertext_fields: Mapping[str, tuple[str, str]]
+) -> dict[str, tuple[str, str]]:
+    """The encrypted fields that a check of the model's own can read.
+
+    Every one, when the model has checks of its own (``SchemaMetadata.has_own_checks``).
+    Else the ones a ``default_factory`` that takes the validated data can read: those
+    declared before the last such factory (``SchemaMetadata.read_by_data_factories``), read
+    from the model once for all the fields. A later field needs no stand-in: a stand-in it
+    could not get, inside a JSON value, failed a file the app loads (#1190).
+    """
+    if schema.has_own_checks:
+        return dict(ciphertext_fields)
+    readable = schema.read_by_data_factories
+    return {name: entry for name, entry in ciphertext_fields.items() if name in readable}
+
+
 def _model_with_stand_ins(
     schema: SchemaMetadata,
     model_class: type[BaseSettings],
@@ -3322,7 +3391,9 @@ def _model_with_stand_ins(
 
     Every field whose value is encrypted gets one when the model has checks of its own:
     model-level ones (``SchemaMetadata.has_model_checks``) or a field validator, which can
-    read another field through ``info.data`` (``SchemaMetadata.has_field_checks``). Left
+    read another field through ``info.data`` (``SchemaMetadata.has_field_checks``). A
+    ``default_factory`` that takes the validated data gets them for the fields declared
+    before it (``_read_by_own_checks``). Left
     out, a required one was reported missing, which stopped the checks that run once every
     field is valid (#1034), and an optional one was judged by its default: a validator that
     requires the value failed a file whose value is only encrypted (#1032), and one that
@@ -3336,10 +3407,11 @@ def _model_with_stand_ins(
     validation, saying the model's own validators could not run: its default, even a valid
     one, is not the value the app reads.
     """
-    if not ciphertext_fields or not schema.has_own_checks:
+    read = _read_by_own_checks(schema, ciphertext_fields)
+    if not read:
         return model_class, set()
-    nested = _report_nested_stand_ins(schema, ciphertext_fields, result)
-    eligible = ciphertext_fields.keys() - nested - set(excluded_fields)
+    nested = _report_nested_stand_ins(schema, read, result)
+    eligible = read.keys() - nested - set(excluded_fields)
     needed = {name: ciphertext_fields[name][1] for name in eligible}
     if not needed:
         return model_class, set()

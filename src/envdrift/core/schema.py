@@ -637,32 +637,40 @@ class SchemaMetadata:
 
     @property
     def has_own_checks(self) -> bool:
-        """Whether the model has checks of its own.
-
-        Model-level ones, a field validator, or a ``default_factory`` that takes the data
-        validated before it (``has_data_factories``).
-        """
+        """Whether the model has checks of its own: model-level ones or a field validator."""
         if self.has_model_checks or self.has_field_checks:
-            return True
-        if self.has_data_factories:
             return True
         root = getattr(self.model_class, "__pydantic_core_schema__", None)
         return _schema_has(root, _runs_a_user_check, _definitions_by_ref(root))
 
-    @property
-    def has_data_factories(self) -> bool:
-        """Whether a field's ``default_factory`` takes the data validated before it.
+    def own_checks_read(self, field_name: str) -> bool:
+        """Whether a check of the model's own can read ``field_name``'s value.
 
-        It reads the fields declared before its own, as a field validator can through
-        ``info.data``, so an encrypted value among them needs a stand-in. Left out, an
-        encrypted ``tokens: list[str]`` failed on its ciphertext, pydantic then refused to
-        call ``label``'s ``default_factory=lambda data: "ok"``, and validate failed a file the
-        app loads (#1160 review). pydantic before 2.10 calls a factory with no data.
+        Any can when the model has checks of its own (``has_own_checks``), and a
+        ``default_factory`` that takes the validated data can read the fields declared before
+        its own (``read_by_data_factories``).
+        """
+        return field_name in self.read_by_data_factories or self.has_own_checks
+
+    @property
+    def read_by_data_factories(self) -> frozenset[str]:
+        """The fields a ``default_factory`` that takes the validated data can read.
+
+        pydantic gives such a factory the fields validated before its own, so the fields
+        declared before the last one. An encrypted value among them needs a stand-in, as for a
+        field validator that reads ``info.data``. Left out, an encrypted ``tokens: list[str]``
+        failed on its ciphertext, pydantic then refused to call ``label``'s
+        ``default_factory=lambda data: "ok"``, and validate failed a file the app loads (#1160
+        review). A field declared after the last one needs none (#1190). pydantic before 2.10
+        calls a factory with no data.
         """
         fields = getattr(self.model_class, "model_fields", None) or {}
-        return any(
-            getattr(info, "default_factory_takes_validated_data", False) for info in fields.values()
-        )
+        takes = [
+            index
+            for index, info in enumerate(fields.values())
+            if getattr(info, "default_factory_takes_validated_data", False)
+        ]
+        return frozenset(list(fields)[: takes[-1]]) if takes else frozenset()
 
     @property
     def has_field_checks(self) -> bool:
@@ -696,12 +704,13 @@ class SchemaMetadata:
         )
 
     def none_from_validators(self, field_name: str) -> bool:
-        """Whether a validator of ``field_name``'s own can make its value None.
+        """Whether ``field_name`` has a validator of its own, which can make its value None.
 
         One can return None for a value that turns a feature off (``"disabled"``), and
-        validate cannot tell that from a ciphertext. pydantic's own validators
-        (``SecretStr``'s) return no None for text. True when the field's schema cannot be
-        read.
+        validate cannot tell that from a ciphertext, nor which validators can: any user
+        function in the field's schema counts, an identity one too. pydantic's own
+        validators (``SecretStr``'s) return no None for text. True when the field's schema
+        cannot be read.
         """
         entry = self._field_core_schema(field_name)
         defs = _definitions_by_ref(getattr(self.model_class, "__pydantic_core_schema__", None))
