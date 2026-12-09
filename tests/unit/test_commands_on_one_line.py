@@ -17,7 +17,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -689,41 +689,54 @@ def test_guard_prints_the_detect_secrets_commands_whole_and_bare(
     assert "`" not in output, output
 
 
-@pytest.mark.parametrize(
-    ("module", "scanner", "path_getter", "command"),
-    [
-        ("gitleaks", "GitleaksScanner", "get_gitleaks_path", "brew install gitleaks"),
-        ("trivy", "TrivyScanner", "get_trivy_path", "brew install trivy"),
-        ("trufflehog", "TrufflehogScanner", "get_trufflehog_path", "brew install trufflehog"),
-        ("talisman", "TalismanScanner", "get_talisman_path", "brew install talisman"),
-        (
-            "infisical",
-            "InfisicalScanner",
-            "get_infisical_path",
-            "brew install infisical/get-cli/infisical",
-        ),
-        ("kingfisher", "KingfisherScanner", None, "brew install kingfisher"),
-        ("git_secrets", "GitSecretsScanner", "_existing_binary", "brew install git-secrets"),
-    ],
-)
+class _MissingScanner(NamedTuple):
+    """A scanner whose binary is out of reach, and the command its error names."""
+
+    module: str
+    scanner: str
+    path_getter: str | None  # where the module looks for its installed binary, if anywhere
+    command: str
+
+
+_MISSING_SCANNERS = [
+    _MissingScanner("gitleaks", "GitleaksScanner", "get_gitleaks_path", "brew install gitleaks"),
+    _MissingScanner("trivy", "TrivyScanner", "get_trivy_path", "brew install trivy"),
+    _MissingScanner(
+        "trufflehog", "TrufflehogScanner", "get_trufflehog_path", "brew install trufflehog"
+    ),
+    _MissingScanner("talisman", "TalismanScanner", "get_talisman_path", "brew install talisman"),
+    _MissingScanner(
+        "infisical",
+        "InfisicalScanner",
+        "get_infisical_path",
+        "brew install infisical/get-cli/infisical",
+    ),
+    _MissingScanner("kingfisher", "KingfisherScanner", None, "brew install kingfisher"),
+    _MissingScanner(
+        "git_secrets", "GitSecretsScanner", "_existing_binary", "brew install git-secrets"
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _MISSING_SCANNERS, ids=lambda case: case.module)
 def test_a_missing_scanner_names_its_install_command_bare(
-    monkeypatch: pytest.MonkeyPatch, module: str, scanner: str, path_getter, command: str
+    monkeypatch: pytest.MonkeyPatch, case: _MissingScanner
 ) -> None:
     """The error JSON, SARIF and guard's list carry: the command as main wrote it."""
     import importlib
 
-    scanner_module = importlib.import_module(f"envdrift.scanner.{module}")
+    scanner_module = importlib.import_module(f"envdrift.scanner.{case.module}")
     nowhere = Path(__file__).parent / "no-such-folder"
     monkeypatch.setenv("PATH", str(nowhere))
-    if path_getter == "_existing_binary":  # git-secrets: on PATH, or where it installs itself
-        monkeypatch.setattr(scanner_module, path_getter, lambda: None)
-    elif path_getter:
-        monkeypatch.setattr(scanner_module, path_getter, lambda: nowhere / module)
+    if case.path_getter == "_existing_binary":  # git-secrets: on PATH, or where it installs itself
+        monkeypatch.setattr(scanner_module, case.path_getter, lambda: None)
+    elif case.path_getter:
+        monkeypatch.setattr(scanner_module, case.path_getter, lambda: nowhere / case.module)
 
     with pytest.raises(Exception, match="not found") as missing:
-        getattr(scanner_module, scanner)(auto_install=False)._find_binary()
+        getattr(scanner_module, case.scanner)(auto_install=False)._find_binary()
 
-    assert f"Install with: {command}" in str(missing.value), missing.value
+    assert f"Install with: {case.command}" in str(missing.value), missing.value
     assert "`" not in str(missing.value), missing.value
 
 
