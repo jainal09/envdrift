@@ -124,7 +124,8 @@ Type validation mirrors what the real app does at startup:
   own, which is all the data pydantic gives it: left out, an encrypted field before it
   failed on its ciphertext, pydantic then did not call the factory, and the file failed
   although the app loads it. A field declared after the last such factory gets no stand-in
-  for it. No check can read a stand-in, since envdrift does not
+  for it, and nor does one that only a factory reads whose own field the file supplies,
+  plainly or encrypted: the app never calls that factory. No check can read a stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
   encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
   validation error from them is not used. One that takes `info` can read the fields declared
@@ -198,18 +199,22 @@ Type validation mirrors what the real app does at startup:
   even when the schema has no other check: its `default_factory` runs, and the value the
   factory makes, or a plain default, is validated when the effective `validate_default`
   says so (on in `BaseSettings`, and settable per field), as in the app. A factory that
-  raises or reads an unset variable fails the file whatever `validate_default` says. A
-  value the field's type rejects fails it only when the default is validated: a factory's
-  `"eighty"` for an `int`, `API_URL: str = None`, or `float("inf")` under
-  `allow_inf_nan=False`. A default of exactly its field's plain type needs no model build
+  raises, as one that reads an unset variable with `os.environ["NAME"]` does, fails the file
+  whatever `validate_default` says; one that falls back, as `os.getenv("NAME", "x")` does,
+  passes when its value does. A value the field's type rejects fails it only when the
+  default is validated: a factory's `"eighty"` for an `int`, `API_URL: str = None`, or
+  `float("inf")` under `allow_inf_nan=False`. A default of exactly its field's plain type needs no model build
   of its own, but a model-level option such as `allow_inf_nan=False` still asks for one,
   which judges that default too. When the file holds an encrypted value for a field, directly,
-  in a nested variable or inside the JSON value an `AliasPath` reads, the field's factory
-  never runs: the app reads the decrypted value instead, so the ciphertext (or, for a
+  in a nested variable or inside the JSON value an `AliasPath` reads, the app reads the
+  decrypted value instead of calling the field's factory, so the ciphertext (or, for a
   nested one, the container it sits in) takes the factory's place in the build, at the end
-  of the `AliasPath` for one, unjudged. The factory of a field the file leaves unset still
-  runs. All the `AliasPath`s that read one encrypted variable are laid out together, as
-  one JSON value the decrypted one can be, whatever order the fields are declared in.
+  of the `AliasPath` for one, unjudged. For an `AliasPath`, that holds in each layout
+  (below) that gives the path its place: in one where the path misses, as where another
+  field reads a scalar at a spot the path goes on through, the factory runs, as it does in
+  the app with that JSON. The factory of a field the file leaves unset still runs. All the
+  `AliasPath`s that read one encrypted variable are laid out together, as one JSON value
+  the decrypted one can be, whatever order the fields are declared in.
   Indices counted from the start and from the end get slots of their own. Where the fields
   whose paths end at one spot all take only containers (a `list`, a `dict`, a model, a
   `RootModel` of one, a `NamedTuple`, which pydantic reads from a list or from a mapping of
@@ -246,7 +251,8 @@ Type validation mirrors what the real app does at startup:
   holding any value, and each shorter list, in which the indices past its end miss and their
   factories run (a `max_length=1` list or a `tuple[str]` read whole leaves `[1]` no item). A
   list shorter than a whole reader's `min_length` still passes, since the decrypted JSON can
-  add the items, unless an index was left out of it. The file passes
+  add the items, unless an index was left out of it, or an index from each end shares an
+  item in it, which more items would part. The file passes
   when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
   factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
   shape that loads says only that the decrypted JSON can have that shape. Its values are
@@ -256,10 +262,15 @@ Type validation mirrors what the real app does at startup:
   laid out as a mapping for a longer path, a model that forbids a key laid out for another
   path, or one that needs a key a layout left out. A union read whole there passes when one
   of its members takes that kind of container: `dict[str, int] | list[str]` takes the
-  mapping laid out for a longer path. When no shape loads, the file fails with the likeliest
+  mapping laid out for a longer path. Each layout suits one member at every key or item
+  it lays out, as the plaintext must: `tuple[str, list[str]] | tuple[list[str], str]` read
+  whole takes no `str` at both items. Another member's refusal of an item still fails a
+  layout, though ([#1194](https://github.com/jainal09/envdrift/issues/1194)). When no shape loads, the file fails with the likeliest
   layout's errors, and such an error says no shape `validate` tried serves every field that
-  reads the value. Past 64 shapes, none of which loads, or a path that reads an index past
-  1000 from either end, the file fails, as `validate` cannot judge it. The layout trials
+  reads the value. Past 64 shapes, none of which loads, or a path of a field with a
+  `default_factory` that reads an index past 1000 from either end, the file fails, as
+  `validate` cannot judge it. A field with no factory takes no part in the layout: its
+  value stays unjudged, as for any encrypted value. The layout trials
   build the model once for each shape tried, and the build that decides is the one the
   result comes from, so a model whose own code keeps state across builds (a
   `default_factory` that counts, or one that works only once) sees one trial build when the
