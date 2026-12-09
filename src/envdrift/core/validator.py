@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import functools
 import inspect
@@ -832,11 +833,9 @@ class _NestedConstraintState:
     # The input key each field's nested pass writes its value under.
     field_keys: dict[str, str] = field(default_factory=dict)
     # Each field's encrypted nested variables, which the model's own checks cannot run on:
-    # reported once the pass knows the model reads them.
+    # reported once the pass knows the model reads them, and which fields the file supplies
+    # (``_record_nested_own_checks_errors``).
     own_check_vars: dict[str, list[EnvVar]] = field(default_factory=dict)
-    # The fields the file gives a value before the nested pass (``_supplied_fields``): a
-    # factory of theirs never runs, so it reads no encrypted nested value.
-    supplied: frozenset[str] = frozenset()
 
 
 def _partition_nested_vars(
@@ -1794,15 +1793,22 @@ def _mapping_at(
 
 
 def _record_nested_own_checks_errors(
-    state: _NestedConstraintState, result: ValidationResult
+    schema: SchemaMetadata,
+    state: _NestedConstraintState,
+    supplied: Collection[str],
+    result: ValidationResult,
 ) -> None:
     """Fail closed on the encrypted nested inputs the model reads, if it has its own checks.
 
     Recorded once the nested pass knows what the model reads: ``DB=NIL`` reaches it as
-    None, whole, so an encrypted ``DB__TYPO`` beside it stops no check from running.
+    None, whole, so an encrypted ``DB__TYPO`` beside it stops no check from running. And
+    once it knows the fields the file supplies (``supplied``), whose factories never run:
+    a ``label`` given by ``LABEL__X=ready`` was not yet known to be, and its data factory
+    failed a file the app loads (#1160 review).
     """
     for field_name, enc_vars in state.own_check_vars.items():
-        _record_nested_own_checks_error(field_name, enc_vars, result)
+        if schema.own_checks_read(field_name, supplied):
+            _record_nested_own_checks_error(field_name, enc_vars, result)
 
 
 def _record_nested_own_checks_error(
@@ -1982,7 +1988,7 @@ def _ciphertext_parent_overrides(
 ) -> tuple[str, Any] | None:
     """The plaintext nested overrides of a ciphertext parent, to validate: key and value."""
     state.no_stand_in.add(field_name)
-    if schema.own_checks_read(field_name, state.supplied):
+    if schema.own_checks_read(field_name):
         state.own_check_vars[field_name] = nested_vars
     if not plain_vars:
         return None
@@ -2002,8 +2008,7 @@ def _collect_nested_constraint_values(
 ) -> _NestedConstraintState:
     """Populate exploded ``env_nested_delimiter`` inputs into ``values``."""
     state = _NestedConstraintState(
-        left_out={field_name for field_name in schema.fields if field_name in result.type_errors},
-        supplied=frozenset(_supplied_fields(schema, values, ciphertext_fields)),
+        left_out={field_name for field_name in schema.fields if field_name in result.type_errors}
     )
     if not schema.env_nested_delimiter or schema.model_class is None:
         return state
@@ -2035,7 +2040,7 @@ def _collect_nested_constraint_values(
             if overrides and not _key_written_later(overrides[0], later, owners, ciphertext_fields):
                 values[overrides[0]] = overrides[1]
             continue
-        if enc_vars and schema.own_checks_read(field_name, state.supplied):
+        if enc_vars and schema.own_checks_read(field_name):
             state.own_check_vars[field_name] = enc_vars
         resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
         if resolved is not None:
@@ -2857,7 +2862,13 @@ def _with_factory_ciphertexts(
     if far:
         result.type_errors.setdefault(MODEL_ERROR_KEY, _too_far_message(far))
         by_key = {key: _as_text(by_key[key]) if key in far else by_key[key] for key in by_key}
-    chosen, outcome, untried = _input_the_model_loads(trial, _factory_inputs(values, by_key))
+    cut: list[bool] = []
+    token = _SEARCH_CUT.set(cut)
+    try:
+        inputs = _factory_inputs(values, by_key)
+        chosen, outcome, untried = _input_the_model_loads(trial, inputs, cut)
+    finally:
+        _SEARCH_CUT.reset(token)
     if untried:
         result.type_errors.setdefault(MODEL_ERROR_KEY, _untried_layouts(by_key))
     return chosen, outcome
@@ -2890,7 +2901,7 @@ def _too_far_message(keys: Collection[str]) -> str:
 
 
 def _input_the_model_loads(
-    trial: _LayoutTrial, inputs: Iterator[dict[str, Any]]
+    trial: _LayoutTrial, inputs: Iterator[dict[str, Any]], cut: Collection[bool] = ()
 ) -> tuple[dict[str, Any], _BuildOutcome | None, bool]:
     """The first of ``inputs`` the model loads, else the first; its build; whether some went untried.
 
@@ -2898,23 +2909,25 @@ def _input_the_model_loads(
     first, and the others only when the model does not load it, ``_MAX_LAYOUTS`` in all at
     most. The file passes when the model loads any: the app loads it when its decrypted
     JSON has that shape. A model whose own code keeps state across builds sees one build
-    per layout tried.
+    per layout tried. When the search left layouts out (``cut``, ``_live``), the first is
+    built even alone, and the ones tried not loading say some went untried.
     """
     first = next(inputs)
     others = itertools.islice(inputs, _MAX_LAYOUTS)
     second = next(others, None)
-    if second is None:
+    if second is None and not cut:
         return first, None, False
     first_outcome = trial.build(first)
     if trial.loads(first_outcome):
         return first, first_outcome, False
-    for tried, values in enumerate(itertools.chain([second], others), start=2):
+    rest = others if second is None else itertools.chain([second], others)
+    for tried, values in enumerate(rest, start=2):
         if tried > _MAX_LAYOUTS:
             return first, first_outcome, True
         outcome = trial.build(values)
         if trial.loads(outcome):
             return values, outcome, False
-    return first, first_outcome, False
+    return first, first_outcome, bool(cut)
 
 
 def _untried_layouts(by_key: Mapping[str, list[_Placement]]) -> str:
@@ -3054,7 +3067,8 @@ def _keyed_layouts(placements: list[_Placement], going_on: list[_Placement]) -> 
     by_key = _by_first_step(keyed, lambda key: key)
     accepted = _accepted_here(placements)
     omittable = _read_whole_here(placements)
-    for plans in _item_plans(by_key, _whole_readers(placements, "mapping"), "mapping"):
+    readers = _whole_readers(placements, "mapping")
+    for plans in _item_plans(by_key, readers, "mapping", omittable):
         options = [
             functools.partial(_item_choices, group, plan, omittable)
             for group, plan in zip(by_key.values(), plans, strict=True)
@@ -3282,7 +3296,10 @@ _ItemPlan = tuple[frozenset[Any], bool]
 
 
 def _item_plans(
-    by_step: Mapping[Any, list[_Placement]], readers: list[frozenset[Any]], kind: str
+    by_step: Mapping[Any, list[_Placement]],
+    readers: list[frozenset[Any]],
+    kind: str,
+    omittable: bool = False,
 ) -> Iterator[tuple[_ItemPlan, ...]]:
     """The plan of each item of a container (``_item_plan``), for each choice of one member of
     each union read whole that reads a ``kind`` (``_members_of``), no plan twice.
@@ -3291,15 +3308,19 @@ def _item_plans(
     list[str]] | tuple[list[str], str]`` took a ``str`` at both of its items, which no member
     takes, and passed a file no JSON serves (#1160 review). The members are combined reader
     by reader, each way they narrow the items once (``_member_view``): 24 readers of
-    ``list[int] | list[str]`` were combined 2**24 ways, to one plan (#1160 review). Past
-    ``_MAX_LAYOUTS`` ways, the rest are not tried.
+    ``list[int] | list[str]`` were combined 2**24 ways, to one plan (#1160 review). A way in
+    which an item can hold no value is dropped at once (``_live``), before the rest are cut
+    to ``_MAX_LAYOUTS``: cut first, the only way 7 readers of two 7-item tuples left the
+    items their ``list[str]`` fields need was lost, and the file failed on a factory (#1160
+    review).
     """
+    groups = list(by_step.values())
     steps = list(by_step)
     above: list[tuple[tuple[frozenset[Any] | None, bool], ...]] = [((None, True),) * len(steps)]
     for shape in readers:
         views = dict.fromkeys(_member_view(member, steps) for member in _members_of(shape, kind))
-        narrowed = (_narrowed(state, view) for state in above for view in views)
-        above = list(dict.fromkeys(narrowed))[:_MAX_LAYOUTS]
+        narrowed = dict.fromkeys(_narrowed(state, view) for state in above for view in views)
+        above = _live(list(narrowed), groups, omittable)
     seen: set[tuple[_ItemPlan, ...]] = set()
     for state in above:
         told = zip(by_step.values(), state, strict=True)
@@ -3307,6 +3328,36 @@ def _item_plans(
         if plans not in seen:
             seen.add(plans)
             yield plans
+
+
+def _live(
+    states: list[tuple[Any, ...]], groups: list[list[_Placement]], omittable: bool
+) -> list[tuple[Any, ...]]:
+    """The first ``_MAX_LAYOUTS`` of ``states`` in which every item can hold a value.
+
+    Under a reader of a mapping whole, an item can be left out (``omittable``), so every
+    state can. A search that leaves some out past the bound is told (``_SEARCH_CUT``), so
+    that a file no layout tried loads fails as one validate could not judge, not on a
+    factory that ran in a layout that dropped them.
+    """
+    live = [state for state in states if omittable or _all_hold_values(state, groups)]
+    cut = _SEARCH_CUT.get()
+    if cut is not None and len(live) > _MAX_LAYOUTS:
+        cut.append(True)
+    return live[:_MAX_LAYOUTS]
+
+
+def _all_hold_values(state: tuple[Any, ...], groups: list[list[_Placement]]) -> bool:
+    """Whether every item of ``state`` can hold a value (``_item_plan``, ``_item_choices``)."""
+    plans = (_item_plan(group, *told) for group, told in zip(groups, state, strict=True))
+    return all(common & (_CONTAINER_KINDS | {"scalar"}) or null for common, null in plans)
+
+
+# The layout searches under way (``_with_factory_ciphertexts``), each told when a layout was
+# left out past ``_MAX_LAYOUTS`` (``_live``).
+_SEARCH_CUT: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_SEARCH_CUT", default=None
+)
 
 
 def _member_view(member: frozenset[Any], steps: list[Any]) -> tuple[Any, ...]:
@@ -4578,10 +4629,10 @@ class Validator:
         nested_state = _collect_nested_constraint_values(
             schema, env_by_name, values, ciphertext_fields, result, key_owners
         )
-        _record_nested_own_checks_errors(nested_state, result)
+        supplied = _supplied_fields(schema, values, ciphertext_fields)
+        _record_nested_own_checks_errors(schema, nested_state, supplied, result)
         _record_undeclared_encrypted_keys(schema, nested_state, result)
         _record_encrypted_mapping_key_errors(schema, nested_state, result)
-        supplied = _supplied_fields(schema, values, ciphertext_fields)
         model, stand_ins = _model_with_stand_ins(
             schema, model_class, ciphertext_fields, result, nested_state.no_stand_in, supplied
         )

@@ -766,8 +766,10 @@ class SchemaLoadError(Exception):
     pass
 
 
-# The ``--service-dir`` each class ``SchemaLoader.load`` imported came from.
-_SERVICE_DIRS: weakref.WeakKeyDictionary[type, tuple[str, dict[str, Any]]] = (
+# The ``--service-dir`` each class ``SchemaLoader.load`` imported came from, and the modules
+# of it the import ran, held weakly: the schema module holds the class, so a module held here
+# kept the key alive, and every class loaded stayed in memory (#1160 review).
+_SERVICE_DIRS: weakref.WeakKeyDictionary[type, tuple[str, dict[str, weakref.ref[Any]]]] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -778,7 +780,18 @@ def _remember_service_dir(
     """Record the ``--service-dir`` ``settings_cls`` was imported from, and the modules of it
     the import ran (``_SERVICE_DIRS``)."""
     if service_dir:
-        _SERVICE_DIRS[settings_cls] = (str(Path(service_dir).resolve()), modules)
+        held = {name: weakref.ref(module) for name, module in modules.items()}
+        _SERVICE_DIRS[settings_cls] = (str(Path(service_dir).resolve()), held)
+
+
+def _service_context(settings_cls: type) -> tuple[str | None, dict[str, Any]]:
+    """The ``--service-dir`` of ``settings_cls`` and the modules of it still alive, by name.
+
+    A module the class's code refers to, as a registry a factory reads, stays alive with it.
+    """
+    service_dir, held = _SERVICE_DIRS.get(settings_cls, (None, {}))
+    alive = {name: ref() for name, ref in held.items()}
+    return service_dir, {name: module for name, module in alive.items() if module is not None}
 
 
 @contextlib.contextmanager
@@ -1123,7 +1136,7 @@ class SchemaLoader:
         schema, binding_cfg = _extract_model_config(settings_cls)
         fields, fields_have_constraints = _extract_fields(settings_cls, binding_cfg)
         schema.fields = fields
-        schema.service_dir, schema.service_modules = _SERVICE_DIRS.get(settings_cls, (None, {}))
+        schema.service_dir, schema.service_modules = _service_context(settings_cls)
         if fields_have_constraints or _has_class_validators(settings_cls):
             schema.has_constraints = True
         return schema

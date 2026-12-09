@@ -8,10 +8,12 @@ the plaintext and never calls the factory, so validate must not run it either.
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -712,3 +714,73 @@ def test_the_callers_own_schema_module_survives_validation(
 
     assert result.valid is loads, result.type_errors
     assert sys.modules["ed1160_settings"] is original
+
+
+_PLAIN_SETTINGS = """\
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: str = Field(default_factory=lambda: "made")
+"""
+
+
+def test_validate_keeps_no_schema_class_alive_once_its_caller_drops_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A class loaded from a ``--service-dir`` and validated, then dropped by its caller.
+
+    The record of its service dir held the modules its import ran, the schema module among
+    them, which holds the class: the weak key never died, and each class loaded stayed in
+    memory (#1160 review).
+    """
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "ed1160_settings.py").write_text(_PLAIN_SETTINGS, encoding="utf-8")
+    _without_env(monkeypatch, "ED1160_TOKEN")
+
+    def validated() -> weakref.ref[Any]:
+        loader = SchemaLoader()
+        settings_cls = loader.load("ed1160_settings:Settings", service)
+        schema = loader.extract_metadata(settings_cls)
+        result = Validator().validate(EnvParser().parse_string(""), schema, False)
+        assert (result.type_errors, result.valid) == ({}, True)
+        return weakref.ref(settings_cls)
+
+    held = validated()
+    gc.collect()
+
+    assert held() is None
+
+
+class _NestedDictLabelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+    db: dict[str, str] = Field(default_factory=dict)
+    label: dict[str, str] = Field(default_factory=lambda data: {"n": str(len(data["db"]))})
+
+
+def test_a_factory_whose_field_nested_variables_supply_reads_no_stand_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``LABEL__X=ready`` gives ``label`` its value, so its data factory never runs.
+
+    The app loads the file with an encrypted ``DB__A``. validate knew the fields the file
+    supplies only before the nested pass, so ``label`` was not yet one, and it failed the
+    file on ``db``'s nested stand-in (#1160 review). Without ``LABEL``, it still does.
+    """
+    _without_env(monkeypatch, "DB__A", "LABEL__X", "LABEL")
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text("DB__A=x\nLABEL__X=ready\n", encoding="utf-8")
+    assert _NestedDictLabelSettings(_env_file=decrypted).label == {"x": "ready"}  # type: ignore[call-arg]
+    schema = SchemaLoader().extract_metadata(_NestedDictLabelSettings)
+    ciphertext = _dotenvx_ciphertext(8)
+
+    nested = Validator().validate(
+        EnvParser().parse_string(f"DB__A={ciphertext}\nLABEL__X=ready\n"), schema, False
+    )
+    unset = Validator().validate(EnvParser().parse_string(f"DB__A={ciphertext}\n"), schema, False)
+
+    assert (nested.type_errors, nested.valid) == ({}, True)
+    assert "cannot stand in" in unset.type_errors["db"]

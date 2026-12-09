@@ -1111,3 +1111,75 @@ def test_an_index_from_the_end_is_judged_at_the_length_of_a_fixed_tuple(
     result = _encrypted_payload_result(settings_cls)
 
     assert result.valid is bool(payload), result.type_errors
+
+
+def _crossed_sevens() -> Any:
+    """Seven fields that read ``PAYLOAD.t`` whole, field ``i`` as two seven-item tuples that
+    hold a ``str`` or a ``list[str]`` at item ``i``, the ``str`` one first, and seven
+    ``list[str]`` fields at ``t[0]`` to ``t[6]``, every factory raising."""
+    fields: dict[str, Any] = {}
+    for i in range(7):
+        text = tuple[(*[Any] * i, str, *[Any] * (6 - i))]  # type: ignore[misc]
+        lists = tuple[(*[Any] * i, list[str], *[Any] * (6 - i))]  # type: ignore[misc]
+        alias = AliasPath("PAYLOAD", "t")
+        fields[f"whole{i}"] = (
+            text | lists,
+            Field(default_factory=_raise_error, validation_alias=alias),
+        )
+    for i in range(7):
+        alias = AliasPath("PAYLOAD", "t", i)
+        fields[f"item{i}"] = (
+            list[str],
+            Field(default_factory=_raise_error, validation_alias=alias),
+        )
+    return create_model("Settings", __base__=BaseSettings, **fields)
+
+
+def test_a_plan_no_item_can_hold_is_dropped_before_the_rest_are_cut(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The members of seven unions combine 128 ways, and one leaves the lists ``t[i]`` needs.
+
+    The app loads ``{"t": [[], [], [], [], [], [], []]}``. validate cut the 128 ways to 64
+    before the ``list[str]`` fields judged them, kept only ways with a ``str`` at ``t[0]``,
+    and failed the file on a factory (#1160 review). A way with an item that can hold
+    nothing is now dropped at once: counted, the narrowing stays small.
+    """
+    import envdrift.core.validator as validator_module
+
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _crossed_sevens()
+    assert _app_loads(settings_cls, tmp_path, '{"t": [[], [], [], [], [], [], []]}')
+    calls = 0
+    original = validator_module._narrowed
+
+    def counting(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    monkeypatch.setattr(validator_module, "_narrowed", counting)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+    assert calls <= 2 * 7 * 2
+
+
+def test_a_search_that_leaves_layouts_out_says_so() -> None:
+    """Past ``_MAX_LAYOUTS`` ways in which every item can hold a value, the rest are left
+    out, and the search under way is told: a file no layout tried loads then fails as one
+    validate could not judge, not on a factory (#1160 review)."""
+    from envdrift.core.validator import _MAX_LAYOUTS, _SEARCH_CUT, _live
+
+    group = [((), "C", frozenset({"scalar"}))]
+    states = [((frozenset({"scalar"}), index % 2 == 0),) for index in range(_MAX_LAYOUTS + 1)]
+    cut: list[bool] = []
+    token = _SEARCH_CUT.set(cut)
+    try:
+        kept = _live(states, [group], omittable=False)
+        within = _live(states[:_MAX_LAYOUTS], [group], omittable=False)
+    finally:
+        _SEARCH_CUT.reset(token)
+
+    assert (len(kept), len(within), cut) == (_MAX_LAYOUTS, _MAX_LAYOUTS, [True])
