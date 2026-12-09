@@ -202,10 +202,13 @@ def _each_missing_reads(
     """Whether each field of ``model`` that pydantic reports missing at ``at`` reads ``keys``.
 
     Fields whose first choice is the same key are missing at the same location, so an
-    encrypted key one of them reads excuses the error only when it excuses theirs all.
+    encrypted key one of them reads excuses the error only when it excuses theirs all. A field
+    with a default is never missing: counted, it failed a file the app loads (#1171 review).
     """
     choices = [
-        _choice_paths(name, info, model.model_config) for name, info in model.model_fields.items()
+        _choice_paths(name, info, model.model_config)
+        for name, info in model.model_fields.items()
+        if info.is_required()
     ]
     missing = [paths for paths in choices if paths[0] == at]
     return bool(missing) and all(any(keys.give(path) for path in paths) for paths in missing)

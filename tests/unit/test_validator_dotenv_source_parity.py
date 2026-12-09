@@ -37,6 +37,8 @@ from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
+from tests.validator_layout_helpers import _app_loads as _app_loads_payload
+from tests.validator_layout_helpers import _raise_error
 
 
 def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> bool:
@@ -2256,42 +2258,101 @@ class _LimitOnNamedReaderSettings(BaseSettings):
     other: dict[int, str] = Field(default_factory=dict, alias="db")
 
 
+# ``token``'s variable ``DB`` writes the key ``db`` over the value ``APP_DB`` gives ``db``.
+class _PathWriterSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
+    db: dict[str, int] = Field(default_factory=dict)
+    token: str = Field("none", validation_alias=AliasPath("db", "token"))
+
+
+# ``other`` reads ``PAYLOAD.other`` when the input has it, and only otherwise ``db``.
+class _ResolvedPathChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices(AliasPath("PAYLOAD", "other"), "db")
+    )
+
+
+# ``other`` reads ``db`` when ``LEGACY_DB`` decodes to null, which leaves its key unset.
+class _NullableChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(default_factory=dict)
+    other: dict[int, str] = Field(
+        default_factory=dict, min_length=2, validation_alias=AliasChoices("legacy_db", "db")
+    )
+
+
+# Shapes validate still judges unlike the app, each filed: the case, and why.
+_FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
+    "union-member-path": (
+        _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
+        "a union member's AliasPath is not judged (see #1182)",
+    ),
+    "loc-by-name": (
+        _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
+        "loc_by_alias=False puts a missing field at its name (see #1183)",
+    ),
+    "reader-cannot-raise": (
+        _AppCase(_LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True),
+        "a reader whose type cannot raise an error judges it (see #1184)",
+    ),
+    "path-writer-over-an-earlier-value": (
+        _AppCase(
+            _PathWriterSettings, ['APP_DB={{"a": "1"}}', "DB={secret}"], '{"token": "t"}', False
+        ),
+        "an encrypted AliasPath variable written over an earlier field's key (see #1195)",
+    ),
+    "resolved-path-choice": (
+        _AppCase(
+            _ResolvedPathChoiceSettings,
+            ['PAYLOAD={{"other": {{"5": "x"}}}}', "DB__1=x", "DB__+1={secret}"],
+            "y",
+            True,
+        ),
+        "a later choice still reads when an earlier AliasPath resolves (see #1196)",
+    ),
+    "first-choice-may-be-null": (
+        _AppCase(
+            _NullableChoiceSettings,
+            ["LEGACY_DB={secret}", "DB__1=x", "DB__+1={secret}"],
+            "null",
+            False,
+        ),
+        "an encrypted first choice that can decrypt to null (see #1197)",
+    ),
+}
+
+
+def _gap_lines(case: _AppCase, secret: str) -> str:
+    return ("\n".join(case.lines) + "\n").format(secret=secret)
+
+
+@pytest.mark.parametrize("case", [case for case, _ in _FILED_GAPS.values()], ids=list(_FILED_GAPS))
+def test_the_app_s_verdict_on_each_filed_alias_shape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """The app's own verdict on each filed shape, unmarked: a change in it fails here, not as
+    the expected failure of the validate test below (#1171 review)."""
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
+
+    assert _app_loads(case.settings_cls, tmp_path, _gap_lines(case, case.plain)) is case.app_loads
+
+
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param(
-            _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
-            marks=pytest.mark.xfail(
-                strict=False, reason="a union member's AliasPath is not judged (see #1182)"
-            ),
-            id="union-member-path",
-        ),
-        pytest.param(
-            _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
-            marks=pytest.mark.xfail(
-                strict=False,
-                reason="loc_by_alias=False puts a missing field at its name (see #1183)",
-            ),
-            id="loc-by-name",
-        ),
-        pytest.param(
-            _AppCase(
-                _LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True
-            ),
-            marks=pytest.mark.xfail(
-                strict=False,
-                reason="a reader whose type cannot raise an error judges it (see #1184)",
-            ),
-            id="reader-cannot-raise",
-        ),
+        pytest.param(case, marks=pytest.mark.xfail(strict=False, reason=reason), id=name)
+        for name, (case, reason) in _FILED_GAPS.items()
     ],
 )
-def test_alias_shapes_validate_still_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+def test_validate_judges_each_filed_alias_shape_as_the_app_does(
+    monkeypatch: pytest.MonkeyPatch, case: _AppCase
 ) -> None:
-    """Shapes the app loads that validate still fails, each filed (#1171 review)."""
-    _without_env(monkeypatch, "LEGACY_DB")
-    result = _app_case_result(monkeypatch, tmp_path, case)
+    """validate's verdict on each filed shape, which should be the app's (#1171 review)."""
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
+
+    result = _validate(case.settings_cls, _gap_lines(case, _dotenvx_ciphertext(8)))
 
     assert result.valid is case.app_loads, result.type_errors
 
@@ -2303,25 +2364,44 @@ class _SensitivePathSettings(BaseSettings):
     )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="a sensitive AliasPath field's nested variable is not sensitive (see #1180)",
-)
-def test_a_plaintext_secret_read_by_a_sensitive_path_field_is_sensitive(
+def test_the_app_reads_a_nested_variable_as_a_sensitive_path_field(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The app reads ``CONFIG__VALUE`` as the sensitive field: validate and diff must say so."""
+    """The app reads ``CONFIG__VALUE`` as the sensitive ``api_key`` (the control for #1180)."""
     _without_env(monkeypatch, "CONFIG")
     env_file = tmp_path / ".env"
     env_file.write_text("CONFIG__VALUE=s3cr3t-one\n", encoding="utf-8")
+
     assert _SensitivePathSettings(_env_file=env_file).api_key == "s3cr3t-one"
+
+
+_NOT_SENSITIVE_1180 = "a sensitive AliasPath field's nested variable is not sensitive (see #1180)"
+
+
+@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
+def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate counts the plaintext ``CONFIG__VALUE`` as an unencrypted secret."""
+    _without_env(monkeypatch, "CONFIG")
+    schema = SchemaLoader().extract_metadata(_SensitivePathSettings)
+
+    result = Validator().validate(EnvParser().parse_string("CONFIG__VALUE=s3cr3t-one\n"), schema)
+
+    assert "api_key" in result.unencrypted_secrets
+
+
+@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
+def test_diff_masks_a_sensitive_path_field_s_nested_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """diff marks the changed ``CONFIG__VALUE`` sensitive, so it prints it masked."""
+    _without_env(monkeypatch, "CONFIG")
     schema = SchemaLoader().extract_metadata(_SensitivePathSettings)
     one = EnvParser().parse_string("CONFIG__VALUE=s3cr3t-one\n")
 
-    result = Validator().validate(one, schema)
     diff = DiffEngine().diff(one, EnvParser().parse_string("CONFIG__VALUE=s3cr3t-two\n"), schema)
 
-    assert "api_key" in result.unencrypted_secrets
     assert [d.is_sensitive for d in diff.differences] == [True]
 
 
@@ -2339,14 +2419,115 @@ def test_only_a_model_says_how_it_reads_a_field_the_file_does_not_set() -> None:
 
 
 def test_alias_path_value_that_is_not_json_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The app fails to start on it, so validate fails the file, saying why (#1133)."""
-    _without_env(monkeypatch, *_PATH_ENV)
+    """The app fails to start on it, so validate fails the file, saying why (#1133).
 
-    result = _validate(_PathTokenDefaultSettings, "PAYLOAD=abc\n")
+    The value may be a secret, and ``validate --ci`` prints the message to its logs: it says
+    where the JSON breaks, never what the value holds (#1171 review).
+    """
+    _without_env(monkeypatch, *_PATH_ENV)
+    value = "s3cr3t-" + "not-json"
+
+    result = _validate(_PathTokenDefaultSettings, f"PAYLOAD={value}\n")
 
     message = " ".join(result.type_errors["token"].split())
     assert result.valid is False
     assert "Expected valid JSON in PAYLOAD" in message, message
+    assert "line 1, column 1" in message, message
+    assert "s3cr3t" not in message, message
+
+
+# ``PAYLOAD.a`` is a list for ``items`` and holds ``b`` for ``inner``, so no JSON serves both,
+# and two fields read ``PAYLOAD`` whole as two types, which makes it a shared key.
+class _SharedLaidOutSettings(BaseSettings):
+    items: list[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+    inner: str = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a", "b")
+    )
+    whole: dict[str, Any] = Field(default_factory=dict, validation_alias="PAYLOAD")
+    mapping: dict[str, object] = Field(default_factory=dict, validation_alias="PAYLOAD")
+
+
+def test_an_error_against_a_layout_at_a_shared_key_is_excused_by_no_reader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No decrypted ``PAYLOAD`` loads, so validate fails the file (#1171 review).
+
+    Judged as a shared key's, the list's error on the mapping laid out for ``inner`` was
+    excused, since both fields that read ``PAYLOAD`` whole are left out, and validate passed.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    shapes = ('{"a": {"b": "x"}}', '{"a": ["x"]}', "{}")
+    assert not any(_app_loads_payload(_SharedLaidOutSettings, tmp_path, s) for s in shapes)
+
+    result = _validate(_SharedLaidOutSettings, f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert "no shape validate tried" in " ".join(str(result.type_errors).split())
+
+
+class _CapitalizedStepSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    payload: dict[str, str] = Field(default_factory=dict)
+    token: str = Field(validation_alias=AliasPath("payload", "Token"))
+
+
+class _LowercaseStepSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    payload: dict[str, str] = Field(default_factory=dict)
+    token: str = Field(validation_alias=AliasPath("payload", "token"))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "app_loads"),
+    [(_CapitalizedStepSettings, False), (_LowercaseStepSettings, True)],
+    ids=["capitalized-step", "lowercase-step"],
+)
+def test_a_path_step_is_matched_as_written_under_the_key_s_writer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    app_loads: bool,
+) -> None:
+    """``payload`` writes the key that ``token`` reads into, and the encrypted key is ``token``.
+
+    The source lowercases ``APP_PAYLOAD__TOKEN``'s key, so ``Token`` misses it and the app
+    fails. Judged under ``payload``, the writer, ``Token`` was folded to ``token`` and excused
+    (#1171 review). A lowercase step still reads the encrypted key.
+    """
+    _without_env(monkeypatch, "PAYLOAD", "APP_PAYLOAD")
+    lines = "PAYLOAD=null\nAPP_PAYLOAD__TOKEN={secret}\n"
+    assert _app_loads(settings_cls, tmp_path, lines.format(secret="t")) is app_loads
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class _DefaultedChoiceDb(BaseModel):
+    port: str = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    label: str = Field("d", validation_alias=AliasChoices("p", "q"))
+
+
+class _DefaultedChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _DefaultedChoiceDb
+
+
+def test_a_defaulted_field_at_the_same_first_choice_is_not_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only ``port`` is missing at ``p``: ``label`` takes its default (#1171 review).
+
+    Counted as missing there too, ``label`` kept the encrypted ``DB__CONN__PORT`` that ``port``
+    reads from excusing the error, and validate failed a file the app loads.
+    """
+    case = _AppCase(_DefaultedChoiceSettings, ["DB__CONN__PORT={secret}"], "5433", True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is True, result.type_errors
 
 
 class _RawFallbackSettings(BaseSettings):

@@ -56,6 +56,7 @@ from pydantic_settings import DotEnvSettingsSource
 
 from envdrift.core.alias_paths import (
     _PATH_HEAD,
+    _choice_paths,
     _EncryptedKeys,
     _extra_key_read_by_path,
     _mapping_at,
@@ -773,10 +774,15 @@ def _path_value_error(
         return None
     try:
         json.loads(value)
-    except ValueError:
+    except ValueError as exc:  # the value may be a secret: say where it fails, not what it holds
+        where = (
+            f"{exc.msg} at line {exc.lineno}, column {exc.colno}"
+            if isinstance(exc, json.JSONDecodeError)
+            else "it does not parse"
+        )
         return (
             f"Expected valid JSON in {env_var.name}, which the app reads this field from "
-            f"inside, got '{value}'"
+            f"inside ({where})"
         )
     return None
 
@@ -4382,11 +4388,31 @@ def _location_keys(
 
     A path field's keys are matched as written: an ``AliasPath`` reads ``0`` as an index, and
     ``Token`` as itself, which the variable's key ``token`` never is (#1133). So are the keys
-    a nested model's ``AliasPath`` reads after its first (``_variable_keys``, #1141).
+    a nested model's ``AliasPath`` reads after its first (``_variable_keys``, #1141), and the
+    keys of a location along a field's ``AliasPath``, whichever field the error is judged
+    under (``_along_an_alias_path``).
     """
-    if field_name in ns.path_fields:
+    if field_name in ns.path_fields or _along_an_alias_path(ctx.schema, loc):
         return tuple(loc[1:])
     return _variable_keys(_field_type(ctx.schema, field_name), loc[1:], ctx.case_sensitive)
+
+
+def _along_an_alias_path(schema: SchemaMetadata | None, loc: tuple[Any, ...]) -> bool:
+    """Whether ``loc`` runs along a multi-part ``AliasPath`` a field of the model reads.
+
+    pydantic reads the path's steps as written. Judged under ``payload: dict[str, str]``, which
+    writes the key, a ``Token`` that ``AliasPath("payload", "Token")`` misses was folded to the
+    encrypted ``APP_PAYLOAD__TOKEN``'s key ``token`` and excused, while the app fails (#1171
+    review).
+    """
+    model = schema.model_class if schema is not None else None
+    if model is None:
+        return False
+    return any(
+        len(path) > 1 and tuple(loc[: len(path)]) == path
+        for name, info in model.model_fields.items()
+        for path in _choice_paths(name, info, model.model_config)
+    )
 
 
 def _covered_by_inputs(
@@ -4610,10 +4636,14 @@ def _shared_key_message(
     inputs of ``other``, a field whose alias is the name of ``db``, an error in the value
     ``db`` writes failed a file the app loads (#1143). It is excused only when each reader
     would excuse it, judged on the writer's inputs, and is reported under the writer, whose
-    variables set the value.
+    variables set the value. An error against a shape a layout made up is excused by no reader
+    (``_as_judged``): its fields left out, two readers of ``PAYLOAD`` whole excused a list's
+    error on the mapping laid out for a longer path (#1171 review).
     """
     writer, readers = shared
     loc = tuple(err.get("loc") or ())
+    if _against_the_layout(err):
+        return _reported_message({**err, _AGAINST_THE_LAYOUT: True}, entry, ctx)
     if all(
         _suppress_for_encryption(err, reader, loc, _as_read_by(ctx, writer, reader))
         for reader in readers

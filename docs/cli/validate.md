@@ -65,7 +65,9 @@ Type validation mirrors what the real app does at startup:
   `DATABASE__CONN` gives `AliasChoices("p", AliasPath("conn", "port"))` its value when `p` is
   not set. A key off the path excuses nothing, nor does a path the field does not read
   because an earlier choice is set, and a path reads its keys after the first as written, so
-  an index (`AliasPath("ports", 0)`) or a capitalized key never reads a variable's key.
+  an index (`AliasPath("ports", 0)`) never reads a variable's key. Nor does a capitalized key
+  (`AliasPath("conn", "Port")`) under the default case-insensitive matching, which lowercases
+  a variable's keys; with `case_sensitive=True` they keep their case, and it does.
   Under a union, one member must take
   the whole mapping at once: every key name, plain or encrypted, the plain values beside
   them, and the member's own length limits (a model takes a key it declares, or any key
@@ -98,7 +100,9 @@ Type validation mirrors what the real app does at startup:
   writes it, so an error there is judged on that field's inputs and reported under it,
   whichever field raised it. A field reads the first of its alias choices the file sets, so
   one whose earlier choice is set does not read the key. A field that reads into the key by a
-  multi-part `AliasPath` reads a value inside it, so it neither shares nor writes the key.
+  multi-part `AliasPath` reads a value inside it. pydantic-settings still writes that field's
+  variable under the key, over a value an earlier field wrote there, but validate counts it
+  neither among the key's readers nor as its writer when it judges an error at the key.
   When the fields that read it share the writer's type and its field metadata (the same
   constraints), the error is that field's own, union members included; otherwise its
   encrypted keys excuse the error only when they would for each field that reads the key. An
@@ -109,13 +113,17 @@ Type validation mirrors what the real app does at startup:
   stops the app, even when the field has a default. Not when decoding is disabled, the value
   is the schema's `env_parse_none_str` (which reaches the model as `None`), or the field's union
   takes the raw text; an encrypted value is not checked. The field's type is checked on the
-  value at the path, not on the JSON text. Under `env_nested_delimiter`, nested variables such as `PAYLOAD__TOKEN=abc` are
-  merged into that value when pydantic-settings reads the field by the path: by the first of
-  its names the file sets, else by the last of its names, so not under
-  `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` or `populate_by_name=True`. They are
-  still extra variables to pydantic-settings, which `extra="forbid"` rejects. A key read from
-  a variable is a string, in the variable's case under the default case-insensitive
-  matching, so an index (`AliasPath("PORTS", 0)`) or a capitalized key never reads it.
+  value at the path, not on the JSON text. Under `env_nested_delimiter`, nested variables
+  such as `PAYLOAD__TOKEN=abc` are merged into that value when pydantic-settings reads the
+  field by the path: by the first of its names the file sets, else by the last of its names,
+  so not under `AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN")` or
+  `populate_by_name=True`. For a field of a plain type, such as `token: str`,
+  pydantic-settings also passes them on as extra variables, which `extra="forbid"` rejects. A
+  mapping read by the path takes them with none left over: `PAYLOAD__DB__PORT=1` for
+  `db: dict[str, int]` at `AliasPath("PAYLOAD", "db")`. A key read from a variable is a
+  string, so an index (`AliasPath("PORTS", 0)`) never reads it. Under the default
+  case-insensitive matching it is lowercased, so a capitalized key does not read it either;
+  with `case_sensitive=True` it keeps the variable's case.
 - `SettingsConfigDict(env_parse_none_str="...")` converts matching raw values to `None`
   before validation, so non-nullable fields reject that literal and nullable fields accept
   it.
