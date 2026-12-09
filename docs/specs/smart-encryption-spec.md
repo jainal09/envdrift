@@ -208,8 +208,9 @@ def is_file_modified(file_path: Path) -> bool:
 
 ### Git ignore utilities (`envdrift.utils.gitignore`)
 
-`ensure_gitignore_entries()` adds literal file paths to the appropriate repository's
-`.gitignore`.
+`ensure_gitignore_entries()` attempts to add literal entries to the repository's root
+`.gitignore` for paths Git has yet to confirm are ignored. Repository-local rules such as
+`.git/info/exclude` satisfy that check. The return value lists entries the helper wrote.
 
 `unignored_paths()` checks paths within the supplied `git_root`. With no explicit root,
 it checks each path in its own checkout. It omits paths outside that scope and reports
