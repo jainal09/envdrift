@@ -952,3 +952,33 @@ def test_a_union_of_tuples_read_whole_passes_where_one_member_takes_the_item(
     if not result.valid:
         pytest.xfail("one member's refusal of an item another member takes fails it (see #1194)")
     assert (result.type_errors, result.valid) == ({}, True)
+
+
+@pytest.mark.parametrize(
+    ("whole", "payload"),
+    [
+        (tuple[str, list[str]], None),
+        (tuple[str, str], '{"t": ["x", "y"]}'),
+        (Annotated[list[str], MinLen(2)], '{"t": ["x", "y"]}'),
+    ],
+    ids=["a-tuple-whose-last-item-is-a-list", "a-tuple-of-text", "a-list-of-two-or-more"],
+)
+def test_a_list_whose_ends_share_an_item_takes_no_more_items(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, whole: Any, payload: str | None
+) -> None:
+    """``t`` read whole, and ``t[0]`` and ``t[-1]`` read as ``str``.
+
+    In a list of one item they share it, and a reader that wants two items can only have
+    them apart: ``tuple[str, list[str]]`` then needs a list at ``t[-1]``, so no file loads.
+    validate forgave the missing item, as the decrypted JSON can add it, and passed ``[C]``
+    (#1160 review). Where the items can be apart, the app loads the file, and validate
+    passes it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _reading_whole_and_two_items(whole, (0, -1))
+    shapes = [payload] if payload else ['{"t": ["x"]}', '{"t": ["x", "y"]}', '{"t": ["x", ["y"]]}']
+    assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is bool(payload)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is bool(payload), result.type_errors
