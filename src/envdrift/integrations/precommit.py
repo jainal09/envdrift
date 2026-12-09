@@ -183,7 +183,7 @@ def _require_yaml() -> Any:
         import yaml
     except ImportError:
         raise ImportError(
-            "PyYAML is required for pre-commit integration. Install with: pip install pyyaml"
+            "PyYAML is required for pre-commit integration. Install with: `pip install pyyaml`"
         ) from None
     return yaml
 

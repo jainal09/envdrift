@@ -58,7 +58,7 @@ def _coerce_secret_value(secret_data: dict[str, Any]) -> str:
 def _get_hvac() -> Any:
     """Get hvac module, raising ImportError if not available."""
     if not HVAC_AVAILABLE or _hvac is None:
-        raise ImportError("hvac not installed. Install with: pip install envdrift[hashicorp]")
+        raise ImportError("hvac not installed. Install with: `pip install envdrift[hashicorp]`")
     return _hvac
 
 

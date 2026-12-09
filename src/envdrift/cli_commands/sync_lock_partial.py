@@ -32,11 +32,12 @@ class _LockPartialContext:
 def _lock_secrets_only_environment(env_config: Any, context: _LockPartialContext) -> None:
     from envdrift.core.partial_encryption import PartialEncryptionError, push_secrets_only
 
-    console.print(
+    print_message(
         styled_text(
             "  [dim]=[/dim] {} [dim]- skipped (secrets-only, managed by 'envdrift push')[/dim]",
             env_config.secrets_dir,
-        )
+        ),
+        console,
     )
     context.partial.secrets_only_skipped += 1
     try:
@@ -65,7 +66,8 @@ def _encrypt_partial_secret(
     try:
         encrypt_secret_file(env_config)
     except SkipWorktreeKeptError as exc:
-        console.print(styled_text("  [red]![/red] {} [red]- {}[/red]", secret_file, exc))
+        # The error gives the command that lifts the mark: never broken across lines (#1101).
+        print_message(styled_text("  [red]![/red] {} [red]- {}[/red]", secret_file, exc), console)
         context.state.errors.append(f"{secret_file}: {exc}")
         context.state.error_count += 1
 

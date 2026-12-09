@@ -16,7 +16,13 @@ from envdrift.cli_commands.sync_config_helpers import (
     resolve_provider_vault_url,
 )
 from envdrift.env_files import EnvFileDetection, resolve_custom_env_file, resolve_mapping_env_file
-from envdrift.output.rich import console, print_error, print_success, print_warning
+from envdrift.output.rich import (
+    console,
+    print_command,
+    print_error,
+    print_success,
+    print_warning,
+)
 from envdrift.utils.text import styled_text
 
 from .sync_config_helpers import require_profile_mappings
@@ -266,8 +272,9 @@ def _require_installed_backend(backend: EncryptionBackend) -> None:
     """Fail with install guidance when an encryption backend is unavailable."""
     if not backend.is_installed():
         print_error(f"{backend.name} is not installed")
-        # Literal: the instructions quote TOML such as `[encryption.sops]`.
-        console.print(Text(backend.install_instructions()))
+        # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
+        # are never broken at the terminal's width (#1101).
+        print_command(console, "{}", backend.install_instructions())
         raise typer.Exit(code=1)
 
 
@@ -590,7 +597,9 @@ def _single_push_value(request: VaultPushRequest) -> tuple[str, str]:
     """Resolve the secret name/value for direct or .env.keys mode."""
     if request.direct:
         if not request.folder or not request.secret_name:
-            print_error("Direct mode requires: envdrift vault-push --direct <secret-name> <value>")
+            print_error(
+                "Direct mode requires: `envdrift vault-push --direct <secret-name> <value>`"
+            )
             raise typer.Exit(code=1)
         return str(request.folder), request.secret_name
     return _file_push_value(request)
@@ -608,7 +617,7 @@ def _file_push_value(request: VaultPushRequest) -> tuple[str, str]:
 def _missing_file_push_inputs() -> Never:
     """Exit with the shared single-service usage error."""
     print_error(
-        "Required: envdrift vault-push <folder> <secret-name> --env <environment> (or use --all)"
+        "Required: `envdrift vault-push <folder> <secret-name> --env <environment>` (or use --all)"
     )
     raise typer.Exit(code=1)
 

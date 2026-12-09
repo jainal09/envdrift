@@ -839,7 +839,7 @@ def _process_lock_mapping(
     env_file, environment = resolved
     if _skip_lock_partial_file(env_file, context):
         state.warnings.append(
-            f"{env_file}: use envdrift lock --all or envdrift push for partial encryption"
+            f"{env_file}: use `envdrift lock --all` or `envdrift push` for partial encryption"
         )
         state.skipped += 1
         return

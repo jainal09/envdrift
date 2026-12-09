@@ -285,7 +285,9 @@ class KingfisherScanner(ScannerBackend):
             except KingfisherInstallError:
                 pass
 
-        raise KingfisherNotFoundError("Kingfisher not found. Install with: brew install kingfisher")
+        raise KingfisherNotFoundError(
+            "Kingfisher not found. Install with: `brew install kingfisher`"
+        )
 
     def _install_via_homebrew(self) -> Path | None:
         """Install Kingfisher via Homebrew.

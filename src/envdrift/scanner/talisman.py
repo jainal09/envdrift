@@ -476,7 +476,7 @@ class TalismanScanner(ScannerBackend):
                 ) from e
 
         raise TalismanNotFoundError(
-            "talisman not found. Install with: brew install talisman or enable auto_install=True"
+            "talisman not found. Install with: `brew install talisman` or enable auto_install=True"
         )
 
     def install(

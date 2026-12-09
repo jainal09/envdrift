@@ -338,9 +338,10 @@ def _register_current_project() -> None:
         success, message = register_project()
     except RegistryLockError as exc:
         console.print(styled_text("[red]✗[/red] Could not lock the agent registry: {}", exc))
-        console.print(
+        print_command(
+            console,
             "  The agent binary was installed; run "
-            "[bold]envdrift agent register[/bold] to register this project."
+            "[bold]envdrift agent register[/bold] to register this project.",
         )
         raise typer.Exit(1) from exc
     warn_registry_corruption(get_registry(), console)

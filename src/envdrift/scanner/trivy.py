@@ -429,7 +429,7 @@ class TrivyScanner(ScannerBackend):
                 raise TrivyNotFoundError(f"trivy not found and auto-install failed: {e}") from e
 
         raise TrivyNotFoundError(
-            "trivy not found. Install with: brew install trivy or enable auto_install=True"
+            "trivy not found. Install with: `brew install trivy` or enable auto_install=True"
         )
 
     def install(

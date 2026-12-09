@@ -47,7 +47,7 @@ def _build_azure_client(config: dict[str, Any]) -> VaultClient:
     except ImportError as e:
         raise ImportError(
             "Azure vault support requires additional dependencies. "
-            "Install with: pip install envdrift[azure]"
+            "Install with: `pip install envdrift[azure]`"
         ) from e
     # Strip before the scheme guard: a padded https URL used to be rejected
     # with a self-contradictory "must start with https:// (got ' https://…')"
@@ -70,7 +70,7 @@ def _build_aws_client(config: dict[str, Any]) -> VaultClient:
     except ImportError as e:
         raise ImportError(
             "AWS vault support requires additional dependencies. "
-            "Install with: pip install envdrift[aws]"
+            "Install with: `pip install envdrift[aws]`"
         ) from e
     return AWSSecretsManagerClient(region=config.get("region", "us-east-1"))
 
@@ -82,7 +82,7 @@ def _build_hashicorp_client(config: dict[str, Any]) -> VaultClient:
     except ImportError as e:
         raise ImportError(
             "HashiCorp Vault support requires additional dependencies. "
-            "Install with: pip install envdrift[hashicorp]"
+            "Install with: `pip install envdrift[hashicorp]`"
         ) from e
     url = config.get("url")
     if not url:
@@ -100,7 +100,7 @@ def _build_gcp_client(config: dict[str, Any]) -> VaultClient:
     except ImportError as e:
         raise ImportError(
             "GCP Secret Manager support requires additional dependencies. "
-            "Install with: pip install envdrift[gcp]"
+            "Install with: `pip install envdrift[gcp]`"
         ) from e
     project_id = config.get("project_id")
     if not project_id:

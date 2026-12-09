@@ -235,7 +235,7 @@ def _build_findings_table(result: AggregatedScanResult, *, interactive: bool, wi
 
 
 def _print_scanner_notices(result: AggregatedScanResult, console: Console) -> None:
-    """Print a panel for the scanners that were skipped and one for those that warned.
+    """Print a list of the scanners that were skipped and one of those that warned.
 
     A default-set scanner skipped for a missing binary must be visible in human output even
     though it does not fail the run (#641). A scanner's non-fatal warnings mean its findings
@@ -254,13 +254,11 @@ def _print_scanner_notices(result: AggregatedScanResult, console: Console) -> No
         for message in r.warnings
     ]
     for title, lines in (("Scanners Skipped", skipped), ("Scanner Warnings", warned)):
-        if lines:
-            console.print(Panel(Text("\n").join(lines), title=title, border_style="yellow"))
-            console.print()
+        _print_notice_list(console, title, "yellow", lines)
 
 
 def _print_scanner_errors(result: AggregatedScanResult, console: Console) -> list[ScanResult]:
-    """Print the Scanner Errors panel, and return the scanners that failed.
+    """Print the list of Scanner Errors, and return the scanners that failed.
 
     Filter on the ScanResult.success contract (error is not None), not truthiness,
     so an empty-string failure still lands in the panel and matches the Scan
@@ -276,9 +274,22 @@ def _print_scanner_errors(result: AggregatedScanResult, console: Console) -> lis
         if len(msg) > 200:
             msg = f"{msg[:200]}…"
         error_lines.append(styled_text("[red]{}[/red]: {}", r.scanner_name, msg))
-    console.print(Panel(Text("\n").join(error_lines), title="Scanner Errors", border_style="red"))
-    console.print()
+    _print_notice_list(console, "Scanner Errors", "red", error_lines)
     return errors
+
+
+def _print_notice_list(console: Console, title: str, color: str, lines: list[Text]) -> None:
+    """Print ``title`` and each of ``lines`` under it, the commands in them kept whole.
+
+    A line names the command that installs a missing scanner (`brew install gitleaks`), or the
+    pinned detect-secrets: in a panel, Rich broke it at the box's width (#1101).
+    """
+    if not lines:
+        return
+    console.print(styled_text(f"[bold {color}]{{}}:[/bold {color}]", title))
+    for line in lines:
+        print_message(Text("  ").append_text(line), console)
+    console.print()
 
 
 def format_rich(result: AggregatedScanResult, console: Console | None = None) -> None:

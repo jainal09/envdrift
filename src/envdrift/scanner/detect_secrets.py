@@ -240,7 +240,7 @@ def _version_warnings() -> list[str]:
     an error, since the scan itself may still be fine.
     """
     pinned = _get_detect_secrets_version()
-    fix = f"Install the pinned version: pip install detect-secrets=={pinned}"
+    fix = f"Install the pinned version: `pip install detect-secrets=={pinned}`"
     try:
         installed = _installed_version()
     except _VersionProbeError as exc:
@@ -757,7 +757,7 @@ class DetectSecretsScanner(ScannerBackend):
 
         if not self._auto_install:
             raise DetectSecretsNotFoundError(
-                "detect-secrets not found. Install with: pip install detect-secrets "
+                "detect-secrets not found. Install with: `pip install detect-secrets` "
                 "or enable auto_install=True"
             )
 

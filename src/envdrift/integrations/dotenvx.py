@@ -693,7 +693,7 @@ def get_venv_bin_dir(create: bool = True) -> Path:
     raise RuntimeError(
         "Cannot find virtual environment or user bin directory. "
         "On Windows, ensure the APPDATA environment variable is set, "
-        "or activate a virtual environment with: python -m venv .venv"
+        "or activate a virtual environment with: `python -m venv .venv`"
     )
 
 

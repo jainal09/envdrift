@@ -630,7 +630,7 @@ def test_vault_pull_refusal_names_the_keys_file_as_written(project, folder: str)
     out = _flat(result.output)
     assert f"[ERROR] {keys_file} already holds a different DOTENV_PRIVATE_KEY_PRODUCTION." in out
     assert (
-        "Push the local key first (envdrift vault-push), or re-run with --force to replace it; "
+        "Push the local key first (`envdrift vault-push`), or re-run with --force to replace it; "
         "--force backs up .env.keys before writing."
     ) in out
     assert keys_file.read_bytes() == keys

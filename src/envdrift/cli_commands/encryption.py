@@ -32,6 +32,7 @@ from envdrift.encryption.base import (
 )
 from envdrift.output.rich import (
     console,
+    print_command,
     print_encryption_report,
     print_error,
     print_success,
@@ -363,8 +364,9 @@ def _report_not_installed(encryption_backend) -> None:
     if isinstance(install_error, str) and install_error:
         print_error(f"{encryption_backend.name} auto-install failed: {install_error}")
     print_error(f"{encryption_backend.name} is not installed")
-    # Literal: the instructions quote TOML such as `[encryption.sops]`.
-    console.print(Text(encryption_backend.install_instructions()))
+    # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
+    # are never broken at the terminal's width (#1101).
+    print_command(console, "{}", encryption_backend.install_instructions())
 
 
 @dataclass(frozen=True)

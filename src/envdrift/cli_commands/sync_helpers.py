@@ -15,6 +15,7 @@ from rich.text import Text
 from envdrift.env_files import resolve_mapping_env_file
 from envdrift.output.rich import (
     console,
+    print_command,
     print_error,
     print_message,
     print_success,
@@ -301,8 +302,9 @@ def _load_encryption_runtime(config_file: Path | None) -> _EncryptionRuntime:
         backend, provider, config = encryption_helpers.resolve_encryption_backend(config_file)
         if not backend.is_installed():
             print_error(f"{backend.name} is not installed")
-            # Literal: the instructions quote TOML such as `[encryption.sops]`.
-            console.print(Text(backend.install_instructions()))
+            # Literal: the instructions quote TOML such as `[encryption.sops]`. Their commands
+            # are never broken at the terminal's width (#1101).
+            print_command(console, "{}", backend.install_instructions())
             raise typer.Exit(code=1)
     except (ConfigNotFoundError, ConfigLoadError) as exc:
         print_error(str(exc))
@@ -582,8 +584,8 @@ def _record_pull_decrypt_result(
     failure = _pull_decrypt_failure(result, error)
     if failure is not None:
         reason = f"{failure}{_put_back_original(task)}"
-        console.print(
-            styled_text("  [red]![/red] {} [red]- error: {}[/red]", task.env_file, reason)
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", task.env_file, reason), console
         )
         context.state.errors += 1
         return
@@ -679,8 +681,10 @@ def _pull_secrets_only_environment(env_config: Any, state: _PullPartialState) ->
             state.skipped += exc.already_decrypted
             state.protected += exc.protected
             state.unprotected.extend(exc.unprotected)
-        console.print(
-            styled_text("  [red]![/red] {} [red]- error: {}[/red]", env_config.secrets_dir, exc)
+        # The error can give the commands that recover the file (#1101).
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", env_config.secrets_dir, exc),
+            console,
         )
         state.errors.append(f"{env_config.name}: {exc}")
         return

@@ -376,9 +376,12 @@ def push(
             "Edit source files (.clear and .secret), not the combined file.[/dim]"
         )
     if total_encrypted_files:
-        console.print(
-            "[dim]Secrets-only files are encrypted in place; "
-            "run 'envdrift pull-partial' to edit them.[/dim]"
+        print_message(
+            styled_text(
+                "[dim]Secrets-only files are encrypted in place; "
+                "run 'envdrift pull-partial' to edit them.[/dim]"
+            ),
+            console,
         )
 
 

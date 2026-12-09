@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -383,3 +384,242 @@ def test_the_pull_notice_keeps_envdrift_push_whole_at_19_columns(
     notice(partial)
 
     assert any("envdrift push" in line for line in out.getvalue().splitlines()), out.getvalue()
+
+
+def _whole(output: str, command: str) -> bool:
+    """Whether ``command`` is printed on one line of ``output``, whole."""
+    return any(command in line for line in output.splitlines())
+
+
+def _narrow(monkeypatch: pytest.MonkeyPatch, module: object, width: int) -> io.StringIO:
+    """Point ``module``'s console at a real console ``width`` columns wide; return its output."""
+    out = io.StringIO()
+    monkeypatch.setattr(module, "console", Console(file=out, width=width, color_system=None))
+    return out
+
+
+_LOCK_CONFIG = """\
+[vault]
+provider = "azure"
+
+[vault.azure]
+vault_url = "https://dummy.vault.azure.net/"
+
+[vault.sync]
+default_vault_name = "dummy"
+
+[[vault.sync.mappings]]
+secret_name = "unused"
+folder_path = "."
+environment = "production"
+
+[partial_encryption]
+enabled = true
+
+[[partial_encryption.environments]]
+name = "production"
+clear_file = ".env.production.clear"
+secret_file = ".env.production.secret"
+combined_file = ".env.production"
+"""
+
+
+def test_lock_check_names_the_partial_encryption_commands_whole(project: Path) -> None:
+    """``lock --check`` skipped the combined file and broke ``envdrift lock --all`` in two."""
+    _git(project, "init", "-q")
+    (project / "envdrift.toml").write_text(_LOCK_CONFIG, encoding="utf-8")
+    (project / ".env.production.clear").write_text("DEBUG=false\n", encoding="utf-8")
+    (project / ".env.production.secret").write_text("API_KEY=x\n", encoding="utf-8")
+    (project / ".env.production").write_text("DEBUG=false\nAPI_KEY=x\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["lock", "--check"], env={"COLUMNS": "40"})
+
+    assert result.exit_code == 0, result.output
+    assert "for partial encryption" in " ".join(result.output.split()), result.output
+    assert _whole(result.output, "envdrift lock --all"), result.output
+    assert _whole(result.output, "envdrift push"), result.output
+
+
+def test_the_agent_register_hint_after_a_locked_registry_is_whole(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registry was locked: the hint broke ``envdrift agent register`` at 20 columns."""
+    import typer
+
+    from envdrift.agent import registry
+    from envdrift.cli_commands import install
+
+    def locked() -> tuple[bool, str]:
+        raise registry.RegistryLockError("the registry is locked by another envdrift process")
+
+    monkeypatch.setattr(registry, "register_project", locked)
+    (project / "envdrift.toml").write_text("[encryption]\n", encoding="utf-8")
+    out = _narrow(monkeypatch, install, 20)
+
+    with pytest.raises(typer.Exit) as exited:
+        install._register_current_project()
+
+    assert exited.value.exit_code == 1
+    assert _whole(out.getvalue(), "envdrift agent register"), out.getvalue()
+
+
+def test_push_points_to_pull_partial_whole(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """After a secrets-only push, the hint broke ``'envdrift pull-partial'`` at 20 columns.
+
+    The configuration and the encryption are stood in for, as in ``test_partial_cli``.
+    """
+    from types import SimpleNamespace
+
+    env_config = SimpleNamespace(
+        name="production",
+        secrets_only=True,
+        secrets_dir=str(tmp_path / "secrets"),
+        pattern=".env*",
+        combined_file="",
+    )
+    config = SimpleNamespace(
+        partial_encryption=SimpleNamespace(enabled=True, environments=[env_config])
+    )
+    partial = "envdrift.cli_commands.partial"
+    monkeypatch.setattr(f"{partial}.load_config", lambda: config)
+    monkeypatch.setattr(
+        f"{partial}.push_secrets_only",
+        lambda _env, check=False: {"encrypted": 3, "already_encrypted": 0, "in_sync": False},
+    )
+    monkeypatch.setattr(f"{partial}.ensure_gitignore_entries", lambda _paths: [])
+
+    result = runner.invoke(app, ["push"], env={"COLUMNS": "20"})
+
+    assert result.exit_code == 0, result.output
+    assert _whole(result.output, "'envdrift pull-partial'"), result.output
+
+
+def _lock_partial_context() -> Any:
+    """A stand-in for lock's partial-encryption context: the counters the code under test sets."""
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(errors=[], warnings=[], error_count=0)
+    partial = SimpleNamespace(secrets_only_skipped=0, secrets_only_pending=[])
+    return SimpleNamespace(state=state, partial=partial)
+
+
+def test_lock_all_names_the_command_that_lifts_a_kept_mark_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The error of a skip-worktree mark git kept broke its ``git update-index`` command."""
+    from envdrift.cli_commands import sync_lock_partial
+    from envdrift.core import partial_encryption
+
+    secret = tmp_path / ".env.production.secret"
+    error = partial_encryption.SkipWorktreeKeptError.for_file(secret, tmp_path / "index.lock")
+
+    def kept(_env_config: object) -> None:
+        raise error
+
+    monkeypatch.setattr(partial_encryption, "encrypt_secret_file", kept)
+    out = _narrow(monkeypatch, sync_lock_partial, 40)
+    context = _lock_partial_context()
+
+    sync_lock_partial._encrypt_partial_secret(object(), secret, context)
+
+    (command,) = [c for c in _commands(str(error)) if "update-index" in c]
+    assert _whole(out.getvalue(), command), out.getvalue()
+    assert context.state.error_count == 1
+
+
+def test_lock_all_names_envdrift_push_for_a_secrets_only_environment_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A secrets-only environment's skip line broke ``'envdrift push'`` in two."""
+    from types import SimpleNamespace
+
+    from envdrift.cli_commands import sync_lock_partial
+    from envdrift.core import partial_encryption
+
+    monkeypatch.setattr(
+        partial_encryption, "push_secrets_only", lambda _env, check=False: {"encrypted": 0}
+    )
+    # At 60 columns the line broke between 'envdrift and push'.
+    out = _narrow(monkeypatch, sync_lock_partial, 60)
+    env_config = SimpleNamespace(name="production", secrets_dir=Path("my-secrets"))
+
+    sync_lock_partial._lock_secrets_only_environment(env_config, _lock_partial_context())
+
+    assert _whole(out.getvalue(), "'envdrift push'"), out.getvalue()
+
+
+def _vault_pull_refusal(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    import typer
+
+    from envdrift.cli_commands import vault_keys
+
+    out = _narrow(monkeypatch, vault_keys, width)
+    with pytest.raises(typer.Exit):
+        vault_keys._refuse_pull_overwrite(Path("my services dir") / ".env.keys", "KEY")
+    return out.getvalue()
+
+
+def _missing_dotenvx(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    from envdrift.cli_commands import encryption
+    from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
+
+    out = _narrow(monkeypatch, encryption, width)
+    monkeypatch.setattr(rich_output, "diagnostic_console", Console(file=io.StringIO(), width=width))
+    encryption._report_not_installed(DotenvxEncryptionBackend())
+    return out.getvalue()
+
+
+def _missing_gitleaks(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    """guard's notice for a scanner that is not installed, with the command that installs it."""
+    from envdrift.scanner import gitleaks
+    from envdrift.scanner.base import AggregatedScanResult, ScanResult
+    from envdrift.scanner.gitleaks import GitleaksNotFoundError, GitleaksScanner
+    from envdrift.scanner.output import format_rich
+
+    nowhere = Path(__file__).parent / "no-such-folder"
+    monkeypatch.setenv("PATH", str(nowhere))
+    monkeypatch.setattr(gitleaks, "get_gitleaks_path", lambda: nowhere / "gitleaks")
+    with pytest.raises(GitleaksNotFoundError) as missing:
+        GitleaksScanner(auto_install=False)._find_binary()
+    message = str(missing.value)
+    result = AggregatedScanResult(
+        results=[ScanResult(scanner_name="gitleaks", error=message)],
+        total_findings=0,
+        unique_findings=[],
+        scanners_used=["gitleaks"],
+        total_duration_ms=1,
+    )
+    console = Console(record=True, force_terminal=False, color_system=None, width=width)
+    format_rich(result, console)
+    return console.export_text()
+
+
+def _missing_boto3(monkeypatch: pytest.MonkeyPatch, width: int) -> str:
+    from envdrift.vault import aws
+
+    out = io.StringIO()
+    monkeypatch.setattr(rich_output, "diagnostic_console", Console(file=out, width=width))
+    monkeypatch.setattr(aws, "AWS_AVAILABLE", False)  # what the module records without boto3
+    with pytest.raises(ImportError) as missing:
+        aws._get_boto3()
+    rich_output.print_error(str(missing.value))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("printer", "width", "command"),
+    [
+        (_vault_pull_refusal, 36, "envdrift vault-push"),
+        (_missing_dotenvx, 60, 'curl -sfS "https://dotenvx.sh?directory=$HOME/.local/bin" | sh'),
+        (_missing_gitleaks, 34, "brew install gitleaks"),
+        (_missing_boto3, 30, "pip install envdrift[aws]"),
+    ],
+    ids=["vault-pull-refusal", "install-instructions", "guard-scanner-error", "vault-extra"],
+)
+def test_each_printed_install_or_recovery_command_is_whole(
+    monkeypatch: pytest.MonkeyPatch, printer, width: int, command: str
+) -> None:
+    """The commands the sweep found printed through plain Rich, or unmarked, at a narrow width."""
+    output = printer(monkeypatch, width)
+
+    assert _whole(output, command), output

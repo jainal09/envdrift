@@ -651,7 +651,7 @@ class InfisicalScanner(ScannerBackend):
                 ) from e
 
         raise InfisicalNotFoundError(
-            "infisical not found. Install with: brew install infisical/get-cli/infisical "
+            "infisical not found. Install with: `brew install infisical/get-cli/infisical` "
             "or enable auto_install=True"
         )
 
