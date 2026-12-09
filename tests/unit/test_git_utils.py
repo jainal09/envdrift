@@ -12,7 +12,6 @@ import pytest
 
 from envdrift.utils.git import (
     GitError,
-    ensure_gitignore_entries,
     file_at_commit,
     get_file_from_git,
     get_git_root,
@@ -23,6 +22,7 @@ from envdrift.utils.git import (
     is_git_repo,
     restore_file_from_git,
 )
+from envdrift.utils.gitignore import ensure_gitignore_entries
 
 
 def _repo_with(tmp_path: Path, files: dict[str, str]) -> Path:

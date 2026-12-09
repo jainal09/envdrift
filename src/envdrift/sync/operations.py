@@ -278,7 +278,7 @@ class EnvKeysFile:
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_path = self.path.parent / f"{self.path.name}.backup.{timestamp}"
-        from envdrift.utils.git import ensure_gitignore_glob, gitignore_escape
+        from envdrift.utils.gitignore import ensure_gitignore_glob, gitignore_escape
 
         ensure_gitignore_glob(backup_path, f"{gitignore_escape(self.path.name)}.backup.*")
         counter = 1

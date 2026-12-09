@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from envdrift.utils.git import _pattern, ensure_gitignore_entries
+from envdrift.utils.gitignore import _pattern, ensure_gitignore_entries
 
 
 def _check_ignore(repo: Path, path: str) -> int:

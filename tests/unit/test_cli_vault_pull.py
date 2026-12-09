@@ -1489,7 +1489,7 @@ class TestVaultPullNeverDropsADifferentLocalKey:
         def unwritable(*args, **kwargs):
             raise PermissionError("read-only .gitignore")
 
-        monkeypatch.setattr("envdrift.utils.git.ensure_gitignore_glob", unwritable)
+        monkeypatch.setattr("envdrift.utils.gitignore.ensure_gitignore_glob", unwritable)
 
         result = runner.invoke(app, self._args(tmp_path, "--force"))
 
