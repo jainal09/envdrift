@@ -2576,6 +2576,16 @@ class _MappingConnSettings(BaseSettings):
     db: _MappingConnDb
 
 
+# Ignores extra keys, so a JSON key ``CONN`` beside the variables' ``conn`` is no error.
+class _LenientChoiceOrPathDb(BaseModel):
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _LenientChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LenientChoiceOrPathDb
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -2589,8 +2599,26 @@ class _MappingConnSettings(BaseSettings):
             "5433",
             True,
         ),
+        _AppCase(
+            _LenientChoiceOrPathSettings,
+            ['DB={{"CONN": "null"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _LenientChoiceOrPathSettings,
+            ['DB={{"conn": "null"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
     ],
-    ids=["text-parent-blocks-the-write", "no-parent", "mapping-parent-takes-the-write"],
+    ids=[
+        "text-parent-blocks-the-write",
+        "no-parent",
+        "mapping-parent-takes-the-write",
+        "json-key-in-another-case",
+        "json-value-under-the-variables",
+    ],
 )
 def test_an_encrypted_child_counts_only_where_the_source_writes_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
@@ -2599,7 +2627,10 @@ def test_an_encrypted_child_counts_only_where_the_source_writes_it(
 
     The encrypted ``DB__CONN__PORT`` still excused ``p`` missing and ``conn`` extra, and validate
     passed a file the app rejects (#1171 review). Where ``conn`` is absent, or a mapping the
-    source writes ``port`` into, it still counts.
+    source writes ``port`` into, it still counts. So it does under ``conn`` in the field's own
+    JSON, in any case: the source merges the variables over it, and keeps a JSON key ``CONN``
+    apart from their ``conn``, while validate folded the one into the other and failed a file
+    the app loads (#1171 review).
     """
     result = _app_case_result(monkeypatch, tmp_path, case)
 
@@ -2630,6 +2661,50 @@ def test_a_union_member_s_tag_is_found_after_the_alias_path(
     assert _app_loads(_UnionPortPathSettings, tmp_path, lines.format(secret="1")) is app_loads
 
     result = _validate(_UnionPortPathSettings, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class a(BaseModel):  # noqa: N801 - pydantic tags a union member by its class name
+    x: int
+
+
+class b(BaseModel):  # noqa: N801
+    x: int
+
+
+class _OverlappingPathsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    u: a | b = Field(
+        validation_alias=AliasChoices(
+            AliasPath("PAYLOAD", "port"), AliasPath("PAYLOAD", "port", "a")
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("x", "app_loads"), [("bad", False), ("5", True)], ids=["no-member-takes-x", "a-takes-x"]
+)
+def test_a_union_member_s_tag_follows_the_alias_path_the_model_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, x: str, app_loads: bool
+) -> None:
+    """``u`` reads ``PAYLOAD.port``, its first choice, so its members' tags follow ``port``.
+
+    The longest choice along the error's location, the unread ``AliasPath("PAYLOAD", "port",
+    "a")``, was taken for the one read: ``x`` came out as the tag of member ``a``, and the
+    encrypted ``PAYLOAD__PORT__A`` excused the error, so validate passed a file the app
+    rejects (#1171 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    payload = 'PAYLOAD={"port": {"x": "' + x + '"}}\n'
+    assert (
+        _app_loads(_OverlappingPathsSettings, tmp_path, payload + 'PAYLOAD__PORT__A={"x": 1}\n')
+        is app_loads
+    )
+
+    result = _validate(
+        _OverlappingPathsSettings, payload + f"PAYLOAD__PORT__A={_dotenvx_ciphertext(8)}\n"
+    )
 
     assert result.valid is app_loads, result.type_errors
 

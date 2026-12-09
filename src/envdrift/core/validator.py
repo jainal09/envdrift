@@ -63,6 +63,7 @@ from envdrift.core.alias_paths import (
     _missing_field_reads_encrypted,
     _model_field_for_key,
     _nested_model_class,
+    _path_finds,
     _validates_by_name,
     _variable_keys,
 )
@@ -961,6 +962,9 @@ class _NestedConstraintState:
     # Fields whose nested input the source merges into a JSON value they read by a multi-part
     # ``AliasPath`` (#1133). The path matches its keys as the variables give them, exactly.
     path_fields: set[str] = field(default_factory=set)
+    # The model's input in the build the constraint pass judges: which of a field's alias
+    # choices the model read it by (``_member_at``).
+    model_input: dict[str, Any] = field(default_factory=dict)
 
 
 def _partition_nested_vars(
@@ -4058,7 +4062,7 @@ def _recorded_error(
     if key in mapping.shared:
         message = _shared_key_message(err, entry, ctx, mapping.shared[key])
     else:
-        at = _member_at(schema, entry[0], tuple(err.get("loc") or ()))
+        at = _member_at(ctx, entry[0], tuple(err.get("loc") or ()))
         judged = _as_judged(err, entry, mapping.unions, mapping.passing, at)
         message = None if judged is None else _constraint_message(judged, entry, ctx)
     return None if message is None else (entry[0], message)
@@ -4194,21 +4198,31 @@ def _without_union_member(err: Mapping[str, Any], at: int = 1) -> dict[str, Any]
     return {**err, "loc": (*loc[:at], *loc[at + 1 :]), _UNION_MEMBER: loc[at]}
 
 
-def _member_at(schema: SchemaMetadata | None, field_name: str, loc: tuple[Any, ...]) -> int:
-    """Where a union member's tag is in ``loc``: after the multi-part ``AliasPath`` the field
-    reads there, else right after the input key.
+def _member_at(ctx: _ConstraintErrorContext, field_name: str, loc: tuple[Any, ...]) -> int:
+    """Where a union member's tag is in ``loc``: after the multi-part ``AliasPath`` the model
+    read the field by, else right after the input key.
 
     pydantic puts it after the path: ``("PAYLOAD", "port", "int")`` for ``port: int | float``
     at ``AliasPath("PAYLOAD", "port")``. Taken from right after the key, ``port`` came out
     instead, and encrypted ``PAYLOAD__INT`` and ``PAYLOAD__FLOAT`` excused the error (#1171
-    review).
+    review). The path is the first of the field's choices the model's input holds, as pydantic
+    picks it. The longest choice along ``loc`` took an unread ``AliasPath("PAYLOAD", "port",
+    "a")`` over the ``AliasPath("PAYLOAD", "port")`` read, and dropped the key ``x`` as the
+    tag of a member named ``a`` (#1171 review). Without the input, the longest is taken.
     """
-    model = schema.model_class if schema is not None else None
-    info = model.model_fields.get(field_name) if model is not None else None
-    if model is None or info is None:
+    model = ctx.schema.model_class if ctx.schema is not None else None
+    if model is None:
+        return 1
+    info = model.model_fields.get(field_name)
+    if info is None:
         return 1
     paths = _choice_paths(field_name, info, model.model_config)
-    return max((len(path) for path in paths if tuple(loc[: len(path)]) == path), default=1)
+    along = [path for path in paths if tuple(loc[: len(path)]) == path]
+    given = ctx.nested_state.model_input if ctx.nested_state is not None else {}
+    read = next((path for path in paths if _path_finds(given, path)), None)
+    if read in along:
+        return len(read)
+    return max((len(path) for path in along), default=1)
 
 
 # Where ``_without_union_member`` keeps the tag of the member an error came from.
@@ -4231,7 +4245,7 @@ def _unions_passing_with_encrypted_inputs(
     for err in errors:
         loc = tuple(err.get("loc") or ())
         field_name = alias_to_field.get(str(loc[0]), str(loc[0])) if loc else ""
-        at = _member_at(ctx.schema, field_name, loc)
+        at = _member_at(ctx, field_name, loc)
         if field_name not in unions or len(loc) <= at:
             continue
         member_err = _without_union_member(err, at)
@@ -4478,8 +4492,10 @@ def _read_by_another_choice(
     if kind not in ("missing", "extra_forbidden"):
         return False
     given = ns.field_inputs.get(field_name)
-    own = [rel for name, rel, is_enc in ns.nested_var_order if is_enc and name == field_name]
-    encrypted = [rel for rel in own if _write_reaches(given, rel, ctx.case_sensitive)]
+    own = [(rel, is_enc) for name, rel, is_enc in ns.nested_var_order if name == field_name]
+    written = {rel for rel, is_enc in own if not is_enc}
+    sealed = [rel for rel, is_enc in own if is_enc]
+    encrypted = [rel for rel in sealed if _write_reaches(given, rel, written)]
     tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
     if not encrypted or tp is None:
         return False
@@ -4489,15 +4505,37 @@ def _read_by_another_choice(
     return _extra_key_read_by_path(tp, tail, keys, given)
 
 
-def _write_reaches(given: Any, rel_path: tuple[str, ...], case_sensitive: bool) -> bool:
+def _write_reaches(
+    given: Any, rel_path: tuple[str, ...], written: Collection[tuple[str, ...]]
+) -> bool:
     """Whether the source writes a nested variable at ``rel_path`` into the field's input.
 
     It writes into a mapping it finds or makes there, and skips the variable when an earlier
-    one left something else at an ancestor: after ``DB__CONN=null``, ``conn`` is the text
-    ``null``, and an encrypted ``DB__CONN__PORT`` excused ``p`` missing and ``conn`` extra
-    while the app reads no ``port`` (#1171 review).
+    one, at a path in ``written``, left something else at an ancestor: after ``DB__CONN=null``,
+    ``conn`` is the text ``null``, and an encrypted ``DB__CONN__PORT`` excused ``p`` missing
+    and ``conn`` extra while the app reads no ``port`` (#1171 review). What the field's own
+    JSON holds there stops nothing: the source merges the variables over it, and keeps its
+    key ``CONN`` apart from their ``conn``, so keys match exactly (#1171 review).
     """
-    return given is None or _mapping_at(given, rel_path[:-1], case_sensitive) is not None
+    cursor = given
+    for depth, step in enumerate(rel_path[:-1], start=1):
+        if not isinstance(cursor, Mapping):
+            return True
+        cursor = cursor.get(step, _NOT_THERE)
+        if _blocks_the_write(cursor, rel_path[:depth], written):
+            return False
+    return True
+
+
+def _blocks_the_write(
+    value: Any, path: tuple[str, ...], written: Collection[tuple[str, ...]]
+) -> bool:
+    """Whether a nested variable put ``value``, no mapping, at ``path`` above another's key."""
+    return value is not _NOT_THERE and path in written and not isinstance(value, Mapping)
+
+
+# What ``_write_reaches`` finds where the input has no key.
+_NOT_THERE = object()
 
 
 def _suppress_for_encryption(
@@ -5022,6 +5060,7 @@ class Validator:
             model, schema, left_out, stand_ins, nested_state, result.missing_required, bool(placed)
         )
         values, outcome = _with_factory_ciphertexts(trial, values, ciphertext_fields, result)
+        nested_state.model_input = values
         given = _fresh_input(values)  # a mode="before" validator may change what it gets
         try:
             built = _built(outcome, model, values, bool(placed))

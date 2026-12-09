@@ -65,8 +65,9 @@ Type validation mirrors what the real app does at startup:
   `DATABASE__CONN` gives `AliasChoices("p", AliasPath("conn", "port"))` its value when `p` is
   not set. A key off the path excuses nothing, nor does a path the field does not read
   because an earlier choice is set, nor an encrypted key the source never writes because an
-  earlier variable left something other than a mapping above it (`DB__CONN=null` before
-  `DB__CONN__PORT`). A path reads its keys after the first as written, so
+  earlier nested variable left something other than a mapping above it (`DB__CONN=null`
+  before `DB__CONN__PORT`); the field's own JSON value does not, as the source merges the
+  nested variables over it. A path reads its keys after the first as written, so
   an index (`AliasPath("ports", 0)`) never reads a variable's key. Nor does a capitalized key
   (`AliasPath("conn", "Port")`) under the default case-insensitive matching, which lowercases
   a variable's keys; with `case_sensitive=True` they keep their case, and it does.
