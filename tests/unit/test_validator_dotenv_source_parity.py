@@ -2283,6 +2283,10 @@ class _NullableChoiceSettings(BaseSettings):
     )
 
 
+class _DeepListSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+
+
 # Shapes validate still judges unlike the app, each filed: the case, and why.
 _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
     "union-member-path": (
@@ -2321,6 +2325,10 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
         ),
         "an encrypted first choice that can decrypt to null (see #1197)",
     ),
+    "deeply-nested-json": (
+        _AppCase(_DeepListSettings, ["DEEP=" + "[" * 5000 + "]" * 5000], "", True),
+        "a deeply nested JSON value raises RecursionError in validate (see #1201)",
+    ),
 }
 
 
@@ -2334,7 +2342,7 @@ def test_the_app_s_verdict_on_each_filed_alias_shape(
 ) -> None:
     """The app's own verdict on each filed shape, unmarked: a change in it fails here, not as
     the expected failure of the validate test below (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
 
     assert _app_loads(case.settings_cls, tmp_path, _gap_lines(case, case.plain)) is case.app_loads
 
@@ -2350,7 +2358,7 @@ def test_validate_judges_each_filed_alias_shape_as_the_app_does(
     monkeypatch: pytest.MonkeyPatch, case: _AppCase
 ) -> None:
     """validate's verdict on each filed shape, which should be the app's (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
 
     result = _validate(case.settings_cls, _gap_lines(case, _dotenvx_ciphertext(8)))
 
@@ -2528,6 +2536,141 @@ def test_a_defaulted_field_at_the_same_first_choice_is_not_missing(
     result = _app_case_result(monkeypatch, tmp_path, case)
 
     assert result.valid is True, result.type_errors
+
+
+class _StrictChoiceOrPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _StrictChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictChoiceOrPathDb
+
+
+# ``conn`` is a mapping field of its own, so the source decodes ``DB__CONN``'s JSON into one.
+class _MappingConnDb(BaseModel):
+    conn: dict[str, str] = Field(default_factory=dict)
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _MappingConnSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MappingConnDb
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _AppCase(
+            _StrictChoiceOrPathSettings, ["DB__CONN=null", "DB__CONN__PORT={secret}"], "5433", False
+        ),
+        _AppCase(_StrictChoiceOrPathSettings, ["DB__CONN__PORT={secret}"], "5433", True),
+        _AppCase(
+            _MappingConnSettings,
+            ['DB__CONN={{"host": "x"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+    ],
+    ids=["text-parent-blocks-the-write", "no-parent", "mapping-parent-takes-the-write"],
+)
+def test_an_encrypted_child_counts_only_where_the_source_writes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """``DB__CONN=null`` leaves ``conn`` the text ``null``, so the source skips ``port``.
+
+    The encrypted ``DB__CONN__PORT`` still excused ``p`` missing and ``conn`` extra, and validate
+    passed a file the app rejects (#1171 review). Where ``conn`` is absent, or a mapping the
+    source writes ``port`` into, it still counts.
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _UnionPortPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int | float = Field(validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+@pytest.mark.parametrize(
+    ("port", "app_loads"), [("bad", False), ("5", True)], ids=["no-member-takes-it", "int-takes-it"]
+)
+def test_a_union_member_s_tag_is_found_after_the_alias_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: str, app_loads: bool
+) -> None:
+    """pydantic tags the member after the path: ``("PAYLOAD", "port", "int")``.
+
+    The tag was taken from right after the key, which removed ``port`` instead, and the
+    encrypted ``PAYLOAD__INT`` and ``PAYLOAD__FLOAT`` excused the error: validate passed a file
+    the app rejects (#1171 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    lines = (
+        f'PAYLOAD={{{{"port": "{port}"}}}}\nPAYLOAD__INT={{secret}}\nPAYLOAD__FLOAT={{secret}}\n'
+    )
+    assert _app_loads(_UnionPortPathSettings, tmp_path, lines.format(secret="1")) is app_loads
+
+    result = _validate(_UnionPortPathSettings, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class _OtherChoiceDb(BaseModel):
+    port: str = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    label: str = Field(validation_alias=AliasChoices("p", "q"))
+
+
+class _OtherChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OtherChoiceDb
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _AppCase(_OtherChoiceSettings, ["DB__Q=7", "DB__CONN__PORT={secret}"], "5433", True),
+        _AppCase(_OtherChoiceSettings, ["DB__CONN__PORT={secret}"], "5433", False),
+    ],
+    ids=["read-by-another-choice", "missing-too"],
+)
+def test_a_field_another_of_whose_choices_is_set_is_not_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """``label`` reads ``DB__Q``, so only ``port`` is missing at ``p`` (#1171 review).
+
+    Counted as missing too, ``label`` kept the encrypted ``DB__CONN__PORT`` that ``port`` reads
+    from excusing the error, and validate failed a file the app loads. Without ``DB__Q`` both
+    are missing, and the file fails.
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _DeepPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    port: int = Field(0, validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+def test_a_value_nested_too_deeply_to_parse_fails_its_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``json.loads`` raises ``RecursionError`` on it, which ended validate (#1171 review).
+
+    The app fails to start on it; validate now fails the field, naming no value.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    deep = "[" * 200000 + "]" * 200000
+    assert not _app_loads_payload(_DeepPathSettings, tmp_path, deep)
+
+    result = _validate(_DeepPathSettings, f"PAYLOAD={deep}\n")
+
+    message = " ".join(result.type_errors["port"].split())
+    assert result.valid is False
+    assert "Expected valid JSON in PAYLOAD" in message, message
+    assert "[[" not in message, message
 
 
 class _RawFallbackSettings(BaseSettings):

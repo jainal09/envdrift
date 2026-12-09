@@ -774,7 +774,7 @@ def _path_value_error(
         return None
     try:
         json.loads(value)
-    except ValueError as exc:  # the value may be a secret: say where it fails, not what it holds
+    except (ValueError, RecursionError) as exc:  # the value may be a secret: say where, not what
         where = (
             f"{exc.msg} at line {exc.lineno}, column {exc.colno}"
             if isinstance(exc, json.JSONDecodeError)
@@ -4058,7 +4058,8 @@ def _recorded_error(
     if key in mapping.shared:
         message = _shared_key_message(err, entry, ctx, mapping.shared[key])
     else:
-        judged = _as_judged(err, entry, mapping.unions, mapping.passing)
+        at = _member_at(schema, entry[0], tuple(err.get("loc") or ()))
+        judged = _as_judged(err, entry, mapping.unions, mapping.passing, at)
         message = None if judged is None else _constraint_message(judged, entry, ctx)
     return None if message is None else (entry[0], message)
 
@@ -4149,10 +4150,12 @@ def _as_judged(
     entry: tuple[str, str] | None,
     unions: Collection[str],
     passing: Collection[str],
+    at: int = 1,
 ) -> Mapping[str, Any] | None:
     """``err`` as the constraint pass judges it: None when a passing union field drops it.
 
-    A union field's error is judged without its member's tag (``_without_union_member``).
+    A union field's error is judged without its member's tag, which is at ``at`` in its
+    location (``_member_at``, ``_without_union_member``).
     An error against a shape a layout made up is marked and judged as it is: its location
     names the field the head of an ``AliasPath`` maps to, which may be another field, and a
     union there that passed dropped it (#1160 review).
@@ -4163,7 +4166,7 @@ def _as_judged(
         return {**err, _AGAINST_THE_LAYOUT: True}
     if entry[0] in passing:
         return None
-    return _without_union_member(err) if entry[0] in unions else err
+    return _without_union_member(err, at) if entry[0] in unions else err
 
 
 # Where ``_as_judged`` marks an error against a shape a layout made up. It is judged on its
@@ -4179,16 +4182,33 @@ def _is_union_of_several(tp: Any) -> bool:
     return sum(arg is not type(None) for arg in get_args(inner)) > 1
 
 
-def _without_union_member(err: Mapping[str, Any]) -> dict[str, Any]:
-    """``err`` with the union member's tag taken out of its location.
+def _without_union_member(err: Mapping[str, Any], at: int = 1) -> dict[str, Any]:
+    """``err`` with the union member's tag, at ``at`` in its location, taken out of it.
 
     pydantic puts the member after the field (``("database", "Pg", "password")``), so the
     location no longer matched the encrypted ``DATABASE__PASSWORD``'s ``("password",)``.
     """
     loc = tuple(err.get("loc") or ())
-    if len(loc) < 2:
+    if len(loc) <= at:
         return dict(err)
-    return {**err, "loc": (loc[0], *loc[2:]), _UNION_MEMBER: loc[1]}
+    return {**err, "loc": (*loc[:at], *loc[at + 1 :]), _UNION_MEMBER: loc[at]}
+
+
+def _member_at(schema: SchemaMetadata | None, field_name: str, loc: tuple[Any, ...]) -> int:
+    """Where a union member's tag is in ``loc``: after the multi-part ``AliasPath`` the field
+    reads there, else right after the input key.
+
+    pydantic puts it after the path: ``("PAYLOAD", "port", "int")`` for ``port: int | float``
+    at ``AliasPath("PAYLOAD", "port")``. Taken from right after the key, ``port`` came out
+    instead, and encrypted ``PAYLOAD__INT`` and ``PAYLOAD__FLOAT`` excused the error (#1171
+    review).
+    """
+    model = schema.model_class if schema is not None else None
+    info = model.model_fields.get(field_name) if model is not None else None
+    if model is None or info is None:
+        return 1
+    paths = _choice_paths(field_name, info, model.model_config)
+    return max((len(path) for path in paths if tuple(loc[: len(path)]) == path), default=1)
 
 
 # Where ``_without_union_member`` keeps the tag of the member an error came from.
@@ -4211,11 +4231,12 @@ def _unions_passing_with_encrypted_inputs(
     for err in errors:
         loc = tuple(err.get("loc") or ())
         field_name = alias_to_field.get(str(loc[0]), str(loc[0])) if loc else ""
-        if field_name not in unions or len(loc) < 2:
+        at = _member_at(ctx.schema, field_name, loc)
+        if field_name not in unions or len(loc) <= at:
             continue
-        member_err = _without_union_member(err)
+        member_err = _without_union_member(err, at)
         covered = _member_error_covered(err, member_err, field_name, ctx)
-        by_member.setdefault(field_name, {}).setdefault(str(loc[1]), []).append(covered)
+        by_member.setdefault(field_name, {}).setdefault(str(loc[at]), []).append(covered)
     return {
         field_name
         for field_name, members in by_member.items()
@@ -4456,15 +4477,27 @@ def _read_by_another_choice(
     kind = err.get("type")
     if kind not in ("missing", "extra_forbidden"):
         return False
-    encrypted = [rel for name, rel, is_enc in ns.nested_var_order if is_enc and name == field_name]
+    given = ns.field_inputs.get(field_name)
+    own = [rel for name, rel, is_enc in ns.nested_var_order if is_enc and name == field_name]
+    encrypted = [rel for rel in own if _write_reaches(given, rel, ctx.case_sensitive)]
     tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
     if not encrypted or tp is None:
         return False
     if kind == "missing":
-        return _missing_field_reads_encrypted(tp, tail, encrypted, ctx.case_sensitive)
-    given = ns.field_inputs.get(field_name)
+        return _missing_field_reads_encrypted(tp, tail, encrypted, ctx.case_sensitive, given)
     keys = _EncryptedKeys((), encrypted, ctx.case_sensitive)
     return _extra_key_read_by_path(tp, tail, keys, given)
+
+
+def _write_reaches(given: Any, rel_path: tuple[str, ...], case_sensitive: bool) -> bool:
+    """Whether the source writes a nested variable at ``rel_path`` into the field's input.
+
+    It writes into a mapping it finds or makes there, and skips the variable when an earlier
+    one left something else at an ancestor: after ``DB__CONN=null``, ``conn`` is the text
+    ``null``, and an encrypted ``DB__CONN__PORT`` excused ``p`` missing and ``conn`` extra
+    while the app reads no ``port`` (#1171 review).
+    """
+    return given is None or _mapping_at(given, rel_path[:-1], case_sensitive) is not None
 
 
 def _suppress_for_encryption(

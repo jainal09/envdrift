@@ -184,33 +184,47 @@ class _EncryptedKeys(NamedTuple):
 
 
 def _missing_field_reads_encrypted(
-    tp: Any, tail: tuple[Any, ...], encrypted: Collection[tuple[str, ...]], case_sensitive: bool
+    tp: Any,
+    tail: tuple[Any, ...],
+    encrypted: Collection[tuple[str, ...]],
+    case_sensitive: bool,
+    given: Any = None,
 ) -> bool:
-    """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key."""
+    """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key.
+
+    ``given`` is the field's nested input, which says what each model there already holds.
+    """
     for depth in range(len(tail)):
         model = _model_at(tp, tail[:depth], case_sensitive)
         parent = tuple(_read_as(str(key), case_sensitive) for key in tail[:depth])
         keys = _EncryptedKeys(parent, encrypted, case_sensitive)
-        if model is not None and _each_missing_reads(model, tuple(tail[depth:]), keys):
+        held = _mapping_at(given, parent, case_sensitive) or {}
+        if model is not None and _each_missing_reads(model, tuple(tail[depth:]), keys, held):
             return True
     return False
 
 
 def _each_missing_reads(
-    model: type[pydantic.BaseModel], at: tuple[Any, ...], keys: _EncryptedKeys
+    model: type[pydantic.BaseModel],
+    at: tuple[Any, ...],
+    keys: _EncryptedKeys,
+    held: Mapping[str, Any] | None = None,
 ) -> bool:
     """Whether each field of ``model`` that pydantic reports missing at ``at`` reads ``keys``.
 
     Fields whose first choice is the same key are missing at the same location, so an
     encrypted key one of them reads excuses the error only when it excuses theirs all. A field
-    with a default is never missing: counted, it failed a file the app loads (#1171 review).
+    with a default is never missing, nor is one that reads another of its choices in ``held``,
+    the model's input: ``AliasChoices("p", "q")`` with ``DB__Q`` set. Counted, either failed a
+    file the app loads (#1171 review).
     """
     choices = [
         _choice_paths(name, info, model.model_config)
         for name, info in model.model_fields.items()
         if info.is_required()
     ]
-    missing = [paths for paths in choices if paths[0] == at]
+    unread = [paths for paths in choices if not any(_path_finds(held, p) for p in paths)]
+    missing = [paths for paths in unread if paths[0] == at]
     return bool(missing) and all(any(keys.give(path) for path in paths) for paths in missing)
 
 
