@@ -51,16 +51,31 @@ def _lock_secrets_only_environment(env_config: Any, context: _LockPartialContext
         context.partial.secrets_only_pending.append((env_config.name, pending))
 
 
+def _encrypt_partial_secret(
+    env_config: Any, secret_file: Path, context: _LockPartialContext
+) -> None:
+    """Encrypt the secret file, and report a skip-worktree mark git keeps as an error.
+
+    The file is encrypted then: run from a commit's hook, envdrift lifted the mark only in
+    the index of the commit in progress, so git would not see the new ciphertext (#1092).
+    Any other failure propagates.
+    """
+    from envdrift.core.partial_encryption import SkipWorktreeKeptError, encrypt_secret_file
+
+    try:
+        encrypt_secret_file(env_config)
+    except SkipWorktreeKeptError as exc:
+        console.print(styled_text("  [red]![/red] {} [red]- {}[/red]", secret_file, exc))
+        context.state.errors.append(f"{secret_file}: {exc}")
+        context.state.error_count += 1
+
+
 def _lock_partial_secret(
     env_config: Any,
     secret_file: Path,
     context: _LockPartialContext,
 ) -> str:
-    from envdrift.core.partial_encryption import (
-        PartialEncryptionError,
-        encrypt_secret_file,
-        is_fully_encrypted,
-    )
+    from envdrift.core.partial_encryption import PartialEncryptionError, is_fully_encrypted
     from envdrift.integrations.dotenvx_keys import plain_keys_apply
 
     if not secret_file.exists():
@@ -71,7 +86,7 @@ def _lock_partial_secret(
     # Partial encryption encrypts with dotenvx, which leaves its _PLAIN keys plain (#1048).
     if is_fully_encrypted(secret_file, plain_keys=plain_keys_apply()):
         if not context.request.check_only:
-            encrypt_secret_file(env_config)
+            _encrypt_partial_secret(env_config, secret_file, context)
         console.print(
             styled_text("  [dim]=[/dim] {} [dim]- skipped (already encrypted)[/dim]", secret_file)
         )
@@ -84,7 +99,7 @@ def _lock_partial_secret(
         context.partial.encrypted += 1
         return "encrypted"
     try:
-        encrypt_secret_file(env_config)
+        _encrypt_partial_secret(env_config, secret_file, context)
     except PartialEncryptionError as exc:
         console.print(styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc))
         context.state.errors.append(f"{secret_file}: encryption failed - {exc}")

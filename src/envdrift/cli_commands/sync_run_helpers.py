@@ -45,7 +45,7 @@ class SyncRuntime:
     """Patchable seams used by the sync command workflow."""
 
     load_sync: Callable[..., tuple[SyncConfig, Any, str, str | None, str | None, str | None]]
-    find_binary: Callable[[str], str | None]
+    dotenvx_installed: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class _SyncContext:
 
 
 def _require_decryption_tool(request: SyncRequest, runtime: SyncRuntime) -> None:
-    if request.check_decryption and runtime.find_binary("dotenvx") is None:
+    if request.check_decryption and not runtime.dotenvx_installed():
         print_error("dotenvx is not installed - cannot verify decryption")
         raise typer.Exit(code=1)
 
