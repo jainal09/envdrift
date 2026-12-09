@@ -20,6 +20,7 @@ from envdrift.utils.text import break_outside_commands, styled_text
 if TYPE_CHECKING:
     from rich.console import ConsoleOptions, RenderResult
 
+    from envdrift.core.schema import FieldMetadata
     from envdrift.sync.result import ServiceSyncResult, SyncResult
 
 # Full command reports are stdout payloads; standalone diagnostics use stderr.
@@ -196,12 +197,8 @@ def print_validation_result(
     if verbose and result.missing_optional:
         console.print("[dim]MISSING OPTIONAL VARIABLES (have defaults):[/dim]")
         for var in sorted(result.missing_optional):
-            field_meta = schema.fields.get(var)
-            if field_meta is not None and field_meta.default is not None:
-                default = f" (default: {field_meta.default})"
-            else:
-                default = ""
-            console.print(styled_text("  [dim]*[/dim] {}", var + default))
+            label = var + _default_label(schema.fields.get(var))
+            console.print(styled_text("  [dim]*[/dim] {}", label))
         console.print()
 
     # Summary (show if there are any issues)
@@ -212,6 +209,21 @@ def print_validation_result(
         console.print()
     if err_count > 0:
         console.print("[dim]Run with --fix to generate template for missing variables.[/dim]")
+
+
+def _default_label(field_meta: FieldMetadata | None) -> str:
+    """`` (default: ...)`` after a missing optional variable in ``-v``, or ``""`` for none.
+
+    A default that a ``default_factory`` makes is named, not shown: showing it would mean
+    calling the factory, which is the app's code (#1099).
+    """
+    if field_meta is None:
+        return ""
+    if field_meta.default is not None:
+        return f" (default: {field_meta.default})"
+    if field_meta.default_factory is not None:
+        return " (default: from default_factory)"
+    return ""
 
 
 def print_diff_result(result: DiffResult, show_unchanged: bool = False) -> None:
