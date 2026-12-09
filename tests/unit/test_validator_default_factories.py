@@ -26,10 +26,11 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
-from envdrift.core.schema import SchemaLoader, _top_level_modules
+from envdrift.core.schema import SchemaLoader, _service_modules, _top_level_modules
 from envdrift.core.validator import (
     MODEL_ERROR_KEY,
     Validator,
+    _reaches,
 )
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 from tests.validator_layout_helpers import (
@@ -389,6 +390,15 @@ def test_a_factory_whose_field_the_file_supplies_needs_no_stand_in(
     assert "cannot stand in for it" in unset.type_errors["token"]
 
 
+def _app_env(service: Path) -> dict[str, str]:
+    """The app's environment: the service dir on its import path, ``ED1160_TOKEN`` unset.
+
+    ``python -c`` adds the working directory to the path only without ``PYTHONSAFEPATH``.
+    """
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("ED1160_TOKEN", "PYTHONPATH")}
+    return env | {"PYTHONPATH": str(service)}
+
+
 _SIBLING_SETTINGS = """\
 from pydantic import Field
 from pydantic_settings import BaseSettings
@@ -422,7 +432,7 @@ def test_a_factory_that_imports_beside_the_schema_runs_from_the_service_dir(
     _without_env(monkeypatch, "ED1160_TOKEN")
     monkeypatch.chdir(tmp_path)
     start = "from ed1160_settings import Settings; print(Settings().ED1160_TOKEN)"
-    app_env = {k: v for k, v in os.environ.items() if k.upper() != "ED1160_TOKEN"}
+    app_env = _app_env(service)
     app = subprocess.run(
         [sys.executable, "-c", start], cwd=service, env=app_env, capture_output=True, text=True
     )
@@ -498,12 +508,13 @@ def test_a_module_cached_from_elsewhere_does_not_stand_in_for_the_services_own(
     monkeypatch.setitem(sys.modules, "ed1160_sibling", elsewhere)
     _without_env(monkeypatch, "ED1160_TOKEN")
     monkeypatch.chdir(tmp_path)
-    app_env = {k: v for k, v in os.environ.items() if k.upper() != "ED1160_TOKEN"}
+    app_env = _app_env(service)
     start = "from ed1160_settings import Settings; Settings()"
     app = subprocess.run(
         [sys.executable, "-c", start], cwd=service, env=app_env, capture_output=True, text=True
     )
     assert (app.returncode == 0) is case.loads, app.stderr
+    assert ("validation error for Settings" in app.stderr) is not case.loads, app.stderr
     loader = SchemaLoader()
     schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
 
@@ -518,3 +529,144 @@ def test_a_service_dir_that_cannot_be_listed_sets_no_module_aside(tmp_path: Path
     """A service dir gone by the time validate runs names no module to set aside: the build
     goes on with the modules the process holds."""
     assert _top_level_modules(tmp_path / "gone") == set()
+
+
+_REGISTRY_SETTINGS = """\
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+import ed1160_registry
+
+ed1160_registry.DEFAULTS["token"] = "made"
+
+
+def make_token():
+    import ed1160_registry
+
+    return ed1160_registry.DEFAULTS["token"]
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: str = Field(default_factory=make_token)
+"""
+
+
+def test_a_factory_reads_the_modules_as_importing_the_schema_left_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The schema fills in a registry module beside it at import, and a factory reads it.
+
+    The app reads the registry its import filled in. validate imported the module anew for
+    the build, found it empty, and failed the file with ``KeyError`` (#1160 review). The
+    caller's modules are left as they were.
+    """
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "ed1160_registry.py").write_text("DEFAULTS = {}\n", encoding="utf-8")
+    (service / "ed1160_settings.py").write_text(_REGISTRY_SETTINGS, encoding="utf-8")
+    _without_env(monkeypatch, "ED1160_TOKEN")
+    monkeypatch.chdir(tmp_path)
+    start = "from ed1160_settings import Settings; print(Settings().ED1160_TOKEN)"
+    app = subprocess.run(
+        [sys.executable, "-c", start], env=_app_env(service), capture_output=True, text=True
+    )
+    assert (app.returncode, app.stdout.strip()) == (0, "made"), app.stderr
+    loader = SchemaLoader()
+    schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
+    cached = set(sys.modules)
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+    assert set(sys.modules) == cached
+
+
+class _NestedDataFactorySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+
+    db: dict[str, str] = Field(default_factory=dict)
+    label: str = Field(default_factory=lambda data: str(len(data["db"])))
+
+
+def test_a_supplied_factory_reads_no_encrypted_nested_variable() -> None:
+    """``label``'s factory could read ``db``, but the file gives ``LABEL``, so it never runs.
+
+    The app loads ``DB__A`` with ``LABEL=provided`` without calling it. validate still
+    asked ``db``'s encrypted nested variable for a stand-in it cannot have, and failed the
+    file (#1160 review). Without ``LABEL``, the factory runs, and validate still says so.
+    """
+    schema = SchemaLoader().extract_metadata(_NestedDataFactorySettings)
+    ciphertext = _dotenvx_ciphertext(8)
+
+    supplied = Validator().validate(
+        EnvParser().parse_string(f"DB__A={ciphertext}\nLABEL=provided\n"), schema, False
+    )
+    unset = Validator().validate(EnvParser().parse_string(f"DB__A={ciphertext}\n"), schema, False)
+
+    assert (supplied.type_errors, supplied.valid) == ({}, True)
+    assert "cannot stand in" in unset.type_errors["db"]
+
+
+class _PathDataFactorySettings(BaseSettings):
+    token: str = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "token"))
+    label: str = Field(
+        default_factory=lambda data: data["token"], validation_alias=AliasPath("META", "label")
+    )
+
+
+def test_a_factory_whose_path_the_plaintext_reaches_needs_no_stand_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``label`` reads ``META.label``, and ``META={"label": "ready"}`` gives it a value.
+
+    The app never calls its factory. validate counted only a value read whole as given,
+    asked the encrypted ``token`` for a stand-in, and failed the file (#1160 review). With
+    ``META={}``, the factory runs, and validate still says it cannot stand in.
+    """
+    _without_env(monkeypatch, "PAYLOAD", "META")
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text('PAYLOAD={"token": "x"}\nMETA={"label": "ready"}\n', encoding="utf-8")
+    assert _PathDataFactorySettings(_env_file=decrypted).label == "ready"  # type: ignore[call-arg]
+    schema = SchemaLoader().extract_metadata(_PathDataFactorySettings)
+    ciphertext = _dotenvx_ciphertext(8)
+
+    reached = Validator().validate(
+        EnvParser().parse_string(f'PAYLOAD={ciphertext}\nMETA={{"label": "ready"}}\n'),
+        schema,
+        False,
+    )
+    missed = Validator().validate(
+        EnvParser().parse_string(f"PAYLOAD={ciphertext}\nMETA={{}}\n"), schema, False
+    )
+
+    assert (reached.type_errors, reached.valid) == ({}, True)
+    assert "cannot stand in" in missed.type_errors["token"]
+
+
+@pytest.mark.parametrize(
+    ("value", "tail"),
+    [
+        ({"a": [1, {"b": None}]}, ("a", -1, "b")),
+        ({"a": [1]}, ("a", 1)),
+        ({"a": [1]}, ("a", -2)),
+        ({"a": "x"}, ("a", "b")),
+        ({"a": {"0": 1}}, ("a", 0)),
+        ([["x"]], (0, 0)),
+    ],
+)
+def test_a_plaintext_path_reaches_a_value_where_pydantic_finds_one(value: Any, tail: tuple) -> None:
+    """``_reaches`` says a field's ``AliasPath`` finds a value where pydantic's own lookup
+    does, null included, and misses where it misses (#1160 review)."""
+    missing = object()
+    reader = create_model(
+        "Reader", x=(Any, Field(default=missing, validation_alias=AliasPath("V", *tail)))
+    )
+
+    found = reader.model_validate({"V": value}).model_dump()["x"] is not missing
+
+    assert _reaches(value, tail) is found
+
+
+def test_a_schema_loaded_without_a_service_dir_keeps_no_modules() -> None:
+    """``SchemaLoader.load`` with no ``--service-dir`` has no modules of one to keep."""
+    assert _service_modules(None) == {}

@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import pytest
 from annotated_types import MinLen
@@ -949,7 +949,10 @@ def test_a_union_of_tuples_read_whole_passes_where_one_member_takes_the_item(
 
     result = _encrypted_payload_result(_TupleUnionBesideAnIndexSettings)
 
-    if not result.valid:
+    known = set(result.type_errors) == {"pair"} and result.type_errors["pair"].startswith(
+        "tuple[str, list[str]].0: Input should be a valid string"
+    )
+    if known and not (result.valid or result.extra_vars or result.missing_required):
         pytest.xfail("one member's refusal of an item another member takes fails it (see #1194)")
     assert (result.type_errors, result.valid) == ({}, True)
 
@@ -977,6 +980,134 @@ def test_a_list_whose_ends_share_an_item_takes_no_more_items(
     _without_env(monkeypatch, "PAYLOAD")
     settings_cls = _reading_whole_and_two_items(whole, (0, -1))
     shapes = [payload] if payload else ['{"t": ["x"]}', '{"t": ["x", "y"]}', '{"t": ["x", ["y"]]}']
+    assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is bool(payload)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is bool(payload), result.type_errors
+
+
+def test_the_choices_found_before_combining_are_the_ones_combined() -> None:
+    """A path of 20 keys, as nested items of one choice each: each item is started once.
+
+    The check for an item that can hold nothing found its first choice, dropped it, and
+    started the item again, at every level, so the deepest one started 2**20 times (#1160
+    review).
+    """
+    starts = 0
+
+    def deepest() -> Iterator[str]:
+        nonlocal starts
+        starts += 1
+        yield "leaf"
+
+    def level(inner: Any) -> Any:
+        return lambda: (combination[0] for combination in _each_combination([inner]))
+
+    option = deepest
+    for _ in range(20):
+        option = level(option)
+
+    assert list(_each_combination([option])) == [("leaf",)]
+    assert starts == 1
+
+
+def _deep_path(depth: int) -> Any:
+    """A model with one field read at ``PAYLOAD.k0.k1...``, ``depth`` keys deep."""
+    path = AliasPath("PAYLOAD", *(f"k{i}" for i in range(depth)))
+    field = (str, Field(default_factory=_raise_error, validation_alias=path))
+    return create_model("Settings", __base__=BaseSettings, deep=field)
+
+
+def _union_readers(count: int) -> Any:
+    """``count`` fields that read ``PAYLOAD.t`` whole as ``list[int] | list[str]``, and one
+    that reads ``t[0]`` as a ``str``."""
+    union = list[int] | list[str]
+    fields: dict[str, Any] = {
+        f"u{i}": (union, Field(default_factory=list, validation_alias=AliasPath("PAYLOAD", "t")))
+        for i in range(count)
+    }
+    fields["first"] = (
+        str,
+        Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0)),
+    )
+    return create_model("Settings", __base__=BaseSettings, **fields)
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "counted", "bound"),
+    [(_deep_path(16), "_layouts", 40), (_union_readers(16), "_item_kinds_at", 200)],
+    ids=["a-path-of-16-keys", "16-unions-read-whole"],
+)
+def test_the_layout_search_grows_with_the_paths_not_their_product(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: Any, counted: str, bound: int
+) -> None:
+    """Work counted by calls, not time: a path 16 keys deep, and 16 unions read whole.
+
+    The first took 2**18 calls of ``_layouts``: each level found its first layout twice.
+    The second combined the members of the 16 unions 2**16 ways, to one plan, before the
+    second layout (#1160 review). Both files pass, as the app loads them.
+    """
+    import envdrift.core.validator as validator_module
+
+    calls = 0
+    original = getattr(validator_module, counted)
+
+    def counting(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    monkeypatch.setattr(validator_module, counted, counting)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+    assert calls <= bound
+
+
+class _EndIndexCase(NamedTuple):
+    """A type read whole at ``t``, the index from the end a ``str`` is read at, and the
+    payload the app loads, if any."""
+
+    whole: Any
+    step: int
+    payload: str | None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _EndIndexCase(tuple[str, str, list[str]], -1, None),
+        _EndIndexCase(tuple[str, list[str], str], -2, None),
+        _EndIndexCase(tuple[str, str, str], -1, '{"t": ["x", "y", "z"]}'),
+        _EndIndexCase(Annotated[list[str], MinLen(2)], -1, '{"t": ["x", "y"]}'),
+    ],
+    ids=["last-item-a-list", "middle-item-a-list", "all-text", "a-list-of-two-or-more"],
+)
+def test_an_index_from_the_end_is_judged_at_the_length_of_a_fixed_tuple(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _EndIndexCase
+) -> None:
+    """``t`` read whole beside a ``str`` at an index from the end.
+
+    A shorter list let the decrypted JSON add the tuple's missing items, but those move the
+    item the index reads: ``tuple[str, str, list[str]]`` holds a list at ``t[-1]``, so no
+    file loads, and validate passed ``[C]`` (#1160 review). Where the items allow it, or no
+    length is fixed, the app loads the file, and validate passes it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    path = AliasPath("PAYLOAD", "t", case.step)
+    settings_cls = create_model(
+        "Settings",
+        __base__=BaseSettings,
+        t=(
+            case.whole,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")),
+        ),
+        last=(str, Field(default_factory=_raise_error, validation_alias=path)),
+    )
+    payload = case.payload
+    shapes = [payload] if payload else ['{"t": ["x", "y", "z"]}', '{"t": ["x", ["y"], "z"]}']
     assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is bool(payload)
 
     result = _encrypted_payload_result(settings_cls)

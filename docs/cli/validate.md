@@ -125,7 +125,9 @@ Type validation mirrors what the real app does at startup:
   failed on its ciphertext, pydantic then did not call the factory, and the file failed
   although the app loads it. A field declared after the last such factory gets no stand-in
   for it, and nor does one that only a factory reads whose own field the file supplies,
-  plainly or encrypted: the app never calls that factory. No check can read a stand-in, since envdrift does not
+  plainly (a JSON value its `AliasPath` reaches counts) or encrypted: the app never calls
+  that factory, and so it reads no encrypted nested variable either. No check can read a
+  stand-in, since envdrift does not
   have its plaintext (a `SecretStr` field gets a `SecretStr` that holds the stand-in). An
   encrypted field's own validators run on its ciphertext instead, as its constraints do, and a
   validation error from them is not used. One that takes `info` can read the fields declared
@@ -212,7 +214,10 @@ Type validation mirrors what the real app does at startup:
   of the `AliasPath` for one, unjudged. For an `AliasPath`, that holds in each layout
   (below) that gives the path its place: in one where the path misses, as where another
   field reads a scalar at a spot the path goes on through, the factory runs, as it does in
-  the app with that JSON. The factory of a field the file leaves unset still runs. All the
+  the app with that JSON. The factory of a field the file leaves unset still runs. The
+  model is built with the `--service-dir` first on `sys.path` and the modules of it that
+  importing the schema ran, so a factory that imports a module beside the schema gets the
+  one the app gets. All the
   `AliasPath`s that read one encrypted variable are laid out together, as one JSON value
   the decrypted one can be, whatever order the fields are declared in.
   Indices counted from the start and from the end get slots of their own. Where the fields
@@ -252,7 +257,9 @@ Type validation mirrors what the real app does at startup:
   factories run (a `max_length=1` list or a `tuple[str]` read whole leaves `[1]` no item). A
   list shorter than a whole reader's `min_length` still passes, since the decrypted JSON can
   add the items, unless an index was left out of it, or an index from each end shares an
-  item in it, which more items would part. The file passes
+  item in it, which more items would part, or an index from the end reads it while it is
+  shorter than a fixed-length tuple read whole there, which more items would move. The file
+  passes
   when the model loads any of them: with a factory for `PAYLOAD.k` that raises and
   factories for `PAYLOAD[0]` and `PAYLOAD[1]` that make values, a mapping holds `k`. A
   shape that loads says only that the decrypted JSON can have that shape. Its values are
@@ -268,9 +275,11 @@ Type validation mirrors what the real app does at startup:
   layout, though ([#1194](https://github.com/jainal09/envdrift/issues/1194)). When no shape loads, the file fails with the likeliest
   layout's errors, and such an error says no shape `validate` tried serves every field that
   reads the value. Past 64 shapes, none of which loads, or a path of a field with a
-  `default_factory` that reads an index past 1000 from either end, the file fails, as
-  `validate` cannot judge it. A field with no factory takes no part in the layout: its
-  value stays unjudged, as for any encrypted value. The layout trials
+  `default_factory` that reads an index past 1000 from either end of a value the app
+  JSON-decodes, the file fails, as `validate` cannot judge it. A value the app keeps as
+  text (below) is laid out as no JSON, so its paths miss, whatever index they read. A
+  field with no factory takes no part in the layout: its value stays unjudged, as for any
+  encrypted value. The layout trials
   build the model once for each shape tried, and the build that decides is the one the
   result comes from, so a model whose own code keeps state across builds (a
   `default_factory` that counts, or one that works only once) sees one trial build when the

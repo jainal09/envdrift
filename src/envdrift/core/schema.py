@@ -571,8 +571,10 @@ class SchemaMetadata:
     # before it keep their positions.
     env_prefix: str = ""
     # The ``--service-dir`` the class was imported from (``SchemaLoader.load``), which a
-    # ``default_factory`` may import from when the model is built (``service_dir_on_path``).
+    # ``default_factory`` may import from when the model is built (``service_dir_on_path``),
+    # and the modules of that dir the import ran, as it left them, by name.
     service_dir: str | None = None
+    service_modules: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -647,14 +649,14 @@ class SchemaMetadata:
         root = getattr(self.model_class, "__pydantic_core_schema__", None)
         return _schema_has(root, _runs_a_user_check, _definitions_by_ref(root))
 
-    def own_checks_read(self, field_name: str) -> bool:
+    def own_checks_read(self, field_name: str, supplied: Collection[str] = ()) -> bool:
         """Whether a check of the model's own can read ``field_name``'s value.
 
         Any can when the model has checks of its own (``has_own_checks``), and a
         ``default_factory`` that takes the validated data can read the fields declared before
-        its own (``read_by_data_factories``).
+        its own, unless the file supplies its field (``fields_read_by_data_factories``).
         """
-        return field_name in self.read_by_data_factories or self.has_own_checks
+        return field_name in self.fields_read_by_data_factories(supplied) or self.has_own_checks
 
     @property
     def read_by_data_factories(self) -> frozenset[str]:
@@ -765,17 +767,24 @@ class SchemaLoadError(Exception):
 
 
 # The ``--service-dir`` each class ``SchemaLoader.load`` imported came from.
-_SERVICE_DIRS: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
+_SERVICE_DIRS: weakref.WeakKeyDictionary[type, tuple[str, dict[str, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _remember_service_dir(settings_cls: type, service_dir: Path | str | None) -> None:
-    """Record the ``--service-dir`` ``settings_cls`` was imported from (``_SERVICE_DIRS``)."""
+def _remember_service_dir(
+    settings_cls: type, service_dir: Path | str | None, modules: dict[str, Any]
+) -> None:
+    """Record the ``--service-dir`` ``settings_cls`` was imported from, and the modules of it
+    the import ran (``_SERVICE_DIRS``)."""
     if service_dir:
-        _SERVICE_DIRS[settings_cls] = str(Path(service_dir).resolve())
+        _SERVICE_DIRS[settings_cls] = (str(Path(service_dir).resolve()), modules)
 
 
 @contextlib.contextmanager
-def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
+def service_dir_on_path(
+    service_dir: str | None, modules: Mapping[str, Any] | None = None
+) -> Generator[None, None, None]:
     """``service_dir`` first on ``sys.path`` while validate builds the model, as at import.
 
     A ``default_factory`` that imports a module beside the schema when it runs found it
@@ -783,8 +792,11 @@ def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
     from another directory, for a file the app loads (#1160 review). A module of the same
     name cached from elsewhere is set aside meanwhile (``_shadowed_modules``): the factory
     got it, not the service's own, as an import looks in ``sys.modules`` first (#1160
-    review). After, the modules imported from ``service_dir`` are dropped and those set aside
-    come back, as at import (``_isolated_import``), whether or not the build raised.
+    review). The modules of ``service_dir`` that importing the schema ran (``modules``) are
+    put back meanwhile, as the import left them: imported anew, a registry the schema filled
+    in at import came back empty, and a factory that read it raised ``KeyError`` (#1160
+    review). After, the modules of ``service_dir`` are dropped and those set aside come back,
+    as at import (``_isolated_import``), whether or not the build raised.
     """
     if not service_dir:
         yield
@@ -794,6 +806,7 @@ def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
         del sys.modules[name]
     sys.path.insert(0, service_dir)
     before = set(sys.modules)
+    sys.modules.update(modules or {})
     try:
         yield
     finally:
@@ -883,6 +896,14 @@ def _isolated_import(module_path: str, service_dir: Path | str | None):
         for name in set(sys.modules) - before:
             del sys.modules[name]
         sys.modules.update(saved_modules)
+
+
+def _service_modules(service_dir: Path | str | None) -> dict[str, Any]:
+    """The modules loaded from ``service_dir``, by name, as they stand: none without one."""
+    if not service_dir:
+        return {}
+    directory = str(Path(service_dir).resolve())
+    return {name: mod for name, mod in list(sys.modules.items()) if _loaded_from(mod, directory)}
 
 
 def _non_empty_str(value: Any) -> str | None:
@@ -1039,7 +1060,8 @@ class SchemaLoader:
         try:
             with _isolated_import(module_path, service_dir) as module:
                 settings_cls = self._resolve_settings_class(module, module_path, class_name)
-            _remember_service_dir(settings_cls, service_dir)
+                ran = _service_modules(service_dir)
+            _remember_service_dir(settings_cls, service_dir, ran)
         except SchemaLoadError:
             raise  # already a clean error (missing class / not a BaseSettings)
         except ImportError as e:
@@ -1093,7 +1115,7 @@ class SchemaLoader:
         schema, binding_cfg = _extract_model_config(settings_cls)
         fields, fields_have_constraints = _extract_fields(settings_cls, binding_cfg)
         schema.fields = fields
-        schema.service_dir = _SERVICE_DIRS.get(settings_cls)
+        schema.service_dir, schema.service_modules = _SERVICE_DIRS.get(settings_cls, (None, {}))
         if fields_have_constraints or _has_class_validators(settings_cls):
             schema.has_constraints = True
         return schema

@@ -834,6 +834,9 @@ class _NestedConstraintState:
     # Each field's encrypted nested variables, which the model's own checks cannot run on:
     # reported once the pass knows the model reads them.
     own_check_vars: dict[str, list[EnvVar]] = field(default_factory=dict)
+    # The fields the file gives a value before the nested pass (``_supplied_fields``): a
+    # factory of theirs never runs, so it reads no encrypted nested value.
+    supplied: frozenset[str] = frozenset()
 
 
 def _partition_nested_vars(
@@ -1979,7 +1982,7 @@ def _ciphertext_parent_overrides(
 ) -> tuple[str, Any] | None:
     """The plaintext nested overrides of a ciphertext parent, to validate: key and value."""
     state.no_stand_in.add(field_name)
-    if schema.own_checks_read(field_name):
+    if schema.own_checks_read(field_name, state.supplied):
         state.own_check_vars[field_name] = nested_vars
     if not plain_vars:
         return None
@@ -1999,7 +2002,8 @@ def _collect_nested_constraint_values(
 ) -> _NestedConstraintState:
     """Populate exploded ``env_nested_delimiter`` inputs into ``values``."""
     state = _NestedConstraintState(
-        left_out={field_name for field_name in schema.fields if field_name in result.type_errors}
+        left_out={field_name for field_name in schema.fields if field_name in result.type_errors},
+        supplied=frozenset(_supplied_fields(schema, values, ciphertext_fields)),
     )
     if not schema.env_nested_delimiter or schema.model_class is None:
         return state
@@ -2031,7 +2035,7 @@ def _collect_nested_constraint_values(
             if overrides and not _key_written_later(overrides[0], later, owners, ciphertext_fields):
                 values[overrides[0]] = overrides[1]
             continue
-        if enc_vars and schema.own_checks_read(field_name):
+        if enc_vars and schema.own_checks_read(field_name, state.supplied):
             state.own_check_vars[field_name] = enc_vars
         resolved = _resolve_nested_source_field(dotenv_source, field_name, state, result)
         if resolved is not None:
@@ -3185,7 +3189,21 @@ def _lists_of_size(
             held = dict(zip(by_slot, laid_out, strict=True))
             _name_children(held)
             items = (held.get(slot) for slot in range(size))
-            yield _LaidOutList(items, omitted, accepted, _shares_an_item(fits, size))
+            yield _LaidOutList(items, omitted, accepted, _closed(fits, size, readers))
+
+
+def _closed(fits: list[_Placement], size: int, readers: list[frozenset[Any]]) -> bool:
+    """Whether a list of ``size`` holds all the items it can: more would move the items an
+    index from the end reaches.
+
+    Where it shares an item with an index from the start (``_shares_an_item``), or is
+    shorter than a tuple of fixed length read whole, which is tried at its own length: a
+    ``tuple[str, str, list[str]]`` read whole beside a ``str`` at ``t[-1]`` passed on
+    ``[C]``, while its ``t[-1]`` must be a list (#1160 review).
+    """
+    from_the_end = any(index < 0 for (index, *_), _, _ in fits)
+    fixed = [item[1] for shape in readers for item in shape if _counts_items(item)]
+    return _shares_an_item(fits, size) or (from_the_end and size < max(fixed, default=0))
 
 
 def _shares_an_item(fits: list[_Placement], size: int) -> bool:
@@ -3215,14 +3233,18 @@ def _each_combination(options: list[Callable[[], Iterator[Any]]]) -> Iterator[tu
     one call: a call per item raised ``RecursionError`` for 1200 encrypted fields (#1160
     review). An item that can hold nothing leaves no combination, found before any is
     made: else the items before it were combined in every way, each time to no end, 2**26
-    times for a list of 27 (#1160 review).
+    times for a list of 27 (#1160 review). The choices started to find that out are the
+    first the combinations use (``_started_choices``): started anew, each level of a path of
+    24 keys found its first choice twice, 2**24 times in all (#1160 review).
     """
     if not options:
         yield ()
         return
-    if any(next(option(), _SPENT) is _SPENT for option in options):
+    fresh = _started_choices(options)
+    if fresh is None:
         return
-    stack = [options[0]()]
+    stack = [fresh[0]]
+    deepest = 0  # the items below it are started anew, the first time from ``fresh``
     chosen: list[Any] = []
     while stack:
         head = next(stack[-1], _SPENT)
@@ -3233,7 +3255,21 @@ def _each_combination(options: list[Callable[[], Iterator[Any]]]) -> Iterator[tu
             yield (*chosen, head)
         else:
             chosen.append(head)
-            stack.append(options[len(stack)]())
+            depth = len(stack)
+            stack.append(fresh[depth] if depth > deepest else options[depth]())
+            deepest = max(deepest, depth)
+
+
+def _started_choices(options: list[Callable[[], Iterator[Any]]]) -> list[Iterator[Any]] | None:
+    """The choices of each item, started, the first found: None when an item has none."""
+    started: list[Iterator[Any]] = []
+    for option in options:
+        choices = option()
+        first = next(choices, _SPENT)
+        if first is _SPENT:
+            return None
+        started.append(itertools.chain([first], choices))
+    return started
 
 
 # What an iterator of ``_each_combination`` gives once it has given every choice.
@@ -3253,14 +3289,45 @@ def _item_plans(
 
     The value laid out must suit one member whole: taken item by item, a ``tuple[str,
     list[str]] | tuple[list[str], str]`` took a ``str`` at both of its items, which no member
-    takes, and passed a file no JSON serves (#1160 review).
+    takes, and passed a file no JSON serves (#1160 review). The members are combined reader
+    by reader, each way they narrow the items once (``_member_view``): 24 readers of
+    ``list[int] | list[str]`` were combined 2**24 ways, to one plan (#1160 review). Past
+    ``_MAX_LAYOUTS`` ways, the rest are not tried.
     """
+    steps = list(by_step)
+    above: list[tuple[tuple[frozenset[Any] | None, bool], ...]] = [((None, True),) * len(steps)]
+    for shape in readers:
+        views = dict.fromkeys(_member_view(member, steps) for member in _members_of(shape, kind))
+        narrowed = (_narrowed(state, view) for state in above for view in views)
+        above = list(dict.fromkeys(narrowed))[:_MAX_LAYOUTS]
     seen: set[tuple[_ItemPlan, ...]] = set()
-    for members in itertools.product(*(_members_of(shape, kind) for shape in readers)):
-        plans = tuple(_item_plan(group, step, list(members)) for step, group in by_step.items())
+    for state in above:
+        told = zip(by_step.values(), state, strict=True)
+        plans = tuple(_item_plan(group, *narrowed) for group, narrowed in told)
         if plans not in seen:
             seen.add(plans)
             yield plans
+
+
+def _member_view(member: frozenset[Any], steps: list[Any]) -> tuple[Any, ...]:
+    """What a member read whole says each item ``steps`` names takes (``_item_kinds_at``,
+    ``None`` for nothing), and whether it is known to take null there (``_takes_null_at``)."""
+    return tuple((_item_kinds_at(member, step), _takes_null_at(member, step)) for step in steps)
+
+
+def _narrowed(state: tuple[Any, ...], view: tuple[Any, ...]) -> tuple[Any, ...]:
+    """What every reader so far, and then the member of ``view``, lets each item hold."""
+    return tuple(
+        (_both(kinds, told), vouched and takes)
+        for (kinds, vouched), (told, takes) in zip(state, view, strict=True)
+    )
+
+
+def _both(kinds: frozenset[Any] | None, told: frozenset[Any] | None) -> frozenset[Any] | None:
+    """The kinds both allow, where ``None`` allows any."""
+    if kinds is None or told is None:
+        return told if kinds is None else kinds
+    return kinds & told
 
 
 def _members_of(shape: frozenset[Any], kind: str) -> list[frozenset[Any]]:
@@ -3274,12 +3341,13 @@ def _members_of(shape: frozenset[Any], kind: str) -> list[frozenset[Any]]:
     ]
 
 
-def _item_plan(group: list[_Placement], step: Any, readers: list[frozenset[Any]]) -> _ItemPlan:
-    """What item ``step`` of a container can hold: the kinds of JSON the fields ending there
-    and the ``readers`` of the container whole all take (``_common_kinds``), and whether
-    null can stand there, which every reader must be known to take (``_takes_null_at``)."""
-    common = _common_kinds(group, step, readers)
-    return common, "null" in common and all(_takes_null_at(shape, step) for shape in readers)
+def _item_plan(group: list[_Placement], above: frozenset[Any] | None, vouched: bool) -> _ItemPlan:
+    """What an item of a container can hold: the kinds of JSON the fields ending there and the
+    readers of the container whole all take (``_common_kinds``, ``above`` for the readers),
+    and whether null can stand there, which every reader must be known to take
+    (``vouched``)."""
+    common = _common_kinds(group, above)
+    return common, "null" in common and vouched
 
 
 def _item_choices(group: list[_Placement], plan: _ItemPlan, omittable: bool) -> Iterator[Any]:
@@ -3302,19 +3370,16 @@ def _item_choices(group: list[_Placement], plan: _ItemPlan, omittable: bool) -> 
         yield _UNSET
 
 
-def _common_kinds(
-    group: list[_Placement], step: Any, readers: list[frozenset[Any]]
-) -> frozenset[Any]:
-    """The kinds of JSON every field ending at item ``step`` and every reader above takes.
+def _common_kinds(group: list[_Placement], above: frozenset[Any] | None) -> frozenset[Any]:
+    """The kinds of JSON every field ending at an item takes, and the readers above (``above``).
 
     Every kind when no field ends there: the item then holds what the paths through it need.
-    A reader that says nothing of the item (``_item_kinds_at``) takes any.
+    Readers that say nothing of the item (``_item_kinds_at``) take any: ``above`` is None.
     """
     ending = [shape & _EVERY_KIND for tail, _, shape in group if not tail]
     if not ending:
         return _EVERY_KIND
-    above = (_item_kinds_at(shape, step) for shape in readers)
-    return frozenset.intersection(*ending, *(kinds for kinds in above if kinds is not None))
+    return frozenset.intersection(*ending, *([above] if above is not None else []))
 
 
 def _item_kinds_at(shape: frozenset[Any], step: Any) -> frozenset[Any] | None:
@@ -3697,8 +3762,11 @@ def _supplied_fields(
 ) -> set[str]:
     """The fields the file gives a value: the app reads it, and never calls their factories.
 
-    A plaintext value under a key the field reads whole, or an encrypted value it reads
-    whole: not a key that only heads its ``AliasPath``, which the JSON may not reach.
+    A plaintext value the field reads whole, or one its ``AliasPath`` reaches in the decoded
+    JSON (``_reaches``), or an encrypted value it reads whole: not an encrypted one its path
+    goes into, which the decrypted JSON may not hold. ``META={"label": "ready"}`` supplies
+    a field read at ``META.label``, while validate still asked stand-ins of the fields its
+    factory could have read (#1160 review).
     """
     encrypted = {
         name
@@ -3709,11 +3777,30 @@ def _supplied_fields(
         name
         for name, field_meta in schema.fields.items()
         if any(
-            key in values and not _alias_path_tail(schema, name, key)
+            key in values and _reaches(values[key], _alias_path_tail(schema, name, key))
             for key in _field_input_keys(field_meta)
         )
     }
     return encrypted | plain
+
+
+def _reaches(value: Any, tail: tuple[Any, ...]) -> bool:
+    """Whether pydantic's ``AliasPath`` finds a value at ``tail`` inside ``value``."""
+    for step in tail:
+        found = _step_into(value, step)
+        if found is _UNSET:
+            return False
+        value = found
+    return True
+
+
+def _step_into(value: Any, step: Any) -> Any:
+    """``value[step]``, a key of a mapping or an index of a list, else ``_UNSET``."""
+    if isinstance(step, int) and isinstance(value, list) and -len(value) <= step < len(value):
+        return value[step]
+    if isinstance(step, str) and isinstance(value, Mapping) and step in value:
+        return value[step]
+    return _UNSET
 
 
 def _model_with_stand_ins(
@@ -4282,7 +4369,7 @@ class Validator:
         if check_encryption:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
-        with service_dir_on_path(schema.service_dir):
+        with service_dir_on_path(schema.service_dir, schema.service_modules):
             self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
 
         # Determine overall validity
