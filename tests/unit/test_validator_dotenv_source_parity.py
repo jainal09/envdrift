@@ -7,6 +7,7 @@ write one input key were written in the wrong order.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -37,6 +38,8 @@ from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import MODEL_ERROR_KEY, ValidationResult, Validator
 from tests.validator_helpers import _dotenvx_ciphertext, _without_env
+from tests.validator_layout_helpers import _app_loads as _app_loads_payload
+from tests.validator_layout_helpers import _raise_error
 
 
 def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> bool:
@@ -45,7 +48,8 @@ def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> b
     env_file.write_text(text, encoding="utf-8")
     try:
         settings_cls(_env_file=str(env_file))
-    except (ValidationError, SettingsError):
+    # Python 3.11's json.loads raises RecursionError where 3.14's parses: the app fails to start.
+    except (ValidationError, SettingsError, RecursionError):
         return False
     return True
 
@@ -463,6 +467,45 @@ class _PortListSettings(BaseSettings):
 class _ChoiceOrPathSettings(BaseSettings):
     model_config = SettingsConfigDict(env_nested_delimiter="__")
     db: _ChoiceOrPathDb
+
+
+class _ConnPathDefaultDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(default=1, validation_alias=AliasPath("conn", "port"))
+
+
+class _ConnPathDefaultSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDefaultDb
+
+
+class _LaxPortListDb(BaseModel):
+    port: int = Field(validation_alias=AliasPath("ports", 0))
+
+
+class _LaxPortListSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxPortListDb
+
+
+class _LaxCasedPathDb(BaseModel):
+    port: int = Field(validation_alias=AliasPath("conn", "Port"))
+
+
+class _LaxCasedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LaxCasedPathDb
+
+
+# ``a`` and ``b`` are both missing at ``p``; only ``a`` reads the encrypted ``conn.port``.
+class _TwoReadersDb(BaseModel):
+    a: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    b: int = Field(validation_alias=AliasChoices("p", "q"))
+
+
+class _TwoReadersSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _TwoReadersDb
 
 
 @pytest.mark.parametrize(
@@ -1757,39 +1800,92 @@ class _NamedFirstMinSettings(BaseSettings):
     other: dict[str, str] = Field(default_factory=dict, alias="db")
 
 
+# ``db`` writes the key both fields read; ``other`` reads its keys as ``int``s, which
+# makes ``"1"`` and ``"+1"`` one key, short of its ``min_length``.
+class _IntKeysReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(default_factory=dict)
+    other: dict[int, str] = Field(default_factory=dict, min_length=2, alias="db")
+
+
+class _PasswordDb(BaseModel):
+    password: str
+
+
+class _SocketDb(BaseModel):
+    socket: str
+
+
+# Both fields read ``db`` as the same union: the model reads them alike (#1171 review).
+class _SharedUnionSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _PasswordDb | _SocketDb
+    other: _PasswordDb | _SocketDb = Field(alias="db")
+
+
+# ``other`` reads ``legacy_db`` when the file sets it, and ``db`` only otherwise.
+class _InactiveReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices("legacy_db", "db")
+    )
+
+
 @pytest.mark.parametrize(
-    ("case", "known_error"),
+    "case",
     [
-        (
-            _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
-            "port: Field required",
-        ),
-        (
-            _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
-            "Dictionary should have at least 2 items after validation, not 1",
-        ),
+        _AppCase(_NamedFirstSettings, ["APP_DB__PORT={secret}"], "5433", True),
+        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}", "APP_DB__A=1"], "y", True),
         # ``other`` reads the ``db`` the later ``db`` writes, encrypted ``port`` and all.
-        (
-            _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
-            "port: Field required",
+        _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__PORT={secret}"], "5433", True),
+        # The value the model reads at ``db`` lacks what the encrypted keys do not give.
+        _AppCase(_NamedFirstSettings, ["APP_DB__HOST={secret}"], "x", False),
+        _AppCase(_NamedFirstMinSettings, ["APP_DB__X={secret}"], "y", False),
+        _AppCase(_AliasFirstSettings, ["DB__PORT=1", "APP_DB__HOST={secret}"], "x", False),
+        # Excused under ``db``'s ``str`` keys, the error is ``other``'s, under its ``int`` keys.
+        _AppCase(_IntKeysReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", False),
+        # Readers of one type raise the same errors: one union member takes the value.
+        _AppCase(_SharedUnionSettings, ["DB__PASSWORD={secret}"], "pw", True),
+        # ``other`` reads its first choice, set in the file, so not ``db``.
+        _AppCase(
+            _InactiveReaderSettings,
+            ['LEGACY_DB={{"1":"x"}}', "DB__1=x", "DB__+1={secret}"],
+            "y",
+            True,
         ),
+        # The source writes ``other``'s ``DB__*`` value under that first choice too.
+        _AppCase(_InactiveReaderSettings, ["DB__1=x", "DB__+1={secret}"], "y", True),
     ],
-    ids=["required", "min-length", "earlier-reader"],
+    ids=[
+        "required",
+        "min-length",
+        "earlier-reader",
+        "required-missing",
+        "min-length-short",
+        "earlier-reader-missing",
+        "every-reader-judges",
+        "same-union-readers",
+        "inactive-alias-choice",
+        "first-choice-written-from-nested",
+    ],
 )
 def test_error_at_a_key_a_name_shares_with_an_alias_is_the_named_field_s(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase, known_error: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
 ) -> None:
-    """An error at the key ``db`` that both fields read is judged against ``other``'s inputs.
+    """An error at the key ``db`` that both fields read is judged on the value read there.
 
-    The encrypted ``APP_DB__*`` of ``db`` covers it, but validate checks the error against
-    ``other``, which reads the same key by alias (#1143).
+    It was judged against the inputs of ``other``, which reads the key by alias, and the
+    encrypted ``APP_DB__*`` of ``db``, the field whose value the model reads there, did not
+    cover it (#1143). It is excused only when it is whichever field it came from, and is
+    reported under ``db``.
     """
+    _without_env(monkeypatch, "LEGACY_DB")
     result = _app_case_result(monkeypatch, tmp_path, case)
 
-    clean = not (result.missing_required or result.extra_vars)
-    if clean and result.type_errors == {"other": known_error}:
-        pytest.xfail("an error at db is judged against other's inputs, by its alias (#1143)")
     assert result.valid is case.app_loads, result.type_errors
+    if not case.app_loads:
+        assert "db" in result.type_errors, result.type_errors
 
 
 def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
@@ -1797,19 +1893,18 @@ def test_ciphertext_a_later_field_writes_over_does_not_hide_its_error(
 ) -> None:
     """``db`` writes ``{}`` over ``other``'s encrypted ``DB``, so ``other`` gets no ``port``.
 
-    The ciphertext of ``other`` is left out of the check, and validate passed (#1144).
+    The ciphertext of ``other`` is left out of the check, and validate passed (#1144). The
+    error at ``db`` is now judged on the inputs of ``db``, whose value the model reads (#1143).
     """
     case = _AppCase(_AliasFirstSettings, ["DB={secret}", "APP_DB={{}}"], '{"port": 5433}', False)
     result = _app_case_result(monkeypatch, tmp_path, case)
 
-    if result.valid:
-        pytest.xfail("a ciphertext a later field writes over still excuses its errors (#1144)")
     assert result.valid is case.app_loads, result.type_errors
 
 
 def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
     """The helpers find nothing where a path leaves mappings, or names no field."""
-    from envdrift.core.validator import _mapping_at, _model_input_keys
+    from envdrift.core.alias_paths import _mapping_at, _model_input_keys
 
     # A path's first key heads it; a key that names the whole field does not.
     path_field = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
@@ -1818,20 +1913,58 @@ def test_nested_key_helpers_skip_what_they_cannot_read() -> None:
     assert _mapping_at({}, ("missing",), case_sensitive=False) == {}
 
 
+def test_alias_path_helpers_read_keys_as_pydantic_does() -> None:
+    """A path's keys after its first are read as written: an index, or a key in its case.
+
+    pydantic tries a field's alias choices, then its name; a variable's key is a string in
+    the variable's case (#1141).
+    """
+    from envdrift.core.alias_paths import (
+        _choice_paths,
+        _EncryptedKeys,
+        _extra_key_read_by_path,
+        _model_at,
+        _on_path,
+        _path_finds,
+        _variable_keys,
+    )
+
+    info = _ChoiceOrPathDb.model_fields["port"]
+    assert _choice_paths("port", info, {}) == [("p",), ("conn", "port")]
+    assert _choice_paths("port", info, {"populate_by_name": True})[-1] == ("port",)
+    assert _choice_paths("port", info, {"validate_by_alias": False}) == [("port",)]
+    assert _path_finds({"ports": [5]}, ("ports", 0))
+    assert _path_finds({"ports": [5]}, ("ports", -1))
+    assert not _path_finds({"ports": [5]}, ("ports", 1))
+    assert not _path_finds({"ports": {"0": 5}}, ("ports", 0))
+    assert _on_path(("conn",), (), ("conn", "port"), case_sensitive=False)
+    assert not _on_path(("conn", "port", "x"), (), ("conn", "port"), case_sensitive=False)
+    assert not _on_path(("ports", "0"), (), ("ports", 0), case_sensitive=False)
+    assert not _on_path(("conn", "port"), (), ("conn", "Port"), case_sensitive=False)
+    assert _variable_keys(_LaxPortListDb, ("ports", 0), case_sensitive=False) == ("ports", 0)
+    assert _variable_keys(_ConnPathDb, ("CONN", "Port"), case_sensitive=False) == ("conn", "Port")
+    assert _model_at(_ConnPathDb, ("conn",), case_sensitive=False) is None
+    assert _model_at(_StrictOptions, ("OPTIONS",), case_sensitive=False) is _StrictY
+    # Without the nested input it would read, an extra key is left as pydantic reports it.
+    encrypted = [("conn", "port")]
+    keys = _EncryptedKeys((), encrypted, case_sensitive=False)
+    assert not _extra_key_read_by_path(_ConnPathDb, ("conn",), keys, None)
+
+
 # Each line with its decrypted value; the app loads every one of them. The model reads into
 # the key's value by path, so it does not forbid the key.
 _ALIAS_PATH_CASES: list[tuple[type[BaseSettings], str, str]] = [
     (_ConnPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
     (_PortListSettings, "DB__PORTS={secret}", "[5433]"),
     (_ChoiceOrPathSettings, "DB__P={secret}", "5433"),
+    # The path reads the encrypted key, and so uses ``conn`` (#1141).
     (_ConnPathSettings, "DB__CONN__PORT={secret}", "5433"),
+    (_ConnPathSettings, "DB__CONN__HOST=x\nDB__CONN__PORT={secret}", "5433"),
+    (_ConnPathDefaultSettings, "DB__CONN__PORT={secret}", "5433"),
+    # ``port`` is missing by its first choice, ``p``, and read by its path (#1141).
     (_ChoiceOrPathSettings, "DB__CONN={secret}", '{"port": 5433}'),
+    (_ChoiceOrPathSettings, "DB__CONN__PORT={secret}", "5433"),
 ]
-# Lines validate still fails (#1141), each with the error the omitted ciphertext causes.
-_ALIAS_PATH_GAPS: dict[tuple[type[BaseSettings], str], str] = {
-    (_ConnPathSettings, "DB__CONN__PORT={secret}"): "conn: Extra inputs are not permitted",
-    (_ChoiceOrPathSettings, "DB__CONN={secret}"): "p: Field required",
-}
 _ALIAS_PATH_ENV = ("DB", "DB__CONN", "DB__CONN__PORT", "DB__PORTS", "DB__P")
 
 
@@ -1858,16 +1991,945 @@ def test_encrypted_nested_key_an_alias_path_reads_passes(
     """An encrypted key that heads a model's ``AliasPath`` is declared, as the app reads it.
 
     ``DB__CONN=encrypted:...`` failed as ``conn: Extra inputs are not permitted`` under a
-    model that reads ``conn.port``, a file the app loads. A known gap xfails only on its own
-    error, so any other verdict or exception still fails the test.
+    model that reads ``conn.port``, a file the app loads. So did ``DB__CONN__PORT``, which
+    the path reads, and ``DB__CONN`` failed as ``p: Field required``, the first of the
+    field's choices, though the field reads it by its path (#1141).
     """
     _without_env(monkeypatch, *_ALIAS_PATH_ENV)
 
     result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
-    known_gap = _ALIAS_PATH_GAPS.get((settings_cls, line))
-    if known_gap is not None and result.type_errors == {"db": known_gap}:
-        pytest.xfail(f"{known_gap}: the omitted ciphertext causes it (#1141)")
+
     assert result.valid is True, result.type_errors
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "line", "plain"),
+    [
+        # ``host`` is not on the path, which finds nothing, so ``conn`` stays an extra.
+        (_ConnPathDefaultSettings, "DB__CONN__HOST={secret}", "x"),
+        (_ChoiceOrPathSettings, "DB__CONN__OTHER={secret}", "x"),
+        # The field reads ``p``, its first choice, so the path through ``conn`` is unused.
+        (_ChoiceOrPathSettings, "DB__P=abc\nDB__CONN={secret}", '{"port": 5433}'),
+        (_ChoiceOrPathSettings, "DB__P=1\nDB__CONN__PORT={secret}", "5433"),
+        # A path reads ``0`` as an index and ``Port`` as written, which a variable's string
+        # key ``0`` or ``port`` never is; the lax models once passed.
+        (_PortListSettings, "DB__PORTS__0={secret}", "5433"),
+        (_LaxPortListSettings, "DB__PORTS__0={secret}", "5433"),
+        (_LaxCasedPathSettings, "DB__CONN__PORT={secret}", "5433"),
+        # The key gives ``a`` its value, not ``b``, which is missing at ``p`` too.
+        (_TwoReadersSettings, "DB__CONN__PORT={secret}", "5433"),
+    ],
+    ids=[
+        "off-path-default",
+        "off-path-missing",
+        "first-choice-plain-bad",
+        "first-choice-plain-extra",
+        "index-strict",
+        "index-lax",
+        "cased-lax",
+        "two-missing-readers",
+    ],
+)
+def test_encrypted_nested_key_an_alias_path_cannot_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    line: str,
+    plain: str,
+) -> None:
+    """An encrypted key the model's path would not read excuses nothing (#1141)."""
+    _without_env(monkeypatch, *_ALIAS_PATH_ENV)
+
+    assert _app_loads(settings_cls, tmp_path, line.format(secret=plain) + "\n") is False
+    result = _validate(settings_cls, line.format(secret=_dotenvx_ciphertext(8)) + "\n")
+
+    assert result.valid is False, result.type_errors
+    assert "db" in result.type_errors
+
+
+# Fields the settings model itself reads from inside a JSON value, by a multi-part AliasPath.
+class _PathTokenSettings(BaseSettings):
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PathTokenDefaultSettings(BaseSettings):
+    token: str = Field(default="x", validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _NestedPathPortSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(default=1, validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+class _NestedPathTokenSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _TokenThenPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasChoices("TOKEN", AliasPath("PAYLOAD", "token")))
+
+
+class _PathThenTokenSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasChoices(AliasPath("PAYLOAD", "token"), "TOKEN"))
+
+
+class _PathByNameSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", populate_by_name=True
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PathNoDecodingSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", enable_decoding=False
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _PrefixedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", env_prefix="APP_", env_prefix_target="all"
+    )
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _IndexPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(validation_alias=AliasPath("PORTS", 0))
+
+
+class _DeepPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int = Field(validation_alias=AliasPath("PAYLOAD", "db", "port"))
+
+
+class _CasedPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    token: str = Field(validation_alias=AliasPath("PAYLOAD", "Token"))
+
+
+class _NilPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__", extra="ignore", env_parse_none_str="NIL"
+    )
+    token: str = Field(default="d", validation_alias=AliasPath("PAYLOAD", "token"))
+
+
+class _UnionPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    values_: list[int] | str = Field(default="d", validation_alias=AliasPath("PAYLOAD", "vals"))
+
+
+class _DictPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    db: dict[str, int] = Field(validation_alias=AliasPath("PAYLOAD", "db"))
+
+
+class _DictIndexPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    db: dict[str, int] = Field(validation_alias=AliasPath("PORTS", 0))
+
+
+_PATH_ENV = ("PAYLOAD", "PORTS", "TOKEN", "APP_PAYLOAD")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # The app JSON-decodes the variable and fails to start when it is not JSON.
+        _AppCase(_PathTokenSettings, ["PAYLOAD=abc"], "", False),
+        _AppCase(_PathTokenDefaultSettings, ["PAYLOAD=abc"], "", False),
+        _AppCase(_PathTokenSettings, ['PAYLOAD={{"token":"abc"}}'], "", True),
+        # The decoded value is checked, not the JSON text: ``{"port":5}`` is no int.
+        _AppCase(_NestedPathPortSettings, ['PAYLOAD={{"port":5}}'], "", True),
+        _AppCase(_IndexPathSettings, ["PORTS=[5]"], "", True),
+        _AppCase(_DictPathSettings, ['PAYLOAD={{"db":{{"x":1}}}}'], "", True),
+        # Under ``env_nested_delimiter`` the nested variables merge into the decoded value.
+        _AppCase(_NestedPathPortSettings, ["PAYLOAD__PORT=abc"], "", False),
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_NestedPathTokenSettings, ['PAYLOAD={{"x":1}}', "PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD=abc", "PAYLOAD__TOKEN=abc"], "", False),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT=5"], "", True),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT=x"], "", False),
+        _AppCase(_PrefixedPathSettings, ["APP_PAYLOAD__TOKEN=abc"], "", True),
+        # A key read from a variable is a string, which an index or ``Token`` never matches.
+        _AppCase(_IndexPathSettings, ["PORTS__0=5"], "", False),
+        _AppCase(_CasedPathSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        # The source merges them only when it reads the field by the path: by the name the
+        # file sets, else by the last of the field's names.
+        _AppCase(_TokenThenPathSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        _AppCase(_PathThenTokenSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        _AppCase(_PathByNameSettings, ["PAYLOAD__TOKEN=abc"], "", False),
+        # ``enable_decoding=False`` gives the model the JSON text, but still merges.
+        _AppCase(_PathNoDecodingSettings, ['PAYLOAD={{"token":"a"}}'], "", False),
+        _AppCase(_PathNoDecodingSettings, ["PAYLOAD__TOKEN=abc"], "", True),
+        # ``NIL`` is None, which holds no ``token``; a union with ``str`` takes bad JSON raw.
+        _AppCase(_NilPathSettings, ["PAYLOAD=NIL"], "", True),
+        _AppCase(_NilPathSettings, ["PAYLOAD__TOKEN=NIL"], "", False),
+        _AppCase(_UnionPathSettings, ['PAYLOAD={{"vals":[1]}}'], "", True),
+        _AppCase(_UnionPathSettings, ["PAYLOAD=abc"], "", True),
+        # An encrypted nested variable is the value at its key, unless the path cannot read it.
+        _AppCase(_NestedPathTokenSettings, ["PAYLOAD__TOKEN={secret}"], "abc", True),
+        _AppCase(_DeepPathSettings, ["PAYLOAD__DB__PORT={secret}"], "5", True),
+        _AppCase(_IndexPathSettings, ["PORTS__0={secret}"], "5", False),
+        _AppCase(_CasedPathSettings, ["PAYLOAD__TOKEN={secret}"], "abc", False),
+        # A complex field read by a path matches its keys exactly too (#1171 review).
+        _AppCase(_DictIndexPathSettings, ["PORTS__0={secret}"], '{"x": 1}', False),
+    ],
+    ids=[
+        "not-json",
+        "not-json-default",
+        "json",
+        "json-not-int",
+        "json-list-index",
+        "json-dict",
+        "nested-not-int",
+        "nested-required",
+        "nested-merged-into-json",
+        "nested-beside-not-json",
+        "nested-deep",
+        "nested-deep-not-int",
+        "nested-prefixed",
+        "nested-index",
+        "nested-cased",
+        "choice-path-last",
+        "choice-path-first",
+        "path-by-name",
+        "no-decoding-json",
+        "no-decoding-nested",
+        "none-text",
+        "nested-none-text",
+        "union-json",
+        "union-not-json",
+        "encrypted-nested",
+        "encrypted-nested-deep",
+        "encrypted-nested-index",
+        "encrypted-nested-cased",
+        "encrypted-nested-index-complex",
+    ],
+)
+def test_alias_path_value_is_decoded_and_merged_as_the_app_reads_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """A field read from inside a JSON value is fed the value the env source gives (#1133).
+
+    validate passed ``PAYLOAD=abc``, which the app fails to decode, when the field has a
+    default; it judged the JSON text as the field's own value; and it reported a field
+    read from ``PAYLOAD__TOKEN`` missing and left ``PAYLOAD__PORT=abc`` unchecked.
+    """
+    _without_env(monkeypatch, *_PATH_ENV)
+    lines = "\n".join(case.lines) + "\n"
+
+    assert _app_loads(case.settings_cls, tmp_path, lines.format(secret=case.plain)) is (
+        case.app_loads
+    )
+    result = _validate(case.settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is case.app_loads, (result.missing_required, result.type_errors)
+
+
+class _ForbidSocketDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    socket: str
+
+
+# A union member reads ``conn.port`` by a path.
+class _UnionPathMemberSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _ConnPathDb | _ForbidSocketDb
+
+
+class _LocByNameDb(BaseModel):
+    model_config = ConfigDict(loc_by_alias=False)
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _LocByNameSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LocByNameDb
+
+
+# Both fields read ``db``; only ``db`` has a length limit, and ``other`` reads ``int`` keys.
+class _LimitOnNamedReaderSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__", extra="ignore")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(default_factory=dict, alias="db")
+
+
+# ``token``'s variable ``DB`` writes the key ``db`` over the value ``APP_DB`` gives ``db``.
+class _PathWriterSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
+    db: dict[str, int] = Field(default_factory=dict)
+    token: str = Field("none", validation_alias=AliasPath("db", "token"))
+
+
+# ``other`` reads ``PAYLOAD.other`` when the input has it, and only otherwise ``db``.
+class _ResolvedPathChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(min_length=2)
+    other: dict[int, str] = Field(
+        default_factory=dict, validation_alias=AliasChoices(AliasPath("PAYLOAD", "other"), "db")
+    )
+
+
+# ``other`` reads ``db`` when ``LEGACY_DB`` decodes to null, which leaves its key unset.
+class _NullableChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: dict[str, str] = Field(default_factory=dict)
+    other: dict[int, str] = Field(
+        default_factory=dict, min_length=2, validation_alias=AliasChoices("legacy_db", "db")
+    )
+
+
+class _DeepListSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+
+
+_DEEP_JSON = "[" * 5000 + "]" * 5000
+
+
+def _json_parses(text: str) -> bool:
+    """Whether this Python's ``json.loads`` parses ``text``, as the app must to start on it.
+
+    Python 3.11's decoder raises ``RecursionError`` at a depth 3.14's parses.
+    """
+    try:
+        json.loads(text)
+    except RecursionError:
+        return False
+    return True
+
+
+# Shapes validate still judges unlike the app, each filed: the case, and why.
+_FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
+    "union-member-path": (
+        _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
+        "a union member's AliasPath is not judged (see #1182)",
+    ),
+    "loc-by-name": (
+        _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
+        "loc_by_alias=False puts a missing field at its name (see #1183)",
+    ),
+    "reader-cannot-raise": (
+        _AppCase(_LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True),
+        "a reader whose type cannot raise an error judges it (see #1184)",
+    ),
+    "path-writer-over-an-earlier-value": (
+        _AppCase(
+            _PathWriterSettings, ['APP_DB={{"a": "1"}}', "DB={secret}"], '{"token": "t"}', False
+        ),
+        "an encrypted AliasPath variable written over an earlier field's key (see #1195)",
+    ),
+    "resolved-path-choice": (
+        _AppCase(
+            _ResolvedPathChoiceSettings,
+            ['PAYLOAD={{"other": {{"5": "x"}}}}', "DB__1=x", "DB__+1={secret}"],
+            "y",
+            True,
+        ),
+        "a later choice still reads when an earlier AliasPath resolves (see #1196)",
+    ),
+    "first-choice-may-be-null": (
+        _AppCase(
+            _NullableChoiceSettings,
+            ["LEGACY_DB={secret}", "DB__1=x", "DB__+1={secret}"],
+            "null",
+            False,
+        ),
+        "an encrypted first choice that can decrypt to null (see #1197)",
+    ),
+    "deeply-nested-json": (
+        _AppCase(_DeepListSettings, ["DEEP=" + _DEEP_JSON], "", _json_parses(_DEEP_JSON)),
+        "a deeply nested JSON value raises RecursionError in validate (see #1201)",
+    ),
+}
+
+
+def _gap_lines(case: _AppCase, secret: str) -> str:
+    return ("\n".join(case.lines) + "\n").format(secret=secret)
+
+
+@pytest.mark.parametrize("case", [case for case, _ in _FILED_GAPS.values()], ids=list(_FILED_GAPS))
+def test_the_app_s_verdict_on_each_filed_alias_shape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """The app's own verdict on each filed shape, unmarked: a change in it fails here, not as
+    the expected failure of the validate test below (#1171 review)."""
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+
+    assert _app_loads(case.settings_cls, tmp_path, _gap_lines(case, case.plain)) is case.app_loads
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(case, marks=pytest.mark.xfail(strict=False, reason=reason), id=name)
+        for name, (case, reason) in _FILED_GAPS.items()
+    ],
+)
+def test_validate_judges_each_filed_alias_shape_as_the_app_does(
+    monkeypatch: pytest.MonkeyPatch, case: _AppCase
+) -> None:
+    """validate's verdict on each filed shape, which should be the app's (#1171 review)."""
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+
+    result = _validate(case.settings_cls, _gap_lines(case, _dotenvx_ciphertext(8)))
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _SensitivePathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    api_key: str = Field(
+        validation_alias=AliasPath("CONFIG", "value"), json_schema_extra={"sensitive": True}
+    )
+
+
+def test_the_app_reads_a_nested_variable_as_a_sensitive_path_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The app reads ``CONFIG__VALUE`` as the sensitive ``api_key`` (the control for #1180)."""
+    _without_env(monkeypatch, "CONFIG")
+    env_file = tmp_path / ".env"
+    env_file.write_text("CONFIG__VALUE=s3cr3t-one\n", encoding="utf-8")
+
+    assert _SensitivePathSettings(_env_file=env_file).api_key == "s3cr3t-one"
+
+
+_NOT_SENSITIVE_1180 = "a sensitive AliasPath field's nested variable is not sensitive (see #1180)"
+
+
+@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
+def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate counts the plaintext ``CONFIG__VALUE`` as an unencrypted secret."""
+    _without_env(monkeypatch, "CONFIG")
+    schema = SchemaLoader().extract_metadata(_SensitivePathSettings)
+
+    result = Validator().validate(EnvParser().parse_string("CONFIG__VALUE=s3cr3t-one\n"), schema)
+
+    assert "api_key" in result.unencrypted_secrets
+
+
+@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
+def test_diff_masks_a_sensitive_path_field_s_nested_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """diff marks the changed ``CONFIG__VALUE`` sensitive, so it prints it masked."""
+    _without_env(monkeypatch, "CONFIG")
+    schema = SchemaLoader().extract_metadata(_SensitivePathSettings)
+    one = EnvParser().parse_string("CONFIG__VALUE=s3cr3t-one\n")
+
+    diff = DiffEngine().diff(one, EnvParser().parse_string("CONFIG__VALUE=s3cr3t-two\n"), schema)
+
+    assert [d.is_sensitive for d in diff.differences] == [True]
+
+
+def test_only_a_model_says_how_it_reads_a_field_the_file_does_not_set() -> None:
+    """Without the model class, validate cannot tell the field's last name: it merges nothing."""
+    from dataclasses import replace
+
+    from envdrift.core.validator import _reads_unset_field_by_path
+
+    schema = SchemaLoader().extract_metadata(_NestedPathTokenSettings)
+    field_meta = schema.fields["token"]
+
+    assert _reads_unset_field_by_path(field_meta, schema) is True
+    assert _reads_unset_field_by_path(field_meta, replace(schema, model_class=None)) is False
+
+
+def test_alias_path_value_that_is_not_json_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app fails to start on it, so validate fails the file, saying why (#1133).
+
+    The value may be a secret, and ``validate --ci`` prints the message to its logs: it says
+    where the JSON breaks, never what the value holds (#1171 review).
+    """
+    _without_env(monkeypatch, *_PATH_ENV)
+    value = "s3cr3t-" + "not-json"
+
+    result = _validate(_PathTokenDefaultSettings, f"PAYLOAD={value}\n")
+
+    message = " ".join(result.type_errors["token"].split())
+    assert result.valid is False
+    assert "Expected valid JSON in PAYLOAD" in message, message
+    assert "line 1, column 1" in message, message
+    assert "s3cr3t" not in message, message
+
+
+# ``PAYLOAD.a`` is a list for ``items`` and holds ``b`` for ``inner``, so no JSON serves both,
+# and two fields read ``PAYLOAD`` whole as two types, which makes it a shared key.
+class _SharedLaidOutSettings(BaseSettings):
+    items: list[str] = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a")
+    )
+    inner: str = Field(
+        default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "a", "b")
+    )
+    whole: dict[str, Any] = Field(default_factory=dict, validation_alias="PAYLOAD")
+    mapping: dict[str, object] = Field(default_factory=dict, validation_alias="PAYLOAD")
+
+
+def test_an_error_against_a_layout_at_a_shared_key_is_excused_by_no_reader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No decrypted ``PAYLOAD`` loads, so validate fails the file (#1171 review).
+
+    Judged as a shared key's, the list's error on the mapping laid out for ``inner`` was
+    excused, since both fields that read ``PAYLOAD`` whole are left out, and validate passed.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    shapes = ('{"a": {"b": "x"}}', '{"a": ["x"]}', "{}")
+    assert not any(_app_loads_payload(_SharedLaidOutSettings, tmp_path, s) for s in shapes)
+
+    result = _validate(_SharedLaidOutSettings, f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert "no shape validate tried" in " ".join(str(result.type_errors).split())
+
+
+class _CapitalizedStepSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    payload: dict[str, str] = Field(default_factory=dict)
+    token: str = Field(validation_alias=AliasPath("payload", "Token"))
+
+
+class _LowercaseStepSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_nested_delimiter="__")
+    payload: dict[str, str] = Field(default_factory=dict)
+    token: str = Field(validation_alias=AliasPath("payload", "token"))
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "app_loads"),
+    [(_CapitalizedStepSettings, False), (_LowercaseStepSettings, True)],
+    ids=["capitalized-step", "lowercase-step"],
+)
+def test_a_path_step_is_matched_as_written_under_the_key_s_writer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    app_loads: bool,
+) -> None:
+    """``payload`` writes the key that ``token`` reads into, and the encrypted key is ``token``.
+
+    The source lowercases ``APP_PAYLOAD__TOKEN``'s key, so ``Token`` misses it and the app
+    fails. Judged under ``payload``, the writer, ``Token`` was folded to ``token`` and excused
+    (#1171 review). A lowercase step still reads the encrypted key.
+    """
+    _without_env(monkeypatch, "PAYLOAD", "APP_PAYLOAD")
+    lines = "PAYLOAD=null\nAPP_PAYLOAD__TOKEN={secret}\n"
+    assert _app_loads(settings_cls, tmp_path, lines.format(secret="t")) is app_loads
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class _DefaultedChoiceDb(BaseModel):
+    port: str = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    label: str = Field("d", validation_alias=AliasChoices("p", "q"))
+
+
+class _DefaultedChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _DefaultedChoiceDb
+
+
+def test_a_defaulted_field_at_the_same_first_choice_is_not_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only ``port`` is missing at ``p``: ``label`` takes its default (#1171 review).
+
+    Counted as missing there too, ``label`` kept the encrypted ``DB__CONN__PORT`` that ``port``
+    reads from excusing the error, and validate failed a file the app loads.
+    """
+    case = _AppCase(_DefaultedChoiceSettings, ["DB__CONN__PORT={secret}"], "5433", True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is True, result.type_errors
+
+
+class _StrictChoiceOrPathDb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _StrictChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _StrictChoiceOrPathDb
+
+
+# ``conn`` is a mapping field of its own, so the source decodes ``DB__CONN``'s JSON into one.
+class _MappingConnDb(BaseModel):
+    conn: dict[str, str] = Field(default_factory=dict)
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _MappingConnSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _MappingConnDb
+
+
+# Ignores extra keys, so a JSON key ``CONN`` beside the variables' ``conn`` is no error.
+class _LenientChoiceOrPathDb(BaseModel):
+    port: int = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+
+
+class _LenientChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _LenientChoiceOrPathDb
+
+
+class _OuterDb(BaseModel):
+    outer: _LenientChoiceOrPathDb
+
+
+class _OuterChoiceOrPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OuterDb
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _AppCase(
+            _StrictChoiceOrPathSettings, ["DB__CONN=null", "DB__CONN__PORT={secret}"], "5433", False
+        ),
+        _AppCase(_StrictChoiceOrPathSettings, ["DB__CONN__PORT={secret}"], "5433", True),
+        _AppCase(
+            _MappingConnSettings,
+            ['DB__CONN={{"host": "x"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _LenientChoiceOrPathSettings,
+            ['DB={{"CONN": "null"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _LenientChoiceOrPathSettings,
+            ['DB={{"conn": "null"}}', "DB__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ['DB__OUTER={{"conn": "null"}}', "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            False,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ['DB={{"outer": {{"conn": "null"}}}}', "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            [
+                'DB={{"outer": {{"conn": "null"}}}}',
+                'DB__OUTER={{"x": "1"}}',
+                "DB__OUTER__CONN__PORT={secret}",
+            ],
+            "5433",
+            True,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            [
+                'DB={{"outer": {{"conn": "null"}}}}',
+                "DB__OUTER__CONN__PORT={secret}",
+                'DB__OUTER={{"x": "1"}}',
+            ],
+            "5433",
+            False,
+        ),
+        _AppCase(
+            _OuterChoiceOrPathSettings,
+            ["DB__OUTER=not-json", "DB__OUTER__CONN__PORT={secret}"],
+            "5433",
+            False,
+        ),
+    ],
+    ids=[
+        "text-parent-blocks-the-write",
+        "no-parent",
+        "mapping-parent-takes-the-write",
+        "json-key-in-another-case",
+        "json-value-under-the-variables",
+        "json-a-variable-holds-blocks-the-write",
+        "field-json-under-the-variables-below-a-model",
+        "field-json-scalar-under-a-variable-s-mapping",
+        "variable-s-mapping-written-over-the-child",
+        "a-variable-the-source-cannot-decode",
+    ],
+)
+def test_an_encrypted_child_counts_only_where_the_source_writes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """``DB__CONN=null`` leaves ``conn`` the text ``null``, so the source skips ``port``.
+
+    The encrypted ``DB__CONN__PORT`` still excused ``p`` missing and ``conn`` extra, and validate
+    passed a file the app rejects (#1171 review). Where ``conn`` is absent, or a mapping the
+    source writes ``port`` into, it still counts. So it does under ``conn`` in the field's own
+    JSON, in any case: the source merges the variables over it, and keeps a JSON key ``CONN``
+    apart from their ``conn``, while validate folded the one into the other and failed a file
+    the app loads (#1171 review). What the source writes is judged on the variables alone: a
+    variable's mapping at ``outer`` once made the field's own ``outer.conn`` text count as
+    theirs, and a file the app loads failed; a later one still writes over the child.
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _IndexedConn(BaseModel):
+    port: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_port(cls, data: Any) -> Any:
+        return {**data, "port": data["port"]}  # indexes what it gets, as an app's check may
+
+
+class _IndexedConnDb(BaseModel):
+    conn: _IndexedConn
+
+
+class _StrictIndexedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", strict=True)
+    db: _IndexedConnDb
+
+
+def test_a_probe_that_trips_a_check_of_the_model_s_own_does_not_end_validate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Under ``strict=True`` the source coerced the probe for ``DB__CONN`` through ``conn``'s
+    type, whose ``mode="before"`` validator indexed it and raised ``TypeError`` out of
+    validate, so no result came back (#1171 review).
+
+    validate now returns one. The app loads the file, and validate fails it as main does:
+    ``conn``'s own validator reads the encrypted value, which validate cannot give it.
+    """
+    case = _AppCase(_StrictIndexedSettings, ["DB__CONN={secret}"], '{"port": 5433}', True)
+
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert isinstance(result, ValidationResult)
+    assert result.valid is False
+    reason = " ".join(str(result.type_errors.get("db")).split())
+    assert "the model's own validators could not run" in reason, result.type_errors
+
+
+class _UnionPortPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    port: int | float = Field(validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+@pytest.mark.parametrize(
+    ("port", "app_loads"), [("bad", False), ("5", True)], ids=["no-member-takes-it", "int-takes-it"]
+)
+def test_a_union_member_s_tag_is_found_after_the_alias_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: str, app_loads: bool
+) -> None:
+    """pydantic tags the member after the path: ``("PAYLOAD", "port", "int")``.
+
+    The tag was taken from right after the key, which removed ``port`` instead, and the
+    encrypted ``PAYLOAD__INT`` and ``PAYLOAD__FLOAT`` excused the error: validate passed a file
+    the app rejects (#1171 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    lines = (
+        f'PAYLOAD={{{{"port": "{port}"}}}}\nPAYLOAD__INT={{secret}}\nPAYLOAD__FLOAT={{secret}}\n'
+    )
+    assert _app_loads(_UnionPortPathSettings, tmp_path, lines.format(secret="1")) is app_loads
+
+    result = _validate(_UnionPortPathSettings, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class a(BaseModel):  # noqa: N801 - pydantic tags a union member by its class name
+    x: int
+
+
+class b(BaseModel):  # noqa: N801
+    x: int
+
+
+class _OverlappingPathsSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    u: a | b = Field(
+        validation_alias=AliasChoices(
+            AliasPath("PAYLOAD", "port"), AliasPath("PAYLOAD", "port", "a")
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("x", "app_loads"), [("bad", False), ("5", True)], ids=["no-member-takes-x", "a-takes-x"]
+)
+def test_a_union_member_s_tag_follows_the_alias_path_the_model_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, x: str, app_loads: bool
+) -> None:
+    """``u`` reads ``PAYLOAD.port``, its first choice, so its members' tags follow ``port``.
+
+    The longest choice along the error's location, the unread ``AliasPath("PAYLOAD", "port",
+    "a")``, was taken for the one read: ``x`` came out as the tag of member ``a``, and the
+    encrypted ``PAYLOAD__PORT__A`` excused the error, so validate passed a file the app
+    rejects (#1171 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    payload = 'PAYLOAD={"port": {"x": "' + x + '"}}\n'
+    assert (
+        _app_loads(_OverlappingPathsSettings, tmp_path, payload + 'PAYLOAD__PORT__A={"x": 1}\n')
+        is app_loads
+    )
+
+    result = _validate(
+        _OverlappingPathsSettings, payload + f"PAYLOAD__PORT__A={_dotenvx_ciphertext(8)}\n"
+    )
+
+    assert result.valid is app_loads, result.type_errors
+
+
+class _OverlappingPathsWithMetaSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+    u: a | b = Field(
+        validation_alias=AliasChoices(
+            AliasPath("PAYLOAD", "port"), AliasPath("PAYLOAD", "port", "a")
+        )
+    )
+    label: str = Field(default_factory=_raise_error, validation_alias=AliasPath("META", "label"))
+
+
+def test_each_layout_s_union_errors_are_judged_with_its_own_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The layout search for ``META`` judged a candidate before the model's input was known.
+
+    ``_member_at`` then took the longest choice along ``PAYLOAD.port.a.x``, dropped ``x`` as
+    member ``a``'s tag, and the encrypted ``PAYLOAD__PORT__A`` excused the error, so the search
+    took a candidate the final judgment rejects (#1171 review). Each candidate is now judged
+    with the input it was built from, as the final judgment is.
+    """
+    from envdrift.core import validator as validator_module
+
+    verdicts: list[bool] = []
+    loads = validator_module._LayoutTrial.loads
+
+    def recorded(self: Any, outcome: Any) -> bool:
+        verdicts.append(loads(self, outcome))
+        return verdicts[-1]
+
+    monkeypatch.setattr(validator_module._LayoutTrial, "loads", recorded)
+    _without_env(monkeypatch, "PAYLOAD", "META")
+    payload = 'PAYLOAD={"port": {"x": "bad"}}\n'
+    plain = payload + 'PAYLOAD__PORT__A={"x": 1}\nMETA={"label": "l"}\n'
+    assert not _app_loads(_OverlappingPathsWithMetaSettings, tmp_path, plain)
+    secret = _dotenvx_ciphertext(8)
+
+    result = _validate(
+        _OverlappingPathsWithMetaSettings,
+        payload + f"PAYLOAD__PORT__A={secret}\nMETA={secret}\n",
+    )
+
+    assert result.valid is False
+    assert verdicts, "no layout was tried"
+    assert not any(verdicts), verdicts
+
+
+class _SwappedPayloadSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    payload: str = Field(validation_alias="PAYLOAD")
+    port: int = Field(0, validation_alias=AliasPath("PAYLOAD", "port"))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _swap(cls, data: Any) -> Any:
+        return {**data, "PAYLOAD": {"port": "bad"}}
+
+
+def test_an_encrypted_stand_in_in_the_model_s_input_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A stand-in for the encrypted ``PAYLOAD`` sat in the model's input (#1171 review).
+
+    Looking for the alias choice the model read, ``_member_at`` read its type with
+    ``isinstance``, which raised ``_EncryptedValueReadError`` out of validate: the file got no
+    result, and later files were not checked. A stand-in now ends a path that stops at it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert not _app_loads(_SwappedPayloadSettings, tmp_path, 'PAYLOAD={"port": 5}\n')
+
+    result = _validate(_SwappedPayloadSettings, f"PAYLOAD={_dotenvx_ciphertext(8)}\n")
+
+    assert result.valid is False
+    assert result.type_errors, result
+
+
+class _OtherChoiceDb(BaseModel):
+    port: str = Field(validation_alias=AliasChoices("p", AliasPath("conn", "port")))
+    label: str = Field(validation_alias=AliasChoices("p", "q"))
+
+
+class _OtherChoiceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    db: _OtherChoiceDb
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _AppCase(_OtherChoiceSettings, ["DB__Q=7", "DB__CONN__PORT={secret}"], "5433", True),
+        _AppCase(_OtherChoiceSettings, ["DB__CONN__PORT={secret}"], "5433", False),
+    ],
+    ids=["read-by-another-choice", "missing-too"],
+)
+def test_a_field_another_of_whose_choices_is_set_is_not_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _AppCase
+) -> None:
+    """``label`` reads ``DB__Q``, so only ``port`` is missing at ``p`` (#1171 review).
+
+    Counted as missing too, ``label`` kept the encrypted ``DB__CONN__PORT`` that ``port`` reads
+    from excusing the error, and validate failed a file the app loads. Without ``DB__Q`` both
+    are missing, and the file fails.
+    """
+    result = _app_case_result(monkeypatch, tmp_path, case)
+
+    assert result.valid is case.app_loads, result.type_errors
+
+
+class _DeepPathSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+    port: int = Field(0, validation_alias=AliasPath("PAYLOAD", "port"))
+
+
+def test_a_value_nested_too_deeply_to_parse_fails_its_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``json.loads`` raises ``RecursionError`` on it, which ended validate (#1171 review).
+
+    The app fails to start on it; validate now fails the field, naming no value.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    deep = "[" * 200000 + "]" * 200000
+    assert not _app_loads_payload(_DeepPathSettings, tmp_path, deep)
+
+    result = _validate(_DeepPathSettings, f"PAYLOAD={deep}\n")
+
+    message = " ".join(result.type_errors["port"].split())
+    assert result.valid is False
+    assert "Expected valid JSON in PAYLOAD" in message, message
+    assert "[[" not in message, message
 
 
 class _RawFallbackSettings(BaseSettings):
