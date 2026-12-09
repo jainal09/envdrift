@@ -184,20 +184,18 @@ class _EncryptedKeys(NamedTuple):
 
 
 def _missing_field_reads_encrypted(
-    tp: Any,
-    tail: tuple[Any, ...],
-    encrypted: Collection[tuple[str, ...]],
-    case_sensitive: bool,
-    given: Any = None,
+    tp: Any, tail: tuple[Any, ...], encrypted: _EncryptedKeys, given: Any = None
 ) -> bool:
     """Whether each model field that may be missing at ``tail`` reads an ``encrypted`` key.
 
-    ``given`` is the field's nested input, which says what each model there already holds.
+    ``encrypted`` holds the field's encrypted keys from its root. ``given`` is the field's
+    nested input, which says what each model there already holds.
     """
+    case_sensitive = encrypted.case_sensitive
     for depth in range(len(tail)):
         model = _model_at(tp, tail[:depth], case_sensitive)
         parent = tuple(_read_as(str(key), case_sensitive) for key in tail[:depth])
-        keys = _EncryptedKeys(parent, encrypted, case_sensitive)
+        keys = encrypted._replace(parent=parent)
         held = _mapping_at(given, parent, case_sensitive) or {}
         if model is not None and _each_missing_reads(model, tuple(tail[depth:]), keys, held):
             return True

@@ -4483,9 +4483,9 @@ def _read_by_another_choice(
     tp, tail = _field_type(ctx.schema, field_name), tuple(loc[1:])
     if not encrypted or tp is None:
         return False
-    if kind == "missing":
-        return _missing_field_reads_encrypted(tp, tail, encrypted, ctx.case_sensitive, given)
     keys = _EncryptedKeys((), encrypted, ctx.case_sensitive)
+    if kind == "missing":
+        return _missing_field_reads_encrypted(tp, tail, keys, given)
     return _extra_key_read_by_path(tp, tail, keys, given)
 
 
