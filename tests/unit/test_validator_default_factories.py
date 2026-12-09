@@ -8,6 +8,7 @@ the plaintext and never calls the factory, so validate must not run it either.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from envdrift.core.parser import EnvParser
-from envdrift.core.schema import SchemaLoader
+from envdrift.core.schema import SchemaLoader, _top_level_modules
 from envdrift.core.validator import (
     MODEL_ERROR_KEY,
     Validator,
@@ -434,3 +435,77 @@ def test_a_factory_that_imports_beside_the_schema_runs_from_the_service_dir(
     assert (result.type_errors, result.valid) == ({}, True)
     assert str(service.resolve()) not in sys.path
     assert "ed1160_sibling" not in sys.modules
+
+
+_TOKEN_SETTINGS = """\
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+def make_token():
+    from ed1160_sibling import TOKEN
+
+    return TOKEN
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: Literal["made"] = Field(default_factory=make_token)
+"""
+
+
+def _module_from(path: Path, name: str) -> Any:
+    """The module ``name`` loaded from ``path``, as an import from another directory gives it."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("own", "cached", "loads"),
+    [("made", "other", True), ("bad", "made", False)],
+    ids=["the-services-module-makes-a-valid-token", "the-services-module-makes-a-bad-one"],
+)
+def test_a_module_cached_from_elsewhere_does_not_stand_in_for_the_services_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, own: str, cached: str, loads: bool
+) -> None:
+    """The process holds an ``ed1160_sibling`` from another directory when validate runs.
+
+    The app, started from the service directory, imports the service's own. validate's
+    factory got the cached one, as an import looks in ``sys.modules`` first: it failed a file
+    the app loads, and passed one it cannot (#1160 review). The cached module comes back
+    after, whether the build passed or failed.
+    """
+    service, other = tmp_path / "service", tmp_path / "other"
+    service.mkdir()
+    other.mkdir()
+    (service / "ed1160_sibling.py").write_text(f'TOKEN = "{own}"\n', encoding="utf-8")
+    (service / "ed1160_settings.py").write_text(_TOKEN_SETTINGS, encoding="utf-8")
+    (other / "ed1160_sibling.py").write_text(f'TOKEN = "{cached}"\n', encoding="utf-8")
+    elsewhere = _module_from(other / "ed1160_sibling.py", "ed1160_sibling")
+    monkeypatch.setitem(sys.modules, "ed1160_sibling", elsewhere)
+    _without_env(monkeypatch, "ED1160_TOKEN")
+    monkeypatch.chdir(tmp_path)
+    app_env = {k: v for k, v in os.environ.items() if k.upper() != "ED1160_TOKEN"}
+    start = "from ed1160_settings import Settings; Settings()"
+    app = subprocess.run(
+        [sys.executable, "-c", start], cwd=service, env=app_env, capture_output=True, text=True
+    )
+    assert (app.returncode == 0) is loads, app.stderr
+    loader = SchemaLoader()
+    schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert result.valid is loads, result.type_errors
+    assert sys.modules["ed1160_sibling"] is elsewhere
+    assert str(service.resolve()) not in sys.path
+
+
+def test_a_service_dir_that_cannot_be_listed_sets_no_module_aside(tmp_path: Path) -> None:
+    """A service dir gone by the time validate runs names no module to set aside: the build
+    goes on with the modules the process holds."""
+    assert _top_level_modules(tmp_path / "gone") == set()

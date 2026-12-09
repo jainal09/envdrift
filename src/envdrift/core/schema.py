@@ -780,12 +780,18 @@ def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
 
     A ``default_factory`` that imports a module beside the schema when it runs found it
     while the schema loaded, and failed with ``ModuleNotFoundError`` once validate ran it
-    from another directory, for a file the app loads (#1160 review). The modules imported
-    from ``service_dir`` meanwhile are dropped after, as at import (``_isolated_import``).
+    from another directory, for a file the app loads (#1160 review). A module of the same
+    name cached from elsewhere is set aside meanwhile (``_shadowed_modules``): the factory
+    got it, not the service's own, as an import looks in ``sys.modules`` first (#1160
+    review). After, the modules imported from ``service_dir`` are dropped and those set aside
+    come back, as at import (``_isolated_import``), whether or not the build raised.
     """
     if not service_dir:
         yield
         return
+    shadowed = _shadowed_modules(service_dir)
+    for name in shadowed:
+        del sys.modules[name]
     sys.path.insert(0, service_dir)
     before = set(sys.modules)
     try:
@@ -794,9 +800,39 @@ def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
         with contextlib.suppress(ValueError):
             sys.path.remove(service_dir)
         for name in set(sys.modules) - before:
-            module_file = getattr(sys.modules.get(name), "__file__", None) or ""
-            if module_file.startswith(service_dir):
+            if _loaded_from(sys.modules.get(name), service_dir):
                 del sys.modules[name]
+        sys.modules.update(shadowed)
+
+
+def _shadowed_modules(service_dir: str) -> dict[str, Any]:
+    """The cached modules that one of ``service_dir`` would stand in for in the app, by name.
+
+    Those named as a top-level module or package of ``service_dir``, and their submodules,
+    cached from elsewhere. The standard library's are left alone: validate itself uses them.
+    """
+    local = _top_level_modules(Path(service_dir)) - set(sys.stdlib_module_names)
+    return {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.split(".", 1)[0] in local and not _loaded_from(module, service_dir)
+    }
+
+
+def _top_level_modules(directory: Path) -> set[str]:
+    """The names of the modules and packages ``directory`` holds at its top."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return set()
+    modules = {entry.stem for entry in entries if entry.suffix == ".py"}
+    return modules | {entry.name for entry in entries if (entry / "__init__.py").is_file()}
+
+
+def _loaded_from(module: Any, directory: str) -> bool:
+    """Whether ``module`` was loaded from a file under ``directory``."""
+    module_file = getattr(module, "__file__", None)
+    return bool(module_file) and Path(directory) in Path(module_file).resolve().parents
 
 
 @contextlib.contextmanager
