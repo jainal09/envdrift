@@ -7,6 +7,7 @@ write one input key were written in the wrong order.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -47,7 +48,8 @@ def _app_loads(settings_cls: type[BaseSettings], tmp_path: Path, text: str) -> b
     env_file.write_text(text, encoding="utf-8")
     try:
         settings_cls(_env_file=str(env_file))
-    except (ValidationError, SettingsError):
+    # Python 3.11's json.loads raises RecursionError where 3.14's parses: the app fails to start.
+    except (ValidationError, SettingsError, RecursionError):
         return False
     return True
 
@@ -2287,6 +2289,21 @@ class _DeepListSettings(BaseSettings):
     deep: list[Any] = Field(default_factory=list)
 
 
+_DEEP_JSON = "[" * 5000 + "]" * 5000
+
+
+def _json_parses(text: str) -> bool:
+    """Whether this Python's ``json.loads`` parses ``text``, as the app must to start on it.
+
+    Python 3.11's decoder raises ``RecursionError`` at a depth 3.14's parses.
+    """
+    try:
+        json.loads(text)
+    except RecursionError:
+        return False
+    return True
+
+
 # Shapes validate still judges unlike the app, each filed: the case, and why.
 _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
     "union-member-path": (
@@ -2326,7 +2343,7 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
         "an encrypted first choice that can decrypt to null (see #1197)",
     ),
     "deeply-nested-json": (
-        _AppCase(_DeepListSettings, ["DEEP=" + "[" * 5000 + "]" * 5000], "", True),
+        _AppCase(_DeepListSettings, ["DEEP=" + _DEEP_JSON], "", _json_parses(_DEEP_JSON)),
         "a deeply nested JSON value raises RecursionError in validate (see #1201)",
     ),
 }
