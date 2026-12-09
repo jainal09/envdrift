@@ -768,6 +768,12 @@ class SchemaLoadError(Exception):
 _SERVICE_DIRS: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
 
 
+def _remember_service_dir(settings_cls: type, service_dir: Path | str | None) -> None:
+    """Record the ``--service-dir`` ``settings_cls`` was imported from (``_SERVICE_DIRS``)."""
+    if service_dir:
+        _SERVICE_DIRS[settings_cls] = str(Path(service_dir).resolve())
+
+
 @contextlib.contextmanager
 def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
     """``service_dir`` first on ``sys.path`` while validate builds the model, as at import.
@@ -997,8 +1003,7 @@ class SchemaLoader:
         try:
             with _isolated_import(module_path, service_dir) as module:
                 settings_cls = self._resolve_settings_class(module, module_path, class_name)
-            if service_dir:
-                _SERVICE_DIRS[settings_cls] = str(Path(service_dir).resolve())
+            _remember_service_dir(settings_cls, service_dir)
         except SchemaLoadError:
             raise  # already a clean error (missing class / not a BaseSettings)
         except ImportError as e:
