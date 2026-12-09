@@ -797,7 +797,7 @@ def _check_json_value(
     error = _path_value_error(field_meta, env_var, schema)
     if error:
         result.type_errors[field_meta.name] = error
-    else:
+    elif not _is_ciphertext(env_var.value):  # no check of a ciphertext is deferred
         deferred.add(field_meta.name)
 
 
