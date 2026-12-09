@@ -163,6 +163,29 @@ def write_checksums_for(
     return checksums_path.resolve().as_uri()
 
 
+def dotenvx_only_in_a_virtual_environment(venv: Path) -> dict[str, str]:
+    """Put the real dotenvx in ``venv``'s bin; return the variables that find it only there.
+
+    They are ``VIRTUAL_ENV``, set to ``venv``, and a ``PATH`` without any folder that holds
+    a dotenvx. The bin is where envdrift's installer puts dotenvx, and it need not be on
+    PATH: the virtual environment is not activated, or envdrift runs as a uv or pipx tool.
+    """
+    import shutil
+
+    real = shutil.which("dotenvx")
+    assert real is not None, "needs the dotenvx binary"
+    windows = os.name == "nt"
+    binary = venv / ("Scripts" if windows else "bin") / ("dotenvx.exe" if windows else "dotenvx")
+    binary.parent.mkdir(parents=True)
+    try:
+        binary.symlink_to(real)
+    except OSError:  # Windows without the privilege to make a symlink
+        shutil.copy2(real, binary)
+    folders = os.environ.get("PATH", "").split(os.pathsep)
+    kept = [folder for folder in folders if shutil.which("dotenvx", path=folder) is None]
+    return {"VIRTUAL_ENV": str(venv), "PATH": os.pathsep.join(kept)}
+
+
 def native_path(posix: str) -> str:
     """``posix``, a relative path with ``/`` separators, as envdrift prints it here.
 

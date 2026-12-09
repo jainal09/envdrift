@@ -968,3 +968,68 @@ class TestUnsafeFilenameLockoutGuard:
         # dotenvx must never have run (no private-key file).
         assert not combined.exists(), "combined file generated despite the refusal"
         assert not (work_dir / ".env.keys").exists(), "dotenvx was invoked despite the guard"
+
+
+class TestSecretFileInAFolderWhoseNameStartsWithASpace:
+    """#1118: a ``secret_file`` in a `` partial`` folder encrypts, decrypts and stays ignored.
+
+    dotenvx trims the leading whitespace off ``-f`` but not off ``-fk``: push failed with
+    ENOENT, and beside a ``partial`` folder dotenvx encrypted a placeholder file there and
+    left the real one plaintext. A ``.gitignore`` holding ``partial/.env.keys``, as
+    envdrift wrote before #1107, also counted as the entry for `` partial/.env.keys``,
+    so the private key dotenvx wrote there stayed stageable and push failed closed.
+    """
+
+    def test_push_and_pull_partial_handle_the_folder(
+        self,
+        git_repo: Path,
+        integration_pythonpath: str,
+        envdrift_cmd: list[str],
+    ):
+        work_dir = git_repo
+        folder = work_dir / " partial"
+        folder.mkdir()
+        trimmed = work_dir / "partial"  # where dotenvx's trimmed -f path lands
+        trimmed.mkdir()
+        _write_combine_config(
+            work_dir,
+            name="production",
+            clear_file=" partial/.env.production.clear",
+            secret_file=" partial/.env.production.secret",
+            combined_file=" partial/.env.production",
+        )
+        (folder / ".env.production.clear").write_text("APP_NAME=myapp\n", encoding="utf-8")
+        secret = folder / ".env.production.secret"
+        plaintext = "API_KEY=top" + "secret42"
+        secret.write_text(f"{plaintext}\n", encoding="utf-8")
+        (work_dir / ".gitignore").write_text("partial/.env.keys\n", encoding="utf-8")
+
+        def run(*args: str) -> str:
+            result = _run_envdrift(
+                list(args),
+                cwd=work_dir,
+                integration_pythonpath=integration_pythonpath,
+                envdrift_cmd=envdrift_cmd,
+            )
+            out = " ".join(_out(result).split())
+            assert result.returncode == 0, out
+            return out
+
+        run("push")
+
+        text = secret.read_text(encoding="utf-8")
+        assert "API_KEY=encrypted:" in text and plaintext not in text
+        assert list(trimmed.iterdir()) == [], "dotenvx wrote into the trimmed path"
+        assert (folder / ".env.keys").is_file()
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", "--", " partial/.env.keys"],
+            cwd=work_dir,
+            capture_output=True,
+        )
+        assert ignored.returncode == 0, (work_dir / ".gitignore").read_text(encoding="utf-8")
+
+        run("pull-partial")
+
+        text = secret.read_text(encoding="utf-8")
+        assert plaintext in text and "encrypted:" not in text
+        assert list(trimmed.iterdir()) == []

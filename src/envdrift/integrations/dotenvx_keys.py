@@ -28,6 +28,7 @@ into a ``DotenvxError``, is left to the callers.
 
 from __future__ import annotations
 
+import io
 import os
 import re
 from bisect import bisect_left
@@ -694,6 +695,16 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
     public key, so it stays as it is. A public key whose assignment or quoted
     value spans lines is replaced whole on its starting line: its continuation
     lines go with it.
+
+    The rewrite is made only when it keeps every binding python-dotenv, which
+    the app loads the file with, reads in it, so that nothing it loads changes,
+    in any environment and with ``load_dotenv`` or ``dotenv_values`` alike
+    (``_keeps_what_python_dotenv_loads``). Otherwise ``text`` is returned as it
+    is, and the caller refuses the header it still holds. python-dotenv takes no
+    backtick as a quote, so when a header's backtick-quoted value goes on to a
+    second line that reads ``API_KEY=b``, that line is ``API_KEY`` to it, and
+    dropping the line lost it (#1135). A line that holds a name alone hides an
+    earlier value of the name, which dropping it brought back.
     """
     flat = text.replace("\r\n", "\n")
     breaks = _all_line_breaks(flat)
@@ -709,11 +720,145 @@ def rewrite_public_keys(text: str, public_key: str) -> str:
         start_line, end_line, line_text = plan
         replacements[start_line] = line_text + endings[end_line]
         dropped.update(range(start_line + 1, end_line + 1))
-    return "".join(
+    rewritten = "".join(
         replacements[index] if index in replacements else line + endings[index]
         for index, line in enumerate(lines)
         if index not in dropped
     )
+    if not _keeps_what_python_dotenv_loads(text, rewritten):
+        return text
+    return rewritten
+
+
+# A binding python-dotenv reads: where in the text its name starts, the name, and the value.
+_Binding = tuple[int, str, str | None]
+# What python-dotenv reads before a name: whitespace, line breaks included, and an export.
+_BINDING_LEAD_RE = re.compile(r"\s*(?:export[^\S\r\n]+)?")
+
+
+def _bindings(text: str) -> list[_Binding]:
+    """Each binding python-dotenv reads in ``text``, in order: where its name starts in
+    ``text``, the name, and the value as written.
+
+    A name alone on a line has no value (None); python-dotenv reads it as unset. A BOM
+    it reads as part of the name is not where the name starts, as dotenvx reads it.
+    """
+    from dotenv.parser import parse_stream
+
+    found = list(parse_stream(io.StringIO(text)))
+    # Together the bindings hold all the text python-dotenv reads: the text, but a BOM it
+    # drops at the start.
+    at = len(text) - sum(len(binding.original.string) for binding in found)
+    bindings: list[_Binding] = []
+    for binding in found:
+        read, name = binding.original.string, binding.key
+        if name is not None:
+            lead = _BINDING_LEAD_RE.match(read)
+            start = (lead.end() if lead else 0) + len(name) - len(name.lstrip("\ufeff"))
+            bindings.append((at + start, name, binding.value))
+        at += len(read)
+    return bindings
+
+
+def _header_names(text: str) -> dict[int, str]:
+    """The name of each header ``rewrite_public_keys`` rewrites in ``text``, by where it starts.
+
+    The places are in ``text`` itself, though dotenvx reads its ``\\r\\n`` line ends as ``\\n``.
+    """
+    flat = text.replace("\r\n", "\n")
+    breaks = _all_line_breaks(flat)
+    joined = [found.start() - index for index, found in enumerate(re.finditer("\r\n", text))]
+    return {
+        match.start(1) + bisect_left(joined, match.start(1)): match.group(1)
+        for match in _LINE_RE.finditer(flat)
+        if _rewrite_public_key_match(flat, breaks, match, "") is not None  # whatever the key
+    }
+
+
+def _keeps_what_python_dotenv_loads(text: str, rewritten: str) -> bool:
+    """Whether python-dotenv loads the same from ``rewritten`` as from ``text``, but the
+    headers' values.
+
+    That holds in every environment, with ``load_dotenv`` and ``dotenv_values`` alike, when
+    both texts hold the same bindings, in the same order and with the same values as
+    written, each header's own binding aside, and no ``${...}`` expansion reads a header,
+    whose value changes, by any name python-dotenv reads it under (``_names_at``). A
+    header's own binding is the one python-dotenv reads where dotenvx reads the header: any
+    other binding of its name is compared, such as a line of a backtick-quoted header
+    value, which python-dotenv reads as an assignment of its own.
+    Comparing what each text loads under one environment missed what depends on it: with
+    ``B`` set in the environment, ``load_dotenv`` expands ``A=${B}`` to it, and a dropped
+    ``A`` line that hid that value from ``C=${A}`` changed ``C``. A name alone on a line may
+    be left out of both: when no other line binds it and no expansion reads it, it changes
+    nothing python-dotenv loads.
+    """
+    before, after = _bindings(text), _bindings(rewritten)
+    headers, rewritten_headers = _header_names(text), _header_names(rewritten)
+    read = _expanded_names([*before, *after])
+    if read & {
+        *headers.values(),
+        *_names_at(before, headers),
+        *_names_at(after, rewritten_headers),
+    }:
+        return False
+    unused = _unused_bare_names(before, read)
+    return _compared(before, headers, unused) == _compared(after, rewritten_headers, unused)
+
+
+def _names_at(bindings: list[_Binding], headers: dict[int, str]) -> set[str]:
+    """The names of ``bindings`` where ``headers`` are, as python-dotenv reads them.
+
+    It reads a BOM before a name as part of the name, in a ``${...}`` of it too, so such a
+    name is not dotenvx's: an expansion that reads it reads the header all the same.
+    """
+    return {name for at, name, _ in bindings if at in headers}
+
+
+def _expanded_names(bindings: list[_Binding]) -> set[str]:
+    """The names a ``${...}`` expansion in a value of ``bindings`` reads."""
+    from dotenv.variables import Variable, parse_variables
+
+    return {
+        atom.name
+        for _, _, value in bindings
+        if value is not None
+        for atom in parse_variables(value)
+        if isinstance(atom, Variable)
+    }
+
+
+def _unused_bare_names(bindings: list[_Binding], read: set[str]) -> set[str]:
+    """The names alone on a line of ``bindings`` that no other line binds and none ``read``.
+
+    python-dotenv reads such a name as unset, but nothing loads or expands it, so dropping
+    its line changes nothing in any environment.
+    """
+    from collections import Counter
+
+    bound = Counter(name for _, name, _ in bindings)
+    return {
+        name
+        for _, name, value in bindings
+        if value is None and bound[name] == 1 and name not in read
+    }
+
+
+def _compared(
+    bindings: list[_Binding], headers: dict[int, str], unused: set[str]
+) -> list[tuple[str, str | None, bool]]:
+    """``bindings`` to compare: each header's own one marked, without the value it changes,
+    and the ``unused`` names alone on a line left out.
+
+    A header's own binding is the one where ``headers`` has a header of its name. It may
+    have no value: python-dotenv reads the name alone on a line of a split header.
+    """
+    compared: list[tuple[str, str | None, bool]] = []
+    for at, name, value in bindings:
+        if headers.get(at) == name.lstrip("\ufeff"):
+            compared.append((name, None, True))
+        elif value is not None or name not in unused:
+            compared.append((name, value, False))
+    return compared
 
 
 @dataclass(frozen=True)

@@ -55,6 +55,16 @@ from envdrift.integrations.dotenvx_keys import (
     private_key_candidates,
     value_continuation_lines,
 )
+from envdrift.integrations.dotenvx_paths import (
+    _dash_safe_path,
+    _decrypt_copy_name,
+    _decrypt_keys_arg,
+    _dotenvx_path,
+    _sibling_env_keys_file,
+)
+from envdrift.integrations.dotenvx_paths import (
+    refuse_a_decrypt_dotenvx_cannot_open as refuse_a_decrypt_dotenvx_cannot_open,
+)
 from envdrift.utils.text import strip_ansi
 
 
@@ -203,45 +213,6 @@ def is_dotenvx_safe_filename(name: str) -> bool:
     cannot drift.
     """
     return bool(_DOTENVX_SAFE_FILENAME_RE.fullmatch(name))
-
-
-def _dash_safe_path(path: Path | str) -> str:
-    """Return ``path`` as an argv string dotenvx cannot misparse as CLI flags.
-
-    dotenvx's commander-based CLI treats a leading-dash argv value as bundled
-    options: ``encrypt -f -dash.env`` eats ``-dash.env`` as flags, leaves the
-    real file untouched, fabricates a different file (``-ash.env``) full of
-    placeholder secrets, and appends a junk ``DOTENV_PRIVATE_KEY_-ASH...`` entry
-    to ``.env.keys`` (#474). Prefixing a dash-leading relative path with the
-    current directory makes it unambiguous; the key slug dotenvx derives from
-    the basename is unchanged, so encrypt/decrypt round-trip normally.
-
-    The ``./`` prefix is built literally (not via ``Path``): path arithmetic
-    normalizes ``./-dash.env`` back to ``-dash.env``, which would silently
-    defeat the protection.
-    """
-    text = str(path)
-    if text.startswith("-"):
-        return f".{os.sep}{text}"
-    return text
-
-
-def _sibling_env_keys_file(env_file: Path, env_keys_file: Path | str | None) -> Path | str:
-    """Return the ``.env.keys`` path to hand dotenvx as ``-fk``.
-
-    dotenvx **v2** writes and reads ``.env.keys`` in the *process working
-    directory* when ``-fk`` is omitted; **v1** kept it next to the target file.
-    envdrift's model — and every caller here — expects one key store per folder,
-    living beside the env file (``env_file.parent/.env.keys``): the sync engine,
-    :func:`normalize_dotenvx_metadata` and ``EnvKeysFile`` all read it there. So
-    when the caller does not pin a keys file, default it to that sibling path,
-    preserving v1's layout under v2 — a file in a subfolder keeps its private key
-    beside it (and stays decryptable) instead of scattering it into cwd, where a
-    later decrypt could not find it.
-    """
-    if env_keys_file is None:
-        return env_file.parent / ".env.keys"
-    return env_keys_file
 
 
 # The status line dotenvx ends a run with: "◇ decrypted <file> (...) via .env.keys"
@@ -638,11 +609,16 @@ def get_platform_info() -> tuple[str, str]:
     return system, machine
 
 
-def get_venv_bin_dir() -> Path:
+def get_venv_bin_dir(create: bool = True) -> Path:
     """
     Determine the filesystem path to the current virtual environment's executable directory.
 
     Searches these locations in order: the VIRTUAL_ENV environment variable, candidate venv directories found on sys.path (including uv tool and pipx installs), a .venv directory in the current working directory, and finally falls back to user bin directories (~/.local/bin on Linux/macOS or %APPDATA%\\Python\\Scripts on Windows). Returns the venv's "bin" subdirectory on POSIX systems or "Scripts" on Windows.
+
+    Parameters:
+        create (bool): Create the user bin directory when it is the one found. A lookup
+            passes False, so it creates nothing in the user's home and cannot fail on a
+            home it cannot write (#1100).
 
     Returns:
         Path: Path to the virtual environment's bin directory (or Scripts on Windows).
@@ -708,14 +684,10 @@ def get_venv_bin_dir() -> Path:
         # Windows user scripts: %APPDATA%\Python\Scripts
         appdata = os.environ.get("APPDATA")
         if appdata:
-            user_scripts = Path(appdata) / "Python" / "Scripts"
-            user_scripts.mkdir(parents=True, exist_ok=True)
-            return user_scripts
+            return _user_bin_dir(Path(appdata) / "Python" / "Scripts", create)
     else:
         # Linux/macOS: ~/.local/bin (standard user bin directory)
-        user_bin = Path.home() / ".local" / "bin"
-        user_bin.mkdir(parents=True, exist_ok=True)
-        return user_bin
+        return _user_bin_dir(Path.home() / ".local" / "bin", create)
 
     # Only reachable on Windows when APPDATA is not set
     raise RuntimeError(
@@ -725,14 +697,24 @@ def get_venv_bin_dir() -> Path:
     )
 
 
+def _user_bin_dir(path: Path, create: bool) -> Path:
+    """``path``, the user bin directory, created first only when ``create`` asks for it."""
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def get_dotenvx_path() -> Path:
     """
     Return the expected filesystem path of the dotenvx executable within the project's virtual environment.
 
+    It only looks, so it creates no folder: the install creates the one it writes to
+    (``atomic_install``).
+
     Returns:
         Path to the dotenvx binary inside the virtual environment's bin (or Scripts on Windows).
     """
-    bin_dir = get_venv_bin_dir()
+    bin_dir = get_venv_bin_dir(create=False)
     binary_name = "dotenvx.exe" if platform.system() == "Windows" else "dotenvx"
     return bin_dir / binary_name
 
@@ -1562,15 +1544,16 @@ class DotenvxWrapper:
         # subfolder file's private key away from it (#566).
         keys_file = Path(_sibling_env_keys_file(env_file, env_keys_file))
 
+        # Paths dotenvx opens as these very files: a leading dash is ./-prefixed, or
+        # its commander CLI misparses it as flags and fabricates a different file
+        # (#474), and a path it would read as another file is refused (#1102).
+        args = ["encrypt", "-f", _dotenvx_path(env_file, cwd)]
+        args.extend(["-fk", _dotenvx_path(keys_file, cwd)])
+
         # Snapshot both files before anything changes, so every refusal or
         # failure below restores the exact original bytes (CRLF included).
         snapshot = _EncryptSnapshot.take(env_file, keys_file)
         plan = self._plan_encryption(env_file, keys_file, snapshot, environment, cwd, held_key)
-
-        # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
-        # misparses them as flags and fabricates a different file (#474).
-        args = ["encrypt", "-f", _dash_safe_path(env_file)]
-        args.extend(["-fk", _dash_safe_path(keys_file)])
 
         try:
             self._stage(env_file, plan.env_text.encode("utf-8"), snapshot)
@@ -1776,14 +1759,16 @@ class DotenvxWrapper:
         lines = [f'{name}="{key}"' for name, key in _public_key_assignments(text)]
         lines += [f"{stand_in}{index}='{value.ciphertext}'" for index, value in enumerate(values)]
         lines.append(f"# {stand_in}END")
+        # Paths dotenvx opens as these very files: a leading dash is ./-prefixed, or its
+        # commander CLI misparses it as flags (#474), and a path it would read as another
+        # file is refused (#1102).
+        keys_arg = _decrypt_keys_arg(env_file, keys_file, cwd)
         try:
             with tempfile.TemporaryDirectory(prefix="envdrift-decrypt-") as folder:
-                copy = Path(folder) / env_file.name
+                copy = Path(folder) / _decrypt_copy_name(env_file)
                 # Bytes, so that Windows does not write the line breaks as \r\n (#946).
                 copy.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-                # Leading-dash paths must be ./-prefixed or dotenvx's commander CLI
-                # misparses them as flags (#474).
-                args = ["decrypt", "-f", _dash_safe_path(copy), "-fk", _dash_safe_path(keys_file)]
+                args = ["decrypt", "-f", _dotenvx_path(copy, cwd), "-fk", keys_arg]
                 result = self._run_raw([*args, "--stdout"], env=env, cwd=cwd)
         except OSError as exc:  # the copy could not be made, run or removed
             raise DotenvxError(f"Cannot decrypt {env_file}: {exc}. Nothing was changed.") from None

@@ -108,6 +108,27 @@ byte is printed as its escape, `caf\udce9/.env`, and the command still reports i
 result and exit code; the C and C.UTF-8 locales write the byte back as it is. A suggested
 command that names such a path shows the escape too, so type that name yourself.
 
+dotenvx cannot open such a file at all: it reads its arguments and its working directory
+as UTF-8, so the byte becomes another character and dotenvx opens a path that does not
+exist, from inside the folder too. The commands that encrypt or decrypt a file with dotenvx
+(`encrypt`, `decrypt`, `lock`, `pull`, `pull-partial`, `push`, `vault-pull`, `vault-push`)
+refuse such a path before dotenvx runs and say so (`holds a byte that is not UTF-8`, naming
+the path that holds it): the encrypt or decrypt they refuse leaves its file as it was. An
+encrypt hands dotenvx the file and its `.env.keys`, so either path is checked, the folders
+included. A decrypt hands it the keys file and a copy of the file in the temp folder, so it
+checks the keys file, the file's own name and the temp folder (`TMPDIR`); it hands dotenvx
+no path for a file with no encrypted value, which is left as it is, as anywhere else.
+`pull` and `lock --sync-keys` sync the keys first, so they can write a missing `.env.keys`
+(step 1 reports each key it created) before they refuse the decrypt or the encrypt.
+`vault-pull` refuses before it writes the key it fetched, so a refused `vault-pull` leaves
+no new key on disk, and it pulls the key for a file with nothing to decrypt.
+`sync --check-decryption` writes the keys, then checks a copy of each file in the temp
+folder: a folder that holds such a byte does not stop it, but a file name or a temp folder
+that holds one fails the check with a bare `Decryption: FAILED`, the cause only in the
+debug log (#1192). A mapping can find a file by its name in the folder (`svc-production.env`,
+say), so the name can hold such a byte. Give the folder or file a UTF-8 name, or point
+`TMPDIR` at a folder whose path is UTF-8.
+
 ## Quick Examples
 
 ```bash

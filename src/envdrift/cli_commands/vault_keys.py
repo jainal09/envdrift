@@ -3,11 +3,13 @@
 Each refuses rather than guesses. vault-push does not publish one of two
 different values under a key name, or a key the env file is not encrypted
 with (#938, #943). vault-pull does not replace a different local key unless
-``--force`` asks it to, and then only after a backup (#939).
+``--force`` asks it to, and then only after a backup (#939), and writes no key
+for a file whose decrypt would refuse its path (#1102).
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Never
 
@@ -138,6 +140,62 @@ def _backup_pull_keys(env_keys_path: Path) -> Path:
         raise typer.Exit(code=1) from None
 
 
+def _refuse_a_decrypt_dotenvx_cannot_open(request: VaultPullRequest, env_keys_path: Path) -> None:
+    """Stop before the key is written when the decrypt after it would refuse the file's path.
+
+    dotenvx reads a path as UTF-8, so a decrypt refuses a file whose path holds a byte that
+    is not UTF-8, before dotenvx runs (#1102). Refused only after the key was written, the
+    pull left the secret on disk. The wrapper asks what the decrypt asks, of the paths the
+    decrypt gets, so only what it refuses is refused: a file it hands dotenvx no ciphertext
+    of pulls as before.
+    """
+    from envdrift.integrations.dotenvx import DotenvxError, refuse_a_decrypt_dotenvx_cannot_open
+
+    target = _pull_decrypt_target(request)
+    try:
+        if target is not None:  # the paths the decrypt gets
+            refuse_a_decrypt_dotenvx_cannot_open(_real(target), _real(env_keys_path))
+    except DotenvxError as e:
+        _refuse_a_dotenvx_pull(request, f"Failed to decrypt {target}: {e} The key was not written.")
+
+
+def _pull_decrypt_target(request: VaultPullRequest) -> Path | None:
+    """The file vault-pull decrypts after it writes the key, or None for none.
+
+    ``--no-decrypt`` decrypts none, and an invalid ``--env-file`` is reported where it was
+    before, after the key is written.
+    """
+    from envdrift.env_files import resolve_custom_env_file
+
+    if request.no_decrypt:
+        return None
+    if request.env_file is None:
+        return request.folder / f".env.{request.environment}"
+    try:
+        return resolve_custom_env_file(request.folder, request.env_file)
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _real(path: Path) -> Path:
+    """``path.resolve()``, as the decrypt resolves it, but for the ``RuntimeError`` Python
+    before 3.13 raises at a symlink loop: the pull finds no file to decrypt there, as before.
+    """
+    return Path(os.path.realpath(path))
+
+
+def _refuse_a_dotenvx_pull(request: VaultPullRequest, message: str) -> None:
+    """Stop with ``message`` when the pull decrypts with dotenvx: sops opens any path."""
+    from envdrift.encryption import EncryptionProvider
+
+    from .vault_helpers import _load_encryption_backend
+
+    _, provider, _ = _load_encryption_backend(request.connection.config)
+    if provider == EncryptionProvider.DOTENVX:
+        print_error(message)
+        raise typer.Exit(code=1)
+
+
 def write_pull_key(request: VaultPullRequest, key_name: str, key_value: str) -> Path | None:
     """Install fetched key material without destroying a different local key.
 
@@ -145,11 +203,13 @@ def write_pull_key(request: VaultPullRequest, key_name: str, key_value: str) -> 
     the vault's key, because ``write_key`` rewrites all of them: a matching
     first line must not hide a second, different key (#939). A different key
     is replaced only with ``--force``, after a backup. Returns ``None`` when
-    the key was already there (nothing written).
+    the key was already there (nothing written). Nothing is written either when
+    the decrypt that follows would refuse the file's path (#1102).
     """
     from envdrift.sync.operations import EnvKeysFile
 
     env_keys_path = request.folder / ".env.keys"
+    _refuse_a_decrypt_dotenvx_cannot_open(request, env_keys_path)
     keys = EnvKeysFile(env_keys_path)
     held = _held_pull_values(env_keys_path, key_name)
     if set(held) == {key_value}:

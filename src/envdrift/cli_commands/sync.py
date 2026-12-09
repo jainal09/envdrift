@@ -362,6 +362,7 @@ def sync(
     """
 
     from envdrift.cli_commands.sync_run_helpers import SyncRequest, SyncRuntime, execute_sync
+    from envdrift.integrations.dotenvx import DotenvxWrapper
 
     execute_sync(
         SyncRequest(
@@ -381,7 +382,10 @@ def sync(
         ),
         SyncRuntime(
             load_sync=load_sync_config_and_client,
-            find_binary=shutil.which,
+            # Where the check runs dotenvx from: envdrift's virtual environment, where
+            # envdrift installs it, then PATH. PATH alone refused a key the check could
+            # test (#1100).
+            dotenvx_installed=DotenvxWrapper().is_installed,
         ),
     )
 
