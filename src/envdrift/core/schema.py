@@ -6,7 +6,7 @@ import contextlib
 import importlib
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -43,6 +43,8 @@ class _EnvBindingConfig:
     # the ``<name><delimiter>`` prefixes of the names complex fields read nested inputs at.
     all_primary_bindings: frozenset[str] = frozenset()
     claimed_prefixes: tuple[str, ...] = ()
+    # Mirrors SettingsConfigDict(validate_default=...), which ``BaseSettings`` turns on.
+    validate_default: bool = False
 
 
 def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
@@ -286,6 +288,11 @@ class FieldMetadata:
     # its unconsumed-extras fallback (e.g. ``env_prefix``-stripped names under
     # ``env_prefix_target="alias"`` when ``extra != "forbid"``).
     dotenv_fallback_bindings: tuple[tuple[str, str], ...] = ()
+    # The ``default_factory`` that makes the field's default when the model is built.
+    # ``default`` is None then: pydantic holds ``PydanticUndefined`` there, which ``-v``
+    # and the ``--fix`` template showed as the default (#1099). Last, so the fields
+    # before it keep their positions.
+    default_factory: Callable[..., Any] | None = None
 
     @property
     def is_optional(self) -> bool:
@@ -330,6 +337,28 @@ def _field_needs_validation(
     return annotation not in _PLAIN_SCALARS
 
 
+def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_default: bool) -> bool:
+    """Whether the app runs model code on the field's default that only a model build runs.
+
+    A ``default_factory`` runs when the file leaves its field unset, whatever
+    ``validate_default`` says, so a factory always asks for the build. Under
+    ``validate_default`` (on in ``BaseSettings``) what the factory makes, or a plain default,
+    is validated too, which the build leaves to pydantic, as the app does. Without a build, a
+    factory that raised, read an unset variable or made a value its type rejects, and a
+    default its type rejects (``url: str = None``), passed a file the app cannot load (#1098
+    review). A default of exactly its field's plain type passes that unchanged. The build is
+    the only place envdrift calls a factory.
+    """
+    if field_info.default_factory is not None:
+        return True
+    if field_info.is_required():
+        return False
+    validates = field_info.validate_default
+    if validates is None:
+        validates = validate_default
+    return validates and type(field_info.default) is not annotation
+
+
 def _extract_field_metadata(
     field_name: str,
     field_info: FieldInfo,
@@ -348,16 +377,18 @@ def _extract_field_metadata(
     type_metadata = _field_type_metadata(field_info)
     has_constraints = _field_needs_validation(
         annotation, type_metadata, nested_names, fallback_bindings
-    )
+    ) or _default_needs_build(field_info, annotation, binding_cfg.validate_default)
+    default_factory = field_info.default_factory
     return (
         FieldMetadata(
             name=field_name,
             required=is_required,
             sensitive=_is_field_sensitive(field_info),
-            default=None if is_required else field_info.default,
+            default=None if is_required or default_factory is not None else field_info.default,
             description=field_info.description,
             field_type=annotation or type(None),
             annotation=_annotation_display_name(annotation),
+            default_factory=default_factory,
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
@@ -533,6 +564,16 @@ class SchemaMetadata:
     env_nested_max_split: int | None = None
     env_parse_none_str: str | None = None
     enable_decoding: bool = True
+    # Mirrors SettingsConfigDict(env_prefix=...) when it is a string. Each field's binding
+    # names already carry it; with one set, the dotenv source also skips a .env name that
+    # is a field's name, so that name is no extra variable (#1134). Last, so the fields
+    # before it keep their positions.
+    env_prefix: str = ""
+    # The ``--service-dir`` the class was imported from (``SchemaLoader.load``), which a
+    # ``default_factory`` may import from when the model is built (``service_dir_on_path``),
+    # and the modules of that dir the import ran, as it left them, by name.
+    service_dir: str | None = None
+    service_modules: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -607,6 +648,42 @@ class SchemaMetadata:
         root = getattr(self.model_class, "__pydantic_core_schema__", None)
         return _schema_has(root, _runs_a_user_check, _definitions_by_ref(root))
 
+    def own_checks_read(self, field_name: str, supplied: Collection[str] = ()) -> bool:
+        """Whether a check of the model's own can read ``field_name``'s value.
+
+        Any can when the model has checks of its own (``has_own_checks``), and a
+        ``default_factory`` that takes the validated data can read the fields declared before
+        its own, unless the file supplies its field (``fields_read_by_data_factories``).
+        """
+        return field_name in self.fields_read_by_data_factories(supplied) or self.has_own_checks
+
+    @property
+    def read_by_data_factories(self) -> frozenset[str]:
+        """The fields a ``default_factory`` that takes the validated data can read, whatever
+        the file supplies (``fields_read_by_data_factories``)."""
+        return self.fields_read_by_data_factories()
+
+    def fields_read_by_data_factories(self, supplied: Collection[str] = ()) -> frozenset[str]:
+        """The fields a ``default_factory`` that takes the validated data can read.
+
+        pydantic gives such a factory the fields validated before its own, so the fields
+        declared before the last one. An encrypted value among them needs a stand-in, as for a
+        field validator that reads ``info.data``. Left out, an encrypted ``tokens: list[str]``
+        failed on its ciphertext, pydantic then refused to call ``label``'s
+        ``default_factory=lambda data: "ok"``, and validate failed a file the app loads (#1160
+        review). A field declared after the last one needs none (#1190). Nor does a field
+        only a factory reads whose own field the file supplies (``supplied``): the app never
+        calls that factory, and validate failed a file with ``LABEL=5`` for a stand-in no
+        one reads (#1160 review). pydantic before 2.10 calls a factory with no data.
+        """
+        fields = getattr(self.model_class, "model_fields", None) or {}
+        takes = [
+            index
+            for index, (name, info) in enumerate(fields.items())
+            if getattr(info, "default_factory_takes_validated_data", False) and name not in supplied
+        ]
+        return frozenset(list(fields)[: takes[-1]]) if takes else frozenset()
+
     @property
     def has_field_checks(self) -> bool:
         """Whether a field has a validator of the model's own (``field_validator``, ``Annotated``).
@@ -639,12 +716,13 @@ class SchemaMetadata:
         )
 
     def none_from_validators(self, field_name: str) -> bool:
-        """Whether a validator of ``field_name``'s own can make its value None.
+        """Whether ``field_name`` has a validator of its own, which can make its value None.
 
         One can return None for a value that turns a feature off (``"disabled"``), and
-        validate cannot tell that from a ciphertext. pydantic's own validators
-        (``SecretStr``'s) return no None for text. True when the field's schema cannot be
-        read.
+        validate cannot tell that from a ciphertext, nor which validators can: any user
+        function in the field's schema counts, an identity one too. pydantic's own
+        validators (``SecretStr``'s) return no None for text. True when the field's schema
+        cannot be read.
         """
         entry = self._field_core_schema(field_name)
         defs = _definitions_by_ref(getattr(self.model_class, "__pydantic_core_schema__", None))
@@ -685,6 +763,106 @@ class SchemaLoadError(Exception):
     """Error loading schema."""
 
     pass
+
+
+# Where ``SchemaLoader.load`` keeps, on the class it imported, the ``--service-dir`` it came
+# from and the modules of it the import ran, as they stood (``_service_context``). On the class
+# itself, so they live as long as it does and no longer: held by a registry, the modules,
+# which hold the class, kept every class loaded alive; held weakly, a registry module that the
+# schema reached only through ``from ... import`` died before validate ran, and a factory that
+# imported it anew found the schema's registration gone (#1160 review). The class and its
+# modules form a cycle the collector frees together.
+_SERVICE_CONTEXT = "__envdrift_service_context__"
+
+
+def _remember_service_dir(
+    settings_cls: type, service_dir: Path | str | None, modules: dict[str, Any]
+) -> None:
+    """Keep, on ``settings_cls``, the ``--service-dir`` it was imported from and the modules of
+    it the import ran (``_SERVICE_CONTEXT``)."""
+    if service_dir:
+        setattr(settings_cls, _SERVICE_CONTEXT, (str(Path(service_dir).resolve()), modules))
+
+
+def _service_context(settings_cls: type) -> tuple[str | None, dict[str, Any]]:
+    """The ``--service-dir`` ``settings_cls`` was imported from, and the modules of it the
+    import ran: its own, not a parent class's."""
+    return vars(settings_cls).get(_SERVICE_CONTEXT, (None, {}))
+
+
+@contextlib.contextmanager
+def service_dir_on_path(
+    service_dir: str | None, modules: Mapping[str, Any] | None = None
+) -> Generator[None, None, None]:
+    """``service_dir`` first on ``sys.path`` while validate builds the model, as at import.
+
+    A ``default_factory`` that imports a module beside the schema when it runs found it
+    while the schema loaded, and failed with ``ModuleNotFoundError`` once validate ran it
+    from another directory, for a file the app loads (#1160 review). A module of the same
+    name cached from elsewhere is set aside meanwhile (``_shadowed_modules``): the factory
+    got it, not the service's own, as an import looks in ``sys.modules`` first (#1160
+    review). The modules of ``service_dir`` that importing the schema ran (``modules``) are
+    put back meanwhile, as the import left them: imported anew, a registry the schema filled
+    in at import came back empty, and a factory that read it raised ``KeyError`` (#1160
+    review). Any module of the caller's that one of ``modules`` stands in for is set aside
+    too, one of ``service_dir`` included: the caller's own instance of the schema module was
+    left replaced (#1160 review). After, the modules of ``service_dir`` are dropped and those
+    set aside come back, as at import (``_isolated_import``), whether or not the build raised.
+    """
+    if not service_dir:
+        yield
+        return
+    installed = modules or {}
+    shadowed = _shadowed_modules(service_dir) | _overwritten(installed)
+    for name in shadowed:
+        del sys.modules[name]
+    sys.path.insert(0, service_dir)
+    before = set(sys.modules)
+    sys.modules.update(installed)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            sys.path.remove(service_dir)
+        for name in set(sys.modules) - before:
+            if _loaded_from(sys.modules.get(name), service_dir):
+                del sys.modules[name]
+        sys.modules.update(shadowed)
+
+
+def _overwritten(installed: Mapping[str, Any]) -> dict[str, Any]:
+    """The cached modules that ``installed`` would replace, by name."""
+    return {name: sys.modules[name] for name in installed if name in sys.modules}
+
+
+def _shadowed_modules(service_dir: str) -> dict[str, Any]:
+    """The cached modules that one of ``service_dir`` would stand in for in the app, by name.
+
+    Those named as a top-level module or package of ``service_dir``, and their submodules,
+    cached from elsewhere. The standard library's are left alone: validate itself uses them.
+    """
+    local = _top_level_modules(Path(service_dir)) - set(sys.stdlib_module_names)
+    return {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.split(".", 1)[0] in local and not _loaded_from(module, service_dir)
+    }
+
+
+def _top_level_modules(directory: Path) -> set[str]:
+    """The names of the modules and packages ``directory`` holds at its top."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return set()
+    modules = {entry.stem for entry in entries if entry.suffix == ".py"}
+    return modules | {entry.name for entry in entries if (entry / "__init__.py").is_file()}
+
+
+def _loaded_from(module: Any, directory: str) -> bool:
+    """Whether ``module`` was loaded from a file under ``directory``."""
+    module_file = getattr(module, "__file__", None)
+    return bool(module_file) and Path(directory) in Path(module_file).resolve().parents
 
 
 @contextlib.contextmanager
@@ -737,6 +915,14 @@ def _isolated_import(module_path: str, service_dir: Path | str | None):
         sys.modules.update(saved_modules)
 
 
+def _service_modules(service_dir: Path | str | None) -> dict[str, Any]:
+    """The modules loaded from ``service_dir``, by name, as they stand: none without one."""
+    if not service_dir:
+        return {}
+    directory = str(Path(service_dir).resolve())
+    return {name: mod for name, mod in list(sys.modules.items()) if _loaded_from(mod, directory)}
+
+
 def _non_empty_str(value: Any) -> str | None:
     """Return ``value`` when it is a non-empty string, else ``None``."""
     return value if isinstance(value, str) and value != "" else None
@@ -748,8 +934,12 @@ def _optional_int(value: Any) -> int | None:
 
 
 def _config_has_constraints(model_config: Any, schema: SchemaMetadata) -> bool:
-    """Whether model-level ``SettingsConfigDict`` options require ``model_validate``."""
-    if not schema.enable_decoding:
+    """Whether model-level ``SettingsConfigDict`` options require ``model_validate``.
+
+    ``allow_inf_nan=False`` rejects an infinite or NaN float, a default ``float("inf")`` too:
+    without the build, validate passed a file the app cannot load (#1160 review).
+    """
+    if not schema.enable_decoding or _config_value(model_config, "allow_inf_nan") is False:
         return True
     return any(
         val is not None
@@ -783,6 +973,7 @@ def _extract_model_config(
         parse_none_str=parse_none_str,
         extra_policy=extra_policy,
         field_names=frozenset(settings_cls.model_fields),
+        validate_default=bool(_config_value(model_config, "validate_default", False)),
     )
     schema = SchemaMetadata(
         class_name=settings_cls.__name__,
@@ -791,6 +982,7 @@ def _extract_model_config(
         model_class=settings_cls,
         env_ignore_empty=bool(_config_value(model_config, "env_ignore_empty", False)),
         case_sensitive=case_sensitive,
+        env_prefix=_non_empty_str(_config_value(model_config, "env_prefix")) or "",
         env_nested_delimiter=_non_empty_str(_config_value(model_config, "env_nested_delimiter")),
         env_nested_max_split=_optional_int(_config_value(model_config, "env_nested_max_split")),
         env_parse_none_str=parse_none_str,
@@ -885,6 +1077,8 @@ class SchemaLoader:
         try:
             with _isolated_import(module_path, service_dir) as module:
                 settings_cls = self._resolve_settings_class(module, module_path, class_name)
+                ran = _service_modules(service_dir)
+            _remember_service_dir(settings_cls, service_dir, ran)
         except SchemaLoadError:
             raise  # already a clean error (missing class / not a BaseSettings)
         except ImportError as e:
@@ -938,6 +1132,7 @@ class SchemaLoader:
         schema, binding_cfg = _extract_model_config(settings_cls)
         fields, fields_have_constraints = _extract_fields(settings_cls, binding_cfg)
         schema.fields = fields
+        schema.service_dir, schema.service_modules = _service_context(settings_cls)
         if fields_have_constraints or _has_class_validators(settings_cls):
             schema.has_constraints = True
         return schema

@@ -57,6 +57,20 @@ def _validate_ci(tmp_path: Path, integration_env: dict[str, str], env_name: str 
     )
 
 
+def _start_app(tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Build the schema's settings from ``.env`` as the app does when it starts."""
+    return subprocess.run(
+        [sys.executable, "-c", "from sc import Settings; Settings(_env_file='.env')"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+
 class TestValidateCiParity:
     """validate --ci exit codes must match whether the real app starts."""
 
@@ -105,6 +119,154 @@ class TestValidateCiParity:
         out = " ".join((result.stdout + result.stderr).split())
         assert result.returncode == expected_exit, out
         assert ("Validation PASSED" in out) is (expected_exit == 0)
+
+    @pytest.mark.parametrize(
+        ("workers", "expected_exit"), [("0", 1), ("8", 0)], ids=["crashes", "loads"]
+    )
+    def test_a_model_validator_crash_fails_like_app_startup(
+        self, tmp_path, integration_env, workers, expected_exit
+    ):
+        """#1098: a model validator that raises no validation error stops the app.
+
+        validate recorded only a warning, so ``--ci`` exited 0 for a file the app cannot
+        load. The error names the exception's type alone: its message may hold values.
+        """
+        _write_schema(
+            tmp_path,
+            """
+            from pydantic import model_validator
+            from pydantic_settings import BaseSettings
+
+            class Settings(BaseSettings):
+                ENVDRIFT_TEST_1098_WORKERS: int = 4
+
+                @model_validator(mode="after")
+                def per_core(self):
+                    if 64 % self.ENVDRIFT_TEST_1098_WORKERS:
+                        raise RuntimeError("WORKERS must divide 64")
+                    return self
+            """,
+        )
+        (tmp_path / ".env").write_text(f"ENVDRIFT_TEST_1098_WORKERS={workers}\n", encoding="utf-8")
+        # Every case variant: pydantic-settings would read an inherited lowercase one.
+        child_env = {
+            k: v for k, v in integration_env.items() if k.upper() != "ENVDRIFT_TEST_1098_WORKERS"
+        }
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+        assert ("ZeroDivisionError" in application.stderr) is (expected_exit == 1)
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert (
+            "Model validation: building the model from this file raised ZeroDivisionError and "
+            "did not finish (re-run the model directly for details)" in out
+        ) is (expected_exit == 1), out
+        assert "by zero" not in out, out
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ("TOKEN: str = Field(default_factory=make_token)", {}, 1),
+            ("TOKEN: str = Field(default_factory=lambda: os.environ['ED1098_SOURCE'])", {}, 1),
+            (
+                "TOKEN: str = Field(default_factory=lambda: os.environ['ED1098_SOURCE'])",
+                {"ED1098_SOURCE": "set"},
+                0,
+            ),
+            ("PORT: int = Field(default_factory=lambda: 'eighty')", {}, 1),
+            ("API_URL: str = None", {}, 1),
+            ("TOKEN: str = Field(default_factory=lambda: 'made')", {}, 0),
+        ],
+        ids=[
+            "factory-raises",
+            "factory-reads-an-unset-variable",
+            "factory-reads-a-set-variable",
+            "factory-makes-a-value-its-type-rejects",
+            "default-its-type-rejects",
+            "factory-makes-a-valid-value",
+        ],
+    )
+    def test_a_default_made_or_checked_at_startup_fails_like_app_startup(
+        self, tmp_path, integration_env, case
+    ):
+        """#1098 review: the app makes a factory's default, and checks each default, at startup.
+
+        A plain scalar field with no other check left the model unbuilt, so a factory that
+        raised, read an unset variable or made a value its type rejects passed a file the app
+        cannot load, as did a default its type rejects (``validate_default`` is on in
+        ``BaseSettings``). Each runs in the same environment as the app.
+        """
+        field, exported, expected_exit = case
+        _write_schema(
+            tmp_path,
+            f"""
+            import os
+
+            from pydantic import Field
+            from pydantic_settings import BaseSettings
+
+
+            def make_token():
+                raise RuntimeError("no token source")
+
+
+            class Settings(BaseSettings):
+                {field}
+            """,
+        )
+        (tmp_path / ".env").write_text("", encoding="utf-8")
+        names = ("ED1098_", "TOKEN", "PORT", "API_URL")
+        child_env = {k: v for k, v in integration_env.items() if not k.upper().startswith(names)}
+        child_env.update(exported)
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert "no token source" not in out, out
+
+    @pytest.mark.parametrize(
+        ("field", "expected_exit"), [("port", 0), ("PORT", 1)], ids=["field-name", "other-name"]
+    )
+    def test_an_unprefixed_field_name_is_no_extra_like_app_startup(
+        self, tmp_path, integration_env, field, expected_exit
+    ):
+        """#1134: under env_prefix and extra="forbid", ``PORT=5`` for ``port`` is no extra.
+
+        With an env_prefix, the app's dotenv source skips a name that is a field's name, and
+        loads the file: validate failed it, reporting ``PORT`` as an extra. Folded, ``PORT``
+        is ``port``, which is not the name of a field declared ``PORT``: the app rejects it.
+        """
+        _write_schema(
+            tmp_path,
+            f"""
+            from pydantic_settings import BaseSettings, SettingsConfigDict
+
+            class Settings(BaseSettings):
+                model_config = SettingsConfigDict(env_prefix="ED1134_", extra="forbid")
+                {field}: int = 1
+            """,
+        )
+        (tmp_path / ".env").write_text("PORT=5\n", encoding="utf-8")
+        child_env = {
+            k: v for k, v in integration_env.items() if not k.upper().startswith("ED1134_")
+        }
+        application = _start_app(tmp_path, child_env)
+        assert application.returncode == expected_exit, application.stdout + application.stderr
+
+        result = _validate_ci(tmp_path, child_env)
+
+        out = " ".join((result.stdout + result.stderr).split())
+        assert result.returncode == expected_exit, out
+        assert ("Validation PASSED" in out) is (expected_exit == 0), out
+        assert ("EXTRA VARIABLES (not in schema): * PORT" in out) is (expected_exit == 1), out
 
     @pytest.mark.parametrize(
         ("config", "field"),
