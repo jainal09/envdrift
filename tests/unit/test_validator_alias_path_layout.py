@@ -42,6 +42,7 @@ from tests.validator_layout_helpers import (
     _CALLS,
     _app_loads,
     _encrypted_payload_result,
+    _fails_only_with,
     _likeliest_input,
     _made,
     _no_source,
@@ -949,10 +950,7 @@ def test_a_union_of_tuples_read_whole_passes_where_one_member_takes_the_item(
 
     result = _encrypted_payload_result(_TupleUnionBesideAnIndexSettings)
 
-    known = set(result.type_errors) == {"pair"} and result.type_errors["pair"].startswith(
-        "tuple[str, list[str]].0: Input should be a valid string"
-    )
-    if known and not (result.valid or result.extra_vars or result.missing_required):
+    if _fails_only_with(result, "pair", "tuple[str, list[str]].0: Input should be a valid string"):
         pytest.xfail("one member's refusal of an item another member takes fails it (see #1194)")
     assert (result.type_errors, result.valid) == ({}, True)
 

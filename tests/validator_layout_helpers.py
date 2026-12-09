@@ -151,3 +151,13 @@ def _model_loads(model: type[BaseModel], payload: Any) -> bool:
     except Exception:  # any failure: the model does not load this payload
         return False
     return True
+
+
+def _fails_only_with(result: Any, field: str, message: str) -> bool:
+    """Whether ``result`` fails the file with one type error, on ``field``, that starts with
+    ``message``, and nothing else: the known failure an ``xfail`` tracks."""
+    if result.valid or set(result.type_errors) != {field}:
+        return False
+    if result.extra_vars or result.missing_required:
+        return False
+    return result.type_errors[field].startswith(message)

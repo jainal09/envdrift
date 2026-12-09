@@ -38,6 +38,7 @@ from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 from tests.validator_layout_helpers import (
     _app_loads,
     _encrypted_payload_result,
+    _fails_only_with,
     _Pair,
     _raise_error,
     _some_payload_loads,
@@ -619,10 +620,3 @@ def test_a_null_two_fields_share_passes_under_a_reader_that_takes_it(
     if _fails_only_with(result, *case.failure):
         pytest.xfail(f"validate vouches for no null under {case.reader} (see #1193)")
     assert (result.type_errors, result.valid) == ({}, True)
-
-
-def _fails_only_with(result: Any, field: str, message: str) -> bool:
-    """Whether ``result`` fails the file with one type error, on ``field``, that starts with
-    ``message``, and nothing else: the known failure an ``xfail`` tracks."""
-    known = set(result.type_errors) == {field} and result.type_errors[field].startswith(message)
-    return known and not (result.valid or result.extra_vars or result.missing_required)

@@ -3795,12 +3795,15 @@ def _reaches(value: Any, tail: tuple[Any, ...]) -> bool:
 
 
 def _step_into(value: Any, step: Any) -> Any:
-    """``value[step]``, a key of a mapping or an index of a list, else ``_UNSET``."""
-    if isinstance(step, int) and isinstance(value, list) and -len(value) <= step < len(value):
-        return value[step]
-    if isinstance(step, str) and isinstance(value, Mapping) and step in value:
-        return value[step]
-    return _UNSET
+    """``value[step]``, an index of a list or a key of a mapping, else ``_UNSET``."""
+    if isinstance(step, int):
+        return _item_at(value, step) if isinstance(value, list) else _UNSET
+    return value.get(step, _UNSET) if isinstance(value, Mapping) else _UNSET
+
+
+def _item_at(items: list[Any], index: int) -> Any:
+    """``items[index]``, counted from either end, else ``_UNSET``."""
+    return items[index] if -len(items) <= index < len(items) else _UNSET
 
 
 def _model_with_stand_ins(
