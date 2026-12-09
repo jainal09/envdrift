@@ -146,7 +146,10 @@ def test_validate_ci_fails_on_a_default_factory_only_where_the_app_calls_it(
         encrypting = cli.dotenvx("encrypt", "-f", ".env", "-k", "ED1098_VALUE")
         assert encrypting.returncode == 0, encrypting.stdout + encrypting.stderr
         assert EnvParser().parse(env_file).variables["ED1098_VALUE"].is_encrypted
-    cli.env.pop("ED1098_VALUE", None)
+    # pydantic-settings matches names case-insensitively: an inherited ed1098_value would
+    # give the field a value on any OS, so every case variant goes.
+    for name in [name for name in cli.env if name.upper() == "ED1098_VALUE"]:
+        del cli.env[name]
     start = "from settings_e2e import Settings; Settings()"
     app = cli.dotenvx("run", "-f", ".env", "--", sys.executable, "-c", start)
     assert app.returncode == exit_code, app.stdout + app.stderr

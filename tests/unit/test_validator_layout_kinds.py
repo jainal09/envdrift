@@ -390,6 +390,7 @@ class _SharedItemCase(NamedTuple):
         _SharedItemCase(
             tuple[None], int | (str | None), dict[str, str] | list[str] | None, '{"t": [null]}'
         ),
+        _SharedItemCase(_OneText | list[str | None], str | None, list[str] | None, '{"t": [null]}'),
         _SharedItemCase(tuple[str], str | None, list[str] | None, None),
         _SharedItemCase(_OneText, str | None, list[str] | None, None),
         _SharedItemCase(tuple[str], str, list[str], None),
@@ -400,6 +401,7 @@ class _SharedItemCase(NamedTuple):
         "a-literal-none",
         "an-annotated-optional",
         "a-nested-union",
+        "a-union-with-a-named-tuple",
         "null-that-the-tuple-refuses",
         "null-that-a-named-tuple-refuses",
         "no-kind-in-common",
@@ -413,9 +415,10 @@ def test_one_item_read_from_both_ends_holds_a_value_they_all_take(
     ``str | None`` and ``list[str] | None`` share null, and a ``tuple[None]`` read whole
     takes it: the app loads ``{"t": [null]}``. validate took the first for a scalar and the
     second for a list, found nothing in common, never tried the one-item list, and failed the
-    file (#1160 review). ``Any`` takes any value. A ``tuple[str]`` refuses null, as does a
-    ``NamedTuple`` whose item reads a ``str``, which its arguments do not say, and a plain
-    ``str`` and ``list[str]`` share nothing: no file loads, and validate still fails it.
+    file (#1160 review). ``Any`` takes any value, and a union takes null where a member
+    does, beside a ``NamedTuple`` too. A ``tuple[str]`` refuses null, as does a ``NamedTuple``
+    whose item reads a ``str``, which its arguments do not say, and a plain ``str`` and
+    ``list[str]`` share nothing: no file loads, and validate still fails it.
     """
     _without_env(monkeypatch, "PAYLOAD")
     settings_cls = _ends_reading(case.whole, case.first, case.last)
@@ -568,11 +571,6 @@ class _UnsaidNullCase(NamedTuple):
     "case",
     [
         _UnsaidNullCase(
-            _ends_reading(_OneText | list[str | None], str | None, list[str] | None),
-            '{"t": [null]}',
-            "a union with a NamedTuple member",
-        ),
-        _UnsaidNullCase(
             _ends_reading(_NullableText, str | None, list[str] | None),
             '{"t": [null]}',
             "a NamedTuple",
@@ -586,7 +584,6 @@ class _UnsaidNullCase(NamedTuple):
         ),
     ],
     ids=[
-        "a-union-with-a-named-tuple",
         "a-named-tuple",
         "a-typed-dict",
         "a-model-that-keeps-extras",

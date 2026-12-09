@@ -8,6 +8,9 @@ the plaintext and never calls the factory, so validate must not run it either.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -358,3 +361,76 @@ def test_a_factory_that_takes_the_data_still_needs_a_stand_in_for_an_earlier_fie
 
     assert result.valid is False
     assert "cannot stand in for it" in result.type_errors["token"]
+
+
+def test_a_factory_whose_field_the_file_supplies_needs_no_stand_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``label``'s factory could read ``token``, but the file gives ``LABEL``, so it never runs.
+
+    The app loads the file with ``LABEL=5``. validate still asked ``token`` for a stand-in
+    it cannot have inside a JSON value, and failed the file (#1160 review). Without
+    ``LABEL``, the factory runs, and validate still says it could not stand in.
+    """
+    _without_env(monkeypatch, "PAYLOAD", "LABEL")
+    decrypted = tmp_path / ".env.decrypted"
+    decrypted.write_text('PAYLOAD={"token": "x"}\nLABEL=5\n', encoding="utf-8")
+    assert _DataFactoryAfterAPathSettings(_env_file=decrypted).label == 5  # type: ignore[call-arg]
+    schema = SchemaLoader().extract_metadata(_DataFactoryAfterAPathSettings)
+    ciphertext = _dotenvx_ciphertext(8)
+
+    supplied = Validator().validate(
+        EnvParser().parse_string(f"PAYLOAD={ciphertext}\nLABEL=5\n"), schema, False
+    )
+    unset = Validator().validate(EnvParser().parse_string(f"PAYLOAD={ciphertext}\n"), schema, False)
+
+    assert (supplied.type_errors, supplied.valid) == ({}, True)
+    assert "cannot stand in for it" in unset.type_errors["token"]
+
+
+_SIBLING_SETTINGS = """\
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+def make_token():
+    from ed1160_sibling import TOKEN
+
+    return TOKEN
+
+
+class Settings(BaseSettings):
+    ED1160_TOKEN: str = Field(default_factory=make_token)
+"""
+
+
+def test_a_factory_that_imports_beside_the_schema_runs_from_the_service_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A ``default_factory`` imports a module beside the schema when it runs.
+
+    The app, started from its own directory, finds it. validate ran the factory from
+    another directory, after the service dir had left ``sys.path``, and failed the file
+    with ``ModuleNotFoundError`` (#1160 review). The service dir stays on the path only
+    while the model is built.
+    """
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "ed1160_sibling.py").write_text('TOKEN = "made"\n', encoding="utf-8")
+    (service / "ed1160_settings.py").write_text(_SIBLING_SETTINGS, encoding="utf-8")
+    _without_env(monkeypatch, "ED1160_TOKEN")
+    monkeypatch.chdir(tmp_path)
+    start = "from ed1160_settings import Settings; print(Settings().ED1160_TOKEN)"
+    app_env = {k: v for k, v in os.environ.items() if k.upper() != "ED1160_TOKEN"}
+    app = subprocess.run(
+        [sys.executable, "-c", start], cwd=service, env=app_env, capture_output=True, text=True
+    )
+    assert (app.returncode, app.stdout.strip()) == (0, "made"), app.stderr
+    loader = SchemaLoader()
+    schema = loader.extract_metadata(loader.load("ed1160_settings:Settings", service))
+
+    result = Validator().validate(EnvParser().parse_string(""), schema, False)
+
+    assert (result.type_errors, result.valid) == ({}, True)
+    assert str(service.resolve()) not in sys.path
+    assert "ed1160_sibling" not in sys.modules

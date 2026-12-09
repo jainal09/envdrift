@@ -6,6 +6,8 @@ and the model is built on another shape when it does not load the likeliest (#11
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -17,6 +19,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    RootModel,
     ValidationError,
     conlist,
     create_model,
@@ -30,6 +33,7 @@ from envdrift.core.validator import (
     _UNSET,
     MODEL_ERROR_KEY,
     Validator,
+    _each_combination,
     _kept_over,
     _layouts,
 )
@@ -746,4 +750,205 @@ def test_a_path_whose_kind_a_list_read_whole_refuses_may_miss(
 
     result = _encrypted_payload_result(_TextListWithAListAtTheSecondItemSettings)
 
+    assert (result.type_errors, result.valid) == ({}, True)
+
+
+def _reading_whole_and_two_items(whole: Any, steps: tuple[Any, Any], items: Any = str) -> Any:
+    """A model that reads ``PAYLOAD.t`` whole, and two of its items as ``items``.
+
+    ``steps`` names the items, by index or by key. Every factory raises.
+    """
+    first, second = (
+        (
+            items,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", step)),
+        )
+        for step in steps
+    )
+    return create_model(
+        "Settings",
+        __base__=BaseSettings,
+        t=(whole, Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))),
+        first=first,
+        second=second,
+    )
+
+
+_CROSSED = tuple[str, list[str]] | tuple[list[str], str]
+
+
+class _TextThenList(BaseModel):
+    a: str
+    b: list[str]
+
+
+class _ListThenText(BaseModel):
+    a: list[str]
+    b: str
+
+
+class _TextAndText(BaseModel):
+    a: str
+    b: str
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "payload"),
+    [
+        (_reading_whole_and_two_items(_CROSSED, (0, 1)), None),
+        (_reading_whole_and_two_items(_TextThenList | _ListThenText, ("a", "b")), None),
+        (_reading_whole_and_two_items(_CROSSED | tuple[str, str], (0, 1)), '{"t": ["x", "y"]}'),
+        (
+            _reading_whole_and_two_items(_TextThenList | _ListThenText | _TextAndText, ("a", "b")),
+            '{"t": {"a": "x", "b": "y"}}',
+        ),
+    ],
+    ids=["crossed-tuples", "crossed-models", "a-member-takes-both", "a-model-takes-both"],
+)
+def test_a_layout_suits_one_member_of_a_union_read_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings_cls: Any, payload: str | None
+) -> None:
+    """``t`` read whole as a union, and two of its items read as ``str``.
+
+    No member of ``tuple[str, list[str]] | tuple[list[str], str]`` takes a ``str`` at both
+    items, and no member of a union of two models crossed the same way at both keys, so no
+    file loads. Item by item, some member took each, and validate passed both files (#1160
+    review). With a member that takes both, the app loads the file, and validate passes it.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    shapes = [payload] if payload else ['{"t": ["x", "y"]}', '{"t": {"a": "x", "b": "y"}}']
+    assert any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes) is bool(payload)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is bool(payload), result.type_errors
+
+
+def test_an_item_that_can_hold_nothing_ends_the_combinations_at_once() -> None:
+    """Twenty items of two choices each, then one of none: no combination, found at once.
+
+    The items before the empty one were combined in every way first, 2**20 times here, each
+    time to no end: a list of 27 such items read whole took hours (#1160 review).
+    """
+    starts = 0
+
+    def two_choices() -> Iterator[str]:
+        nonlocal starts
+        starts += 1
+        yield from ("list", "mapping")
+
+    options = [two_choices] * 20 + [lambda: iter(())]
+
+    assert list(_each_combination(options)) == []
+    assert starts <= 20
+
+
+def _items_and_one_text(count: int) -> Any:
+    """``t`` read whole as a ``list[list[str] | dict[str, str]]``, its first ``count`` items as
+    the same, and the next as a ``str``, every factory raising."""
+    item = list[str] | dict[str, str]
+    fields: dict[str, Any] = {
+        f"item{i}": (
+            item,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", i)),
+        )
+        for i in range(count)
+    }
+    fields["text"] = (
+        str,
+        Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", count)),
+    )
+    fields["t"] = (
+        list[item],
+        Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t")),
+    )
+    return create_model("Settings", __base__=BaseSettings, **fields)
+
+
+def test_a_list_whose_last_item_no_value_suits_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """26 items that take a list or a mapping, then a ``str`` the list read whole refuses.
+
+    No file loads: the last item must be a ``str`` and a list or a mapping. validate fails
+    it, without combining the 26 items in all 2**26 ways first (#1160 review).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _items_and_one_text(26)
+    shapes = ['{"t": [' + "[]," * 26 + '"x"]}', '{"t": [' + "[]," * 26 + "[]]}"]
+    assert not any(_app_loads(settings_cls, tmp_path, shape) for shape in shapes)
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is False
+
+
+class _Tree(RootModel[list["_Tree"]]):
+    pass
+
+
+def _tree_and_text(tree: Any) -> Any:
+    """A model that reads ``PAYLOAD.t`` whole as ``tree`` and ``t[0]`` as a ``str``."""
+    return create_model(
+        "Settings",
+        __base__=BaseSettings,
+        t=(tree, Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t"))),
+        first=(
+            str,
+            Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", "t", 0)),
+        ),
+    )
+
+
+def _type_aliases() -> list[Any]:
+    """``type Tree = list[Tree]`` and ``type Node = dict[str, Node] | str``, where Python has
+    the ``type`` statement (3.12)."""
+    if sys.version_info < (3, 12):
+        return []
+    namespace: dict[str, Any] = {}
+    exec("type Tree = list[Tree]\ntype Node = dict[str, Node] | str", namespace)  # noqa: S102
+    return [namespace["Tree"], namespace["Node"]]
+
+
+@pytest.mark.parametrize("tree", [_Tree, *_type_aliases()], ids=lambda tree: str(tree))
+def test_a_type_that_holds_itself_is_judged_without_recursing_forever(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tree: Any
+) -> None:
+    """A recursive ``RootModel`` or ``type`` alias read whole, and its first item as a ``str``.
+
+    The item must be a ``Tree`` or a ``Node`` and a ``str``, so no file loads. validate
+    told the kinds of the items of the items forever, and raised ``RecursionError`` (#1160
+    review). It now fails the file.
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    settings_cls = _tree_and_text(tree)
+    assert not any(
+        _app_loads(settings_cls, tmp_path, shape) for shape in ('{"t": [[]]}', '{"t": ["x"]}')
+    )
+
+    result = _encrypted_payload_result(settings_cls)
+
+    assert result.valid is False
+
+
+class _TupleUnionBesideAnIndexSettings(BaseSettings):
+    first: list[str] = Field(default_factory=_raise_error, validation_alias=AliasPath("PAYLOAD", 0))
+    pair: _CROSSED = Field(default_factory=_raise_error, validation_alias="PAYLOAD")
+
+
+def test_a_union_of_tuples_read_whole_passes_where_one_member_takes_the_item(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``tuple[list[str], str]`` takes ``[["5"], "5"]``, which the app loads.
+
+    validate counts the other member's refusal of the list laid out at item 0 against the
+    layout, and fails the file (#1194).
+    """
+    _without_env(monkeypatch, "PAYLOAD")
+    assert _app_loads(_TupleUnionBesideAnIndexSettings, tmp_path, '[["5"], "5"]')
+
+    result = _encrypted_payload_result(_TupleUnionBesideAnIndexSettings)
+
+    if not result.valid:
+        pytest.xfail("one member's refusal of an item another member takes fails it (see #1194)")
     assert (result.type_errors, result.valid) == ({}, True)

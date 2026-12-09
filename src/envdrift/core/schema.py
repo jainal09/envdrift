@@ -6,7 +6,8 @@ import contextlib
 import importlib
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -569,6 +570,9 @@ class SchemaMetadata:
     # is a field's name, so that name is no extra variable (#1134). Last, so the fields
     # before it keep their positions.
     env_prefix: str = ""
+    # The ``--service-dir`` the class was imported from (``SchemaLoader.load``), which a
+    # ``default_factory`` may import from when the model is built (``service_dir_on_path``).
+    service_dir: str | None = None
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -654,6 +658,11 @@ class SchemaMetadata:
 
     @property
     def read_by_data_factories(self) -> frozenset[str]:
+        """The fields a ``default_factory`` that takes the validated data can read, whatever
+        the file supplies (``fields_read_by_data_factories``)."""
+        return self.fields_read_by_data_factories()
+
+    def fields_read_by_data_factories(self, supplied: Collection[str] = ()) -> frozenset[str]:
         """The fields a ``default_factory`` that takes the validated data can read.
 
         pydantic gives such a factory the fields validated before its own, so the fields
@@ -661,14 +670,16 @@ class SchemaMetadata:
         field validator that reads ``info.data``. Left out, an encrypted ``tokens: list[str]``
         failed on its ciphertext, pydantic then refused to call ``label``'s
         ``default_factory=lambda data: "ok"``, and validate failed a file the app loads (#1160
-        review). A field declared after the last one needs none (#1190). pydantic before 2.10
-        calls a factory with no data.
+        review). A field declared after the last one needs none (#1190). Nor does a field
+        only a factory reads whose own field the file supplies (``supplied``): the app never
+        calls that factory, and validate failed a file with ``LABEL=5`` for a stand-in no
+        one reads (#1160 review). pydantic before 2.10 calls a factory with no data.
         """
         fields = getattr(self.model_class, "model_fields", None) or {}
         takes = [
             index
-            for index, info in enumerate(fields.values())
-            if getattr(info, "default_factory_takes_validated_data", False)
+            for index, (name, info) in enumerate(fields.items())
+            if getattr(info, "default_factory_takes_validated_data", False) and name not in supplied
         ]
         return frozenset(list(fields)[: takes[-1]]) if takes else frozenset()
 
@@ -751,6 +762,35 @@ class SchemaLoadError(Exception):
     """Error loading schema."""
 
     pass
+
+
+# The ``--service-dir`` each class ``SchemaLoader.load`` imported came from.
+_SERVICE_DIRS: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def service_dir_on_path(service_dir: str | None) -> Generator[None, None, None]:
+    """``service_dir`` first on ``sys.path`` while validate builds the model, as at import.
+
+    A ``default_factory`` that imports a module beside the schema when it runs found it
+    while the schema loaded, and failed with ``ModuleNotFoundError`` once validate ran it
+    from another directory, for a file the app loads (#1160 review). The modules imported
+    from ``service_dir`` meanwhile are dropped after, as at import (``_isolated_import``).
+    """
+    if not service_dir:
+        yield
+        return
+    sys.path.insert(0, service_dir)
+    before = set(sys.modules)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            sys.path.remove(service_dir)
+        for name in set(sys.modules) - before:
+            module_file = getattr(sys.modules.get(name), "__file__", None) or ""
+            if module_file.startswith(service_dir):
+                del sys.modules[name]
 
 
 @contextlib.contextmanager
@@ -957,6 +997,8 @@ class SchemaLoader:
         try:
             with _isolated_import(module_path, service_dir) as module:
                 settings_cls = self._resolve_settings_class(module, module_path, class_name)
+            if service_dir:
+                _SERVICE_DIRS[settings_cls] = str(Path(service_dir).resolve())
         except SchemaLoadError:
             raise  # already a clean error (missing class / not a BaseSettings)
         except ImportError as e:
@@ -1010,6 +1052,7 @@ class SchemaLoader:
         schema, binding_cfg = _extract_model_config(settings_cls)
         fields, fields_have_constraints = _extract_fields(settings_cls, binding_cfg)
         schema.fields = fields
+        schema.service_dir = _SERVICE_DIRS.get(settings_cls)
         if fields_have_constraints or _has_class_validators(settings_cls):
             schema.has_constraints = True
         return schema

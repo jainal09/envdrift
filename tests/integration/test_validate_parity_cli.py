@@ -148,8 +148,10 @@ class TestValidateCiParity:
             """,
         )
         (tmp_path / ".env").write_text(f"ENVDRIFT_TEST_1098_WORKERS={workers}\n", encoding="utf-8")
-        child_env = integration_env.copy()
-        child_env.pop("ENVDRIFT_TEST_1098_WORKERS", None)
+        # Every case variant: pydantic-settings would read an inherited lowercase one.
+        child_env = {
+            k: v for k, v in integration_env.items() if k.upper() != "ENVDRIFT_TEST_1098_WORKERS"
+        }
         application = _start_app(tmp_path, child_env)
         assert application.returncode == expected_exit, application.stdout + application.stderr
         assert ("ZeroDivisionError" in application.stderr) is (expected_exit == 1)
