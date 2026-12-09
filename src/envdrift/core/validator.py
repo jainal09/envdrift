@@ -4570,8 +4570,9 @@ def _constraint_message(
     unless the nested leaf was encrypted. An error against a shape a layout made up is
     never excused (``_as_judged``).
     """
-    flagged = bool(err.get(_AGAINST_THE_LAYOUT))
-    if not flagged and _suppress_for_encryption(err, entry[0], tuple(err.get("loc") or ()), ctx):
+    if err.get(_AGAINST_THE_LAYOUT):
+        return _reported_message(err, entry, ctx)
+    if _suppress_for_encryption(err, entry[0], tuple(err.get("loc") or ()), ctx):
         return None
     return _reported_message(err, entry, ctx)
 
