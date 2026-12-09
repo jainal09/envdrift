@@ -206,6 +206,12 @@ def is_file_modified(file_path: Path) -> bool:
     """Check if a file has been modified compared to HEAD."""
 ```
 
+### Git ignore utilities (`envdrift.utils.gitignore`)
+
+`ensure_gitignore_entries()` adds literal file paths to the appropriate repository's
+`.gitignore`, and `unignored_paths()` reports paths Git does not confirm are ignored.
+`ensure_gitignore_glob()` adds a backup pattern and checks that Git ignores the sample path.
+
 ### Smart Encryption Helper (`envdrift.cli_commands.encryption_helpers`)
 
 ```python

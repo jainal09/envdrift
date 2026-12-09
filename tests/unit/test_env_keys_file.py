@@ -482,7 +482,7 @@ def test_create_backup_refuses_when_git_cannot_name_the_repository(
     (tmp_path / ".git").mkdir()
     keys_path = tmp_path / ".env.keys"
     keys_path.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=k\n", encoding="utf-8")
-    monkeypatch.setattr("envdrift.utils.git.get_git_root", lambda path: None)
+    monkeypatch.setattr("envdrift.utils.gitignore.get_git_root", lambda path: None)
 
     with pytest.raises(OSError, match="did not report the repository"):
         EnvKeysFile(keys_path).create_backup()
@@ -496,8 +496,8 @@ def test_create_backup_refuses_a_folder_outside_the_reported_root(
     keys_path = tmp_path / ".env.keys"
     keys_path.write_text("DOTENV_PRIVATE_KEY_PRODUCTION=k\n", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
-    monkeypatch.setattr("envdrift.utils.git.get_git_root", lambda path: elsewhere)
-    monkeypatch.setattr("envdrift.utils.git._is_path_ignored", lambda path, root: False)
+    monkeypatch.setattr("envdrift.utils.gitignore.get_git_root", lambda path: elsewhere)
+    monkeypatch.setattr("envdrift.utils.gitignore._is_path_ignored", lambda path, root: False)
 
     with pytest.raises(OSError, match="not under the repository root"):
         EnvKeysFile(keys_path).create_backup()
@@ -514,7 +514,7 @@ def test_create_backup_makes_no_copy_when_gitignore_cannot_be_updated(
     def unwritable(*args, **kwargs):
         raise PermissionError(".gitignore is read-only")
 
-    monkeypatch.setattr("envdrift.utils.git.ensure_gitignore_glob", unwritable)
+    monkeypatch.setattr("envdrift.utils.gitignore.ensure_gitignore_glob", unwritable)
 
     with pytest.raises(PermissionError):
         EnvKeysFile(keys_path).create_backup()

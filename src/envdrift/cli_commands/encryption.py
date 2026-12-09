@@ -37,7 +37,8 @@ from envdrift.output.rich import (
     print_success,
     print_warning,
 )
-from envdrift.utils.git import GitError, ensure_gitignore_entries, git_tracks, unignored_paths
+from envdrift.utils.git import GitError, git_tracks
+from envdrift.utils.gitignore import ensure_gitignore_entries, unignored_paths
 from envdrift.utils.shell import expansion_note, path_word, shell_word
 from envdrift.vault.base import SecretNotFoundError, VaultError
 

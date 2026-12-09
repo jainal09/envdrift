@@ -17,15 +17,12 @@ from unittest.mock import patch
 
 import pytest
 
-from envdrift.utils.git import ensure_gitignore_entries
-
-
-def unignored_paths(paths: list[Path], **kwargs) -> list[tuple[str, str | None]]:
-    """``envdrift.utils.git.unignored_paths``, imported here so this module still
-    collects, and its other tests still run, against code without it."""
-    from envdrift.utils.git import unignored_paths as _unignored_paths
-
-    return _unignored_paths(paths, **kwargs)
+from envdrift.utils.gitignore import (
+    GitignoreOverrideError,
+    ensure_gitignore_entries,
+    ensure_gitignore_glob,
+    unignored_paths,
+)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -306,14 +303,10 @@ class TestEnsureGitignoreGlob:
         return tmp_path
 
     def test_outside_a_repository_nothing_changes(self, tmp_path: Path):
-        from envdrift.utils.git import ensure_gitignore_glob
-
         assert ensure_gitignore_glob(tmp_path / ".env.keys.backup.1", ".env.keys.backup.*") is None
         assert not (tmp_path / ".gitignore").exists()
 
     def test_root_folder_entry_has_no_prefix(self, tmp_path: Path):
-        from envdrift.utils.git import ensure_gitignore_glob
-
         repo = self._repo(tmp_path)
         (repo / ".gitignore").write_text("node_modules", encoding="utf-8")  # no trailing newline
 
@@ -325,8 +318,6 @@ class TestEnsureGitignoreGlob:
         )
 
     def test_an_already_ignored_name_adds_nothing(self, tmp_path: Path):
-        from envdrift.utils.git import ensure_gitignore_glob
-
         repo = self._repo(tmp_path)
         (repo / ".gitignore").write_text("*.backup.*\n", encoding="utf-8")
 
@@ -338,8 +329,6 @@ class TestEnsureGitignoreGlob:
     def test_a_folder_starting_with_a_dash(self, tmp_path: Path):
         """git read ``-svc/...`` as options and never said the backups were ignored, so
         every backup there was refused over a ``!`` rule that was not there."""
-        from envdrift.utils.git import ensure_gitignore_glob
-
         repo = self._repo(tmp_path)
         (repo / "-svc").mkdir()
         sample = repo / "-svc" / ".env.keys.backup.1"
@@ -352,8 +341,6 @@ class TestEnsureGitignoreGlob:
     def test_a_folder_starting_with_a_colon(self, tmp_path: Path):
         """git read ``:svc/...`` as the pathspec ``svc/...``, which ``svc/.gitignore``
         ignores, so no entry was written and the backups in ``:svc`` were stageable."""
-        from envdrift.utils.git import ensure_gitignore_glob
-
         repo = self._repo(tmp_path)
         (repo / "svc").mkdir()
         (repo / "svc" / ".gitignore").write_text("*.backup.*\n", encoding="utf-8")
@@ -366,8 +353,6 @@ class TestEnsureGitignoreGlob:
 
     def test_git_failing_is_not_called_a_rule(self, tmp_path: Path):
         """git cannot say (exit 128): the error names git's failure, not a ``!`` rule."""
-        from envdrift.utils.git import GitignoreOverrideError, ensure_gitignore_glob
-
         repo = self._repo(tmp_path)
         _corrupt_index(repo)
 
