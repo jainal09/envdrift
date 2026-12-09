@@ -26,11 +26,15 @@ GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COM
 # configuration. A hook of ``git push`` (pre-receive, update) gets GIT_OBJECT_DIRECTORY and
 # GIT_ALTERNATE_OBJECT_DIRECTORIES with GIT_DIR. Inherited, they had git look for another
 # repository's objects among the hook repository's: it found no HEAD commit there, and no file.
+# git before 2.40 lists GIT_INTERNAL_SUPER_PREFIX too, and refuses it in rev-parse, ls-files and
+# check-ignore ("doesn't support --super-prefix"), so with it inherited each lookup failed
+# (#1124). Later git ignores it.
 _OTHER_REPOSITORY_VARIABLES = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
     "GIT_GRAFT_FILE",
     "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INTERNAL_SUPER_PREFIX",
     "GIT_NO_REPLACE_OBJECTS",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
@@ -688,7 +692,7 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
     """
     gitignore_path = git_root / ".gitignore"
     content = gitignore_path.read_bytes() if gitignore_path.exists() else b""
-    existing = {line.strip() for line in content.splitlines() if line.strip()}
+    existing = {_pattern(line) for line in content.splitlines() if line.strip()}
     new_entries: list[str] = []
 
     for path in path_list:
@@ -700,9 +704,9 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
             continue
 
         entry = gitignore_escape(relative_path.as_posix())
-        # Compared stripped, as the lines are: an escaped trailing space must not
-        # make every run append the entry again.
-        line = _entry_bytes(entry).strip()
+        # Compared as the lines are, as git reads them, so the entry is found again on
+        # the next run, an escaped trailing space included.
+        line = _pattern(_entry_bytes(entry))
         if line not in existing:
             new_entries.append(entry)
             existing.add(line)
@@ -710,6 +714,27 @@ def _add_gitignore_entries(git_root: Path, path_list: list[Path]) -> list[str]:
     if new_entries:
         _append_lines(gitignore_path, content, new_entries)
     return new_entries
+
+
+def _pattern(line: bytes) -> bytes:
+    """``line`` of a ``.gitignore`` as git reads it: without its unescaped trailing spaces.
+
+    git keeps a leading space or tab, and a trailing tab, as part of the pattern, so
+    ``partial/.env.keys`` is no entry for `` partial/.env.keys``. The lines were compared
+    stripped of both, and the entry for a folder whose name starts with a space was never
+    added (#1118). A trailing space after an odd number of backslashes is escaped and
+    kept too (``foo\\ `` ignores ``foo ``), so ``foo\\`` is no entry for it either.
+
+    The line is read in one pass: dropping one space at a time copied it each time, which
+    took quadratic time on a line with many trailing spaces.
+    """
+    end = len(line.rstrip(b" "))
+    start = end
+    while start and line[start - 1] == 0x5C:  # the backslashes before the trailing spaces
+        start -= 1
+    if end < len(line) and (end - start) % 2:  # they escape the first space: git keeps it
+        end += 1
+    return line[:end]
 
 
 def _entry_bytes(entry: str) -> bytes:

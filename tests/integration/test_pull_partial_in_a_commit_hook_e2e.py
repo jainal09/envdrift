@@ -18,7 +18,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from tests.helpers import native_path
+from tests.helpers import native_path, write_hook
 
 pytestmark = [
     pytest.mark.integration,
@@ -65,9 +65,9 @@ def _commit_the_encrypted_secret(git_repo: Path, env: dict[str, str]) -> None:
     (git_repo / "a.txt").write_text("a\n", encoding="utf-8")
     _git(git_repo, env, "add", "envdrift.toml", ".gitignore", "a.txt", "config")
     _git(git_repo, env, "commit", "-q", "-m", "encrypted secret")
-    hook = git_repo / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\nexec envdrift pull-partial\n", encoding="utf-8")
-    hook.chmod(0o755)
+    write_hook(
+        git_repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexec envdrift pull-partial\n"
+    )
     (git_repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
 
 

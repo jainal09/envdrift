@@ -59,6 +59,7 @@ from envdrift.scanner.base import (
 )
 from envdrift.scanner.engine import GuardConfig, ScanEngine
 from envdrift.scanner.finding_paths import display_path
+from envdrift.scanner.native import untrack_command, untrack_in
 from envdrift.scanner.output import (
     format_json,
     format_rich,
@@ -328,6 +329,27 @@ def _remap_warnings(warnings: list[str], renames: list[tuple[str, str]]) -> list
     return remapped
 
 
+def _remap_untrack(description: str, copy: Path, display: Path) -> str:
+    """``description`` with native's ``git rm --cached`` of ``copy`` run on the staged file.
+
+    The command runs git in the folder of the key file it names (``untrack_command``): for
+    the copy ``guard --staged`` scanned, a folder of the mirror, which is deleted right after
+    the scan. It runs git in the folder of the staged file, shown as ``display`` is, instead,
+    and the note that ends the description is the one that command needs (#1122). A staged
+    file's folder can be gone from disk, deleted after the file was staged: git cannot enter
+    it, so the command failed and the key stayed staged. git then runs in the nearest folder
+    that still exists, and the command names the path below it.
+    """
+    copied = untrack_command(copy)
+    if copied not in description:
+        return description
+    folder, name = display.parent, Path(display.name)
+    while not folder.is_dir() and folder != folder.parent:
+        folder, name = folder.parent, Path(folder.name) / name
+    staged = untrack_in(folder, str(name))
+    return renamed_note(description.replace(copied, staged), copied, staged)
+
+
 def _remap_finding_paths(
     result: AggregatedScanResult, display_paths: dict[Path, Path]
 ) -> AggregatedScanResult:
@@ -344,6 +366,8 @@ def _remap_finding_paths(
     A command names the path as one shell word, which is renamed first, to the
     display path's word, so the command still runs as printed (#1000), and the note
     that ends the description is the one the display path's word needs (``renamed_note``).
+    The ``git rm --cached`` of a committed key file runs git in the folder of the file it
+    names, the copy's, so it runs in the staged file's folder instead (``_remap_untrack``).
     """
 
     renames = _mirror_renames(display_paths)
@@ -356,7 +380,7 @@ def _remap_finding_paths(
         display = display_paths.get(resolved)
         if display is None:
             return finding
-        description = finding.description
+        description = _remap_untrack(finding.description, resolved, display)
         for mirror_str in (str(finding.file_path), str(resolved)):
             mirror_word, display_word = path_word(mirror_str), path_word(display)
             if mirror_word in description:

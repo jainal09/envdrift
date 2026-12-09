@@ -66,7 +66,7 @@ def test_encrypt_fails_closed_on_a_tracked_keys_file(
     assert result.returncode == 1, out
     assert "git tracks .env.keys, which holds the private key" in out, out
     assert "encrypted:" in (git_repo / "t.env").read_text(encoding="utf-8")
-    untrack = re.search(r"Run `(git rm --cached -- [^`]+)`, commit that", out)
+    untrack = re.search(r"Run `(git --literal-pathspecs rm --cached -- [^`]+)`, commit that", out)
     assert untrack, out
     untracked = run_printed(untrack.group(1), git_repo, env)
     assert untracked.returncode == 0, _flat(untracked)
@@ -166,7 +166,9 @@ class TestSymlinkedKeysFile:
             "git tracks keys/.env.keys, which holds the private key (.env.keys leads to it "
             "through a symlink)" in out
         ), out
-        untrack = re.search(r"Run `(git -C keys rm --cached -- [^`]+)`, commit that", out)
+        untrack = re.search(
+            r"Run `(git -C keys --literal-pathspecs rm --cached -- [^`]+)`, commit that", out
+        )
         assert untrack, out
         untracked = run_printed(untrack.group(1), git_repo, env)
         assert untracked.returncode == 0, _flat(untracked)
@@ -193,7 +195,9 @@ class TestSymlinkedKeysFile:
         assert result.returncode == 1, out
         assert "git tracks .env.keys, a symlink to the private-key file" in out, out
         assert "encrypted:" in (git_repo / "t.env").read_text(encoding="utf-8")
-        untrack = re.search(r"Run `(git rm --cached -- [^`]+)` and commit that", out)
+        untrack = re.search(
+            r"Run `(git --literal-pathspecs rm --cached -- [^`]+)` and commit that", out
+        )
         assert untrack, out
         untracked = run_printed(untrack.group(1), git_repo, env)
         assert untracked.returncode == 0, _flat(untracked)

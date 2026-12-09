@@ -44,6 +44,10 @@ exit code (dotenvx can exit `0` without encrypting):
   dotenvx as `./-dash.env` so its CLI cannot misparse the name as flags
   (which previously fabricated a different file full of placeholder secrets).
   Use `envdrift encrypt -- -dash.env` so envdrift's own CLI accepts the name.
+  A path that starts with whitespace, such as a folder whose name is a space and
+  then `partial`, gets the same `./`: dotenvx trims that whitespace off the file it
+  encrypts but not off its keys file, so it failed, or encrypted a placeholder file
+  it made in `partial/`.
 - **Refuses filenames dotenvx cannot turn into a valid key name.** dotenvx derives
   `DOTENV_PRIVATE_KEY_<NAME>` from the filename, so a name with a space or
   non-ASCII character (e.g. `my secrets.env`, `café.env`) encrypts cleanly yet is
@@ -89,11 +93,12 @@ exit code (dotenvx can exit `0` without encrypting):
   `.gitignore`, say). So after the entry is written, git is asked whether it ignores
   `.env.keys`. When it does not, or cannot say, `encrypt` exits 1 even though the file
   was encrypted: for a committed `.env.keys` the error says to run
-  `git rm --cached -- .env.keys`, commit that, and rotate the keys its history holds;
-  for a `!` rule it says to remove or narrow that rule. For a key file in another folder,
-  the command runs git there, where git finds the repository that tracks the file:
-  `git -C services/api rm --cached -- .env.keys` for one in a submodule, say, which the
-  superproject's git cannot untrack.
+  `git --literal-pathspecs rm --cached -- .env.keys`, commit that, and rotate the keys its
+  history holds; for a `!` rule it says to remove or narrow that rule. For a key file in
+  another folder, the command runs git there, where git finds the repository that tracks
+  the file: `git -C services/api --literal-pathspecs rm --cached -- .env.keys` for one in a
+  submodule, say, which the superproject's git cannot untrack. git reads the name
+  literally (`--literal-pathspecs`), so a `*`, `?` or `[` in it names no other file.
 - **Keeps a symlinked key file out of git, link and target.** `git add .` stages a
   `.env.keys` that is a symlink as the link itself, and the file it points to as a file of
   its own when that is in a repository. Each gets its `.gitignore` entry and the check, in
@@ -102,7 +107,7 @@ exit code (dotenvx can exit `0` without encrypting):
   a broken link, and dotenvx writes the next private key in its place, where
   `git commit -a` commits it; its `git rm --cached` runs in the link's folder and names
   the link. When the target is the file git tracks, the error names it and says where to
-  run `git rm --cached`, `git -C keys rm --cached -- .env.keys` say.
+  run `git rm --cached`, `git -C keys --literal-pathspecs rm --cached -- .env.keys` say.
 - **Refuses a value dotenvx would cut at a `#`.** dotenvx ends an unquoted value at its
   first `#` and keeps the rest of the line as a comment, while python-dotenv (and so
   envdrift) starts a comment only at a `#` after whitespace. `DB_PASSWORD=hunter2#Spring2024!`
@@ -143,7 +148,17 @@ exit code (dotenvx can exit `0` without encrypting):
   name dotenvx gives the file (`DOTENV_PRIVATE_KEY_<ENV>` for `.env.<env>`,
   `DOTENV_PRIVATE_KEY` for `.env`, `DOTENV_PRIVATE_KEY_PROD_EU` for `.env.prod.eu.west`),
   and writes that key's public key into the header, exactly as dotenvx itself would.
-  A header for another key is corrected while the file holds no encrypted value yet.
+  A header for another key is corrected while the file holds no encrypted value yet,
+  unless correcting it would drop or change a line python-dotenv reads as a variable,
+  other than the header's own (a dropped line that sets a header's name counts too), or
+  change a value an expansion such as `${API_KEY:-x}` reads from the header. dotenvx reads a backtick-quoted header value across lines, and
+  python-dotenv takes no backtick as a quote, so the line after it can be a variable the
+  app loads (`KEY=` included), even one a later line sets again. A name alone on a line is
+  a variable too: python-dotenv reads it as unset, so it hides an earlier value of the
+  name, and what an expansion of the name gives depends on the environment. Such a line
+  is dropped with the header only when no other line sets that name and no expansion
+  reads it. Otherwise the command refuses (`could not rewrite it safely`) and changes
+  nothing.
   The command refuses, with both files left as they were, when that name holds more
   than one different key, when the value is not a key dotenvx can use (`is not a valid
   dotenvx key`), when the file is already encrypted under another public key, or when it
