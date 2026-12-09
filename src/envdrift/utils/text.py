@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from rich.text import Span, Text
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 # CSI escape sequences (colors, styles, cursor control). Go CLIs that log
 # through zerolog's console writer, such as gitleaks and Infisical, emit them
@@ -22,6 +27,15 @@ _SLOT_MARK = "\ue000"
 # files and to editors. str.splitlines() also breaks at \v, \f, \x1c-\x1e, \x85,
 # U+2028 and U+2029 (#937).
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+# A command a message gives the user to run is in backticks (`git add .`), or is one of
+# envdrift's own in single quotes ('envdrift push'). An apostrophe starts none.
+_QUOTED_COMMAND_RE = re.compile(r"'(?:envdrift|git|dotenvx|sops) [^'\n]+'")
+# The quotes ``path_word`` puts around a word, and what comes before one that starts a
+# quoted part of a word: ``'my dir/.env'``, ``"my dir\.env"``, ``'it'"'"'s.env'``.
+_SHELL_QUOTES = "'\""
+_BEFORE_A_QUOTE = " `='\""
+_SPACES_RE = re.compile(r" +")
 
 # How many lines a finding filter keeps what it read from. A scanner reports the findings on one
 # line together, so a few lines are enough to read each long line once, however many findings it
@@ -135,3 +149,125 @@ def _shift_span(span: Span, offset: int, grow: int) -> Span:
     if span.start <= offset:
         return Span(span.start, span.end + grow, span.style)
     return Span(span.start + grow, span.end + grow, span.style)
+
+
+def break_outside_commands(text: Text, width: int) -> Text:
+    """``text`` with each line wider than ``width`` cells broken at spaces outside its commands.
+
+    Rich breaks a line wider than the console at a space by writing a newline there. A
+    command copied from the terminal took that newline along, so the shell ran it without
+    its tail, or with a newline in a quoted path (#1101). Here a line is broken only at the
+    spaces outside the commands it holds (:func:`_command_spans`), before the word that would
+    take it past ``width``: prose breaks where Rich breaks it. A command or a word wider than
+    ``width`` stays whole on a line of its own. Printed with ``soft_wrap=True``, Rich leaves
+    that line as it is and the terminal wraps it on screen without a newline, so it copies
+    as one line. The newlines in ``text``, the spaces that start a line, and the styles stay.
+    """
+    plain = text.plain
+    cuts: list[int] = []
+    start = 0
+    for line in plain.split("\n"):
+        cuts += [start + cut for cut in _line_cuts(line, width)]
+        start += len(line) + 1
+    if not cuts:
+        return text
+    # The pieces alternate: the text to keep, then the spaces a newline replaces.
+    return text.blank_copy("\n").join(list(text.divide(cuts))[::2])
+
+
+def _line_cuts(line: str, width: int) -> list[int]:
+    """Where ``line`` is broken: the start and end of each run of spaces a newline replaces."""
+    commands = _command_spans(line)
+    gaps = [
+        match.span()
+        for match in _SPACES_RE.finditer(line)
+        if 0 < match.start() < match.end() < len(line)
+        and not any(first < match.start() < last for first, last in commands)
+    ]
+    cuts: list[int] = []
+    row = 0  # where the line being filled starts
+    for index, (gap_start, gap_end) in enumerate(gaps):
+        word_end = gaps[index + 1][0] if index + 1 < len(gaps) else len(line)
+        if cell_len(line[row:word_end]) > width:
+            cuts += [gap_start, gap_end]
+            row = gap_end
+    return cuts
+
+
+def _command_spans(line: str) -> list[tuple[int, int]]:
+    """Where each command in ``line`` starts and ends, as ``(start, end)`` offsets."""
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(line):
+        end = _command_end(line, index)
+        if end is None:
+            index += 1
+        else:
+            spans.append((index, end))
+            index = end
+    return spans
+
+
+def _command_end(line: str, start: int) -> int | None:
+    """Where the command that starts at ``line[start]`` ends, or None when none starts there."""
+    if line[start] != "`":
+        match = _QUOTED_COMMAND_RE.match(line, start)
+        return match.end() if match else None
+    if not _starts_command(line, start):
+        return None
+    return _closing_backtick(line, start)
+
+
+def _in_a_word(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _starts_command(line: str, index: int) -> bool:
+    """Whether the backtick at ``line[index]`` starts a word, as a command's first one does.
+
+    A backtick in a path is inside a word (my` dir/.env), so it starts no command, while a
+    command can follow a space or punctuation: ``Run:`git add .``.
+    """
+    after = line[index + 1 : index + 2]
+    return (index == 0 or not _in_a_word(line[index - 1])) and after.strip() not in ("", "`")
+
+
+def _ends_command(line: str, index: int) -> bool:
+    """Whether the backtick at ``line[index]`` ends a word, as a command's last one does."""
+    after = line[index + 1 : index + 2]
+    return not line[index - 1].isspace() and not (after and _in_a_word(after))
+
+
+def _closing_backtick(line: str, start: int) -> int | None:
+    """The end of the command in backticks that opens at ``line[start]``, or None.
+
+    A path that ``path_word`` quotes can hold a backtick, as in
+    ``envdrift decrypt 'my` dir/.env'``, and that one does not end the command: the end is the
+    first backtick outside a quoted part of a word that ends a word (#1101). When a quote
+    never closes, the command ends at the first backtick that ends a word.
+    """
+    end = _first_end(line, _unquoted_backticks(line, start))
+    if end is None:
+        end = _first_end(line, (i for i in range(start + 1, len(line)) if line[i] == "`"))
+    return None if end is None else end + 1
+
+
+def _first_end(line: str, backticks: Iterable[int]) -> int | None:
+    """The first of ``backticks``, indexes into ``line``, that can end a command, or None."""
+    return next((index for index in backticks if _ends_command(line, index)), None)
+
+
+def _unquoted_backticks(line: str, start: int) -> Iterator[int]:
+    """The index of each backtick after ``line[start]`` outside a quoted part of a word.
+
+    A quote that follows a letter is an apostrophe and quotes nothing (`` `can't` ``).
+    """
+    quote = ""
+    for index in range(start + 1, len(line)):
+        char = line[index]
+        if quote:
+            quote = "" if char == quote else quote
+        elif char == "`":
+            yield index
+        elif char in _SHELL_QUOTES and line[index - 1] in _BEFORE_A_QUOTE:
+            quote = char

@@ -792,7 +792,7 @@ def test_verify_vault_import_error(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("envdrift.vault.get_vault_client", _raise)
 
     errors: list[str] = []
-    monkeypatch.setattr(f"{ENC_MOD}.print_error", lambda msg: errors.append(str(msg)))
+    monkeypatch.setattr(f"{ENC_MOD}.print_error", lambda msg, **_kw: errors.append(str(msg)))
 
     result = _verify_decryption_with_vault(
         env_file=env_file,

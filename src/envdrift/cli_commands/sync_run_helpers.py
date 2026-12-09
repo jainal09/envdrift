@@ -89,7 +89,8 @@ def _raise_hook_errors(config_file: Path | None, *, verify: bool = False) -> Non
         return
     errors = ensure_git_hook_setup(config_file=config_file)
     for error in errors:
-        print_error(error)
+        # An error can name what to install (pip install pyyaml): never broken (#1101).
+        print_error(error, soft_wrap=True)
     if errors:
         raise typer.Exit(code=1)
 

@@ -247,7 +247,8 @@ def _create_vault_client(provider: str, settings: _VaultSettings) -> Any:
     try:
         return get_vault_client(provider, **_vault_client_kwargs(settings))
     except (ImportError, ValueError) as exc:
-        print_error(str(exc))
+        # An ImportError names the extra to install: never broken at the width (#1101).
+        print_error(str(exc), soft_wrap=isinstance(exc, ImportError))
         raise typer.Exit(code=1) from None
 
 

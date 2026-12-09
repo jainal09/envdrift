@@ -34,6 +34,7 @@ from envdrift.agent.registry import (
 )
 from envdrift.cli_commands.agent_utils import parse_agent_running_status, warn_registry_corruption
 from envdrift.config import EnvdriftConfig, find_config, load_config
+from envdrift.output.rich import print_command
 from envdrift.utils.text import styled_text
 
 # emoji=False so a `:fire:`-like project path is printed as it is.
@@ -188,7 +189,7 @@ def _report_post_register_guidance(config_path: Path | None, auto_enable: bool) 
     """
     if config_path is None:
         console.print("\n[yellow]⚠[/yellow] No envdrift.toml found in this project.")
-        console.print("  Run [bold]envdrift init[/bold] to create one.")
+        print_command(console, "  Run [bold]envdrift init[/bold] to create one.")
         return
     if not auto_enable:
         return
@@ -286,7 +287,7 @@ def list_registered() -> None:
     if not projects:
         console.print("[dim]No projects registered.[/dim]")
         console.print("\nTo register a project:")
-        console.print("  [bold]envdrift agent register[/bold] [PATH]")
+        print_command(console, "  [bold]envdrift agent register[/bold] [PATH]")
         return
 
     table = Table(title="Registered Projects")
@@ -337,18 +338,18 @@ def _report_agent_state(agent_status: str, version: str | None, detail: str | No
             console.print(Text(f"   Version: {version}"))
     elif agent_status == "stopped":
         console.print("[red]⭕ Agent is stopped[/red]")
-        console.print("   Run [bold]envdrift-agent start[/bold] to start it")
+        print_command(console, "   Run [bold]envdrift-agent start[/bold] to start it")
     elif agent_status == "not_installed":
         console.print("[yellow]⚠ Agent is not installed[/yellow]")
-        console.print("   Run [bold]envdrift install agent[/bold] to install it")
+        print_command(console, "   Run [bold]envdrift install agent[/bold] to install it")
     elif agent_status == "broken":
         console.print("[red]✗ Agent binary is installed but cannot run[/red]")
         if detail:
             console.print(Text(f"   {detail}"))
-        console.print("   Run [bold]envdrift install agent --force[/bold] to reinstall it")
+        print_command(console, "   Run [bold]envdrift install agent --force[/bold] to reinstall it")
     elif agent_status == "error":
         console.print("[yellow]⚠ Agent status check failed[/yellow]")
-        console.print("   Run [bold]envdrift-agent status[/bold] for details")
+        print_command(console, "   Run [bold]envdrift-agent status[/bold] for details")
     else:
         console.print("[yellow]⚠ Unable to determine agent status[/yellow]")
 

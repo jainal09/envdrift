@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from envdrift.output.rich import console, print_warning
+from envdrift.output.rich import console, print_message, print_warning
 from envdrift.utils.text import styled_text
 
 if TYPE_CHECKING:
@@ -32,11 +32,12 @@ class _LockPartialContext:
 def _lock_secrets_only_environment(env_config: Any, context: _LockPartialContext) -> None:
     from envdrift.core.partial_encryption import PartialEncryptionError, push_secrets_only
 
-    console.print(
+    print_message(
         styled_text(
             "  [dim]=[/dim] {} [dim]- skipped (secrets-only, managed by 'envdrift push')[/dim]",
             env_config.secrets_dir,
-        )
+        ),
+        console,
     )
     context.partial.secrets_only_skipped += 1
     try:
@@ -65,7 +66,8 @@ def _encrypt_partial_secret(
     try:
         encrypt_secret_file(env_config)
     except SkipWorktreeKeptError as exc:
-        console.print(styled_text("  [red]![/red] {} [red]- {}[/red]", secret_file, exc))
+        # The error gives the command that lifts the mark: never broken across lines (#1101).
+        print_message(styled_text("  [red]![/red] {} [red]- {}[/red]", secret_file, exc), console)
         context.state.errors.append(f"{secret_file}: {exc}")
         context.state.error_count += 1
 
@@ -101,7 +103,10 @@ def _lock_partial_secret(
     try:
         _encrypt_partial_secret(env_config, secret_file, context)
     except PartialEncryptionError as exc:
-        console.print(styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc))
+        # The error can tell the user what to run: never broken across lines (#1101).
+        print_message(
+            styled_text("  [red]![/red] {} [red]- error: {}[/red]", secret_file, exc), console
+        )
         context.state.errors.append(f"{secret_file}: encryption failed - {exc}")
         context.state.error_count += 1
         return "failed"
