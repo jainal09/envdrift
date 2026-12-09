@@ -197,7 +197,7 @@ class TestDecryptSnapshotRestore:
         # path). git writes the file itself, so the failing Python write above
         # does not get in its way.
         assert f"`git update-index --no-skip-worktree {tracked_file}`" in flat
-        assert f"`git checkout -- {tracked_file}`" in flat
+        assert f"`git --literal-pathspecs checkout -- {tracked_file}`" in flat
         _git(repo, "update-index", "--no-skip-worktree", str(tracked_file))
         _git(repo, "checkout", "--", str(tracked_file))
         assert tracked_file.read_bytes() == _ENCRYPTED
@@ -264,7 +264,7 @@ class TestDecryptSnapshotRestore:
 
         assert "could not be marked skip-worktree" in flat, flat
         assert "a plain `git add .` WILL stage it" in flat, flat
-        assert f"`git checkout -- {tracked_file}`" in flat, flat
+        assert f"`git --literal-pathspecs checkout -- {tracked_file}`" in flat, flat
         # The advice works once the other git process is done.
         lock.unlink()
         _git(tracked_file.parent, "checkout", "--", str(tracked_file))
@@ -430,7 +430,7 @@ class TestRecoveryAdviceActsOnTheFileThePlaintextIsIn:
         commands = _recovery_commands(note)
         assert commands == (
             "git -C shared update-index --no-skip-worktree production.secret",
-            "git -C shared checkout -- production.secret",
+            "git -C shared --literal-pathspecs checkout -- production.secret",
         ), note
         _run_each(tmp_path, *commands)
         assert _flag(tmp_path, "shared/production.secret") == "H"
@@ -467,7 +467,7 @@ class TestRecoveryAdviceActsOnTheFileThePlaintextIsIn:
         commands = _recovery_commands(note)
         assert commands == (
             "git -C sub update-index --no-skip-worktree .env.secret",
-            "git -C sub checkout -- .env.secret",
+            "git -C sub --literal-pathspecs checkout -- .env.secret",
         ), note
         _run_each(tmp_path, *commands)
         assert _flag(tmp_path / "sub", ".env.secret") == "H"

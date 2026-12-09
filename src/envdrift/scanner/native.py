@@ -384,27 +384,36 @@ def _too_large_warning(file_path: Path, cwd: Path) -> str:
     )
 
 
-def _untrack_command(key_file: Path) -> str:
+def untrack_command(key_file: Path) -> str:
     """The ``git rm --cached`` that untracks the file git tracks for the key file ``key_file``.
 
-    It names ``key_file`` by its path, which guard renames to the path it shows: the staged
-    file's, for a copy ``guard --staged`` scans. Reached through a symlink, though, the file
-    git tracks is the one the link leads to (``git_tracks`` follows it), and the command
-    named the link, so it matched no file git tracks and the key stayed in the index. Then
-    it names that file in its own folder, and runs git there (``git -C``), where git finds
-    the repository that tracks it, as encrypt's advice does (#1057). git reads the path
-    literally (``--literal-pathspecs``): read as a pathspec, ``svc*/.env.keys`` also matched
-    ``svc-other/.env.keys`` in a git newer than 2.43.
+    That is the file itself, or, reached through a symlink, the one the link leads to
+    (``git_tracks`` follows it). The command names it in its own folder and runs git there
+    (``git -C``), where git finds the repository that tracks it, as encrypt's advice does
+    (#1057). Named by its path from the working directory, a key file in a submodule was
+    refused by the superproject's git, and one below a symlinked folder was named through
+    the link, as guard shows it, which matched no file git tracks: either way the key stayed
+    in the index (#1122). Guard renames no word of this command, which names neither of
+    those paths whole; ``guard --staged`` names the staged file's folder in place of its
+    copy's (``untrack_in``). git reads the name literally (``--literal-pathspecs``): read as
+    a pathspec, ``svc*/.env.keys`` also matched ``svc-other/.env.keys`` in a git newer than
+    2.43.
     """
-    if not any(path.is_symlink() for path in (key_file, *key_file.parents)):
-        return f"git --literal-pathspecs rm --cached {path_word(key_file)}"
     target = _resolved(key_file) or key_file
     try:
         folder = target.parent.relative_to(Path.cwd().resolve())
     except (ValueError, OSError):  # not below the working directory: named in full
         folder = target.parent
+    return untrack_in(folder, target.name)
+
+
+def untrack_in(folder: Path, name: str) -> str:
+    """The ``git rm --cached`` of the file ``name`` in ``folder``, run by git in ``folder``.
+
+    ``folder`` as it is shown: ``Path()`` for the working directory, where plain ``git`` runs.
+    """
     git = "git" if folder == Path() else f"git -C {path_word(folder)}"
-    return f"{git} --literal-pathspecs rm --cached {path_word(target.name)}"
+    return f"{git} --literal-pathspecs rm --cached {path_word(name)}"
 
 
 class _FileListError(Exception):
@@ -947,14 +956,14 @@ class NativeScanner(ScannerBackend):
         # stages it (git_tracks reads the index, which covers both: the index of the
         # file's repository, not one a git hook exported). Either way it bypasses the
         # env-file/pattern checks below. When git cannot tell, git_tracks raises
-        # GitError and the scan fails (#1016). The command names the file git tracks
-        # (_untrack_command), each word as one shell word, so it runs as printed: the
-        # name alone missed a key file in another folder, and a path with a space split
-        # in two (#1000). The description ends with the note for a word a Windows shell
-        # still changes in double quotes.
+        # GitError and the scan fails (#1016). The command names the file git tracks, in
+        # its folder (untrack_command), each word as one shell word, so it runs as
+        # printed: the name alone missed a key file in another folder, and a path with a
+        # space split in two (#1000). The description ends with the note for a word a
+        # Windows shell still changes in double quotes.
         if self._is_private_key_file(file_path):
             if git_tracks(file_path, env=without_git_location()):
-                untrack = _untrack_command(file_path)
+                untrack = untrack_command(file_path)
                 findings.append(
                     ScanFinding(
                         file_path=file_path,

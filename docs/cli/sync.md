@@ -35,6 +35,19 @@ When a mapping's keys file is a symlink (for example to a shared keys file outsi
 service folder), `sync` writes the key to the file the link points to and keeps the
 symlink intact.
 
+### The keys file stays out of git
+
+Each keys file `sync` writes holds a private key, so `sync` makes git ignore it, as
+[`encrypt`](encrypt.md) and [`lock`](lock.md) do: it adds the file to the repository's
+`.gitignore` (saying so) and then asks git whether it ignores it. It does so even when the
+sync stops part way (an error on another mapping, a Ctrl-C). An entry has no effect on a
+file git already tracks, nor on one that a later `!` rule re-includes (in a deeper
+`.gitignore`, say), so in those cases `sync` exits 1 and names the file: for a committed
+keys file it says which `git rm --cached` to run, to commit that and to rotate the keys
+its history holds, and for a `!` rule it says to remove or narrow it. A `.gitignore` that
+cannot be read or written is an error too. A keys file the sync did not change (its key
+already matched the vault) gets no entry, and `--verify` writes nothing, so it adds none.
+
 ## Options
 
 ### `--config`, `-c`
@@ -557,6 +570,7 @@ Sync completed with errors
 | 1    | `--schema` without `--validate-schema` (the schema would not be used)       |
 | 1    | `--check-decryption`: any decryption test failed (even without `--ci`)     |
 | 1    | `--check-decryption`: dotenvx is not installed (nothing can be verified)    |
+| 1    | git would stage a keys file sync wrote (it tracks it, or a `!` rule re-includes it) |
 
 ## Authentication
 
@@ -588,7 +602,8 @@ For `sync`, the only supported authentication method is the `VAULT_TOKEN` enviro
 - `.env.keys` files are created with `600` permissions (owner read/write only)
 - Backups are created before updates
 - Never commit `.env.keys` to version control
-- Add `.env.keys` to your `.gitignore`
+- `sync` adds each keys file it writes to `.gitignore`, and exits 1 when git would still
+  stage it (see [The keys file stays out of git](#the-keys-file-stays-out-of-git))
 
 ## See Also
 
