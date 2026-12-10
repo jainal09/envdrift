@@ -1,5 +1,29 @@
 # Changelog
 
+## [11.1.13](https://github.com/jainal09/envdrift/compare/v11.1.12...v11.1.13) (2026-12-09)
+
+
+### Bug Fixes
+
+* **dotenvx:** decrypt a file whose name ends with whitespace ([6e72910](https://github.com/jainal09/envdrift/commit/6e729105cd74d636cf72f64342c5d13040fcdea1))
+* **encrypt:** keep every line python-dotenv reads when rewriting a key header ([6e72910](https://github.com/jainal09/envdrift/commit/6e729105cd74d636cf72f64342c5d13040fcdea1))
+* **encrypt:** keep the leading space of a path dotenvx and .gitignore read ([6e72910](https://github.com/jainal09/envdrift/commit/6e729105cd74d636cf72f64342c5d13040fcdea1))
+* **encrypt:** refuse a path dotenvx would read as another file ([6e72910](https://github.com/jainal09/envdrift/commit/6e729105cd74d636cf72f64342c5d13040fcdea1))
+* **git:** drop GIT_INTERNAL_SUPER_PREFIX with the other repository-local variables ([068fe84](https://github.com/jainal09/envdrift/commit/068fe84547f7f02d3c65a7d1847e067589605865))
+* **guard:** run the committed-key `git rm --cached` in the key file's own folder ([7e3a3de](https://github.com/jainal09/envdrift/commit/7e3a3dee9aa98c527ed0bd34b73328b5b0f343aa))
+* **keys:** read the file name literally in the printed untrack and checkout commands ([7e3a3de](https://github.com/jainal09/envdrift/commit/7e3a3dee9aa98c527ed0bd34b73328b5b0f343aa))
+* **output:** keep a command inside a message on one line at any terminal width ([b547a73](https://github.com/jainal09/envdrift/commit/b547a7370b6d11b15d8f3caa658f9dfab87ac88c))
+* **push:** report a skip-worktree mark git keeps when push runs in a commit's hook ([068fe84](https://github.com/jainal09/envdrift/commit/068fe84547f7f02d3c65a7d1847e067589605865))
+* **sync:** find dotenvx for --check-decryption where the check runs it ([6e72910](https://github.com/jainal09/envdrift/commit/6e729105cd74d636cf72f64342c5d13040fcdea1))
+* **sync:** make git ignore the keys file that sync and pull write ([7e3a3de](https://github.com/jainal09/envdrift/commit/7e3a3dee9aa98c527ed0bd34b73328b5b0f343aa))
+* **validate:** check the default factories and defaults the app runs at startup ([2d558a7](https://github.com/jainal09/envdrift/commit/2d558a72843fcf3f28247067473328432b351376))
+* **validate:** count an encrypted nested key that a model reads through an alias choice or path ([1cad917](https://github.com/jainal09/envdrift/commit/1cad917606b19a919755b82209198f91b5e66bb9))
+* **validate:** do not count an unprefixed field name as an extra under env_prefix ([2d558a7](https://github.com/jainal09/envdrift/commit/2d558a72843fcf3f28247067473328432b351376))
+* **validate:** fail a file when building the model raises a non-validation error ([2d558a7](https://github.com/jainal09/envdrift/commit/2d558a72843fcf3f28247067473328432b351376))
+* **validate:** judge an error at an input key two fields read on the value the model reads ([1cad917](https://github.com/jainal09/envdrift/commit/1cad917606b19a919755b82209198f91b5e66bb9))
+* **validate:** name a default_factory default instead of showing PydanticUndefined ([2d558a7](https://github.com/jainal09/envdrift/commit/2d558a72843fcf3f28247067473328432b351376))
+* **validate:** read a multi-part AliasPath field as pydantic-settings decodes and merges it ([1cad917](https://github.com/jainal09/envdrift/commit/1cad917606b19a919755b82209198f91b5e66bb9))
+
 ## [11.1.12](https://github.com/jainal09/envdrift/compare/v11.1.11...v11.1.12) (2026-12-02)
 
 
