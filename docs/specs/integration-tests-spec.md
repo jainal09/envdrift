@@ -45,7 +45,7 @@ job reads a secret again, or if the compose stack requires a variable to be set.
 # kept identical to the integration-tests.yml CI service containers (#500)
 services:
   moto:
-    image: motoserver/moto:5.2.6
+    image: motoserver/moto:5.2.7
     ports:
       - "4566:4566"
     environment:
