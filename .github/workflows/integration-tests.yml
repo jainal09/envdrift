@@ -55,7 +55,7 @@ jobs:
     # Service containers for integration tests
     services:
       moto:
-        image: motoserver/moto:5.2.6 # Keep in sync with tests/docker-compose.test.yml
+        image: motoserver/moto:5.2.7 # Keep in sync with tests/docker-compose.test.yml
         ports:
           - 4566:4566
         env:
