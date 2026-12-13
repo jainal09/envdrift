@@ -733,6 +733,22 @@ def _unconsumed_field_entries(
     ]
 
 
+def _dropped_by_filtering(name: str, schema: SchemaMetadata) -> bool:
+    """Whether ``dotenv_filtering`` keeps the undeclared ``name`` from the model.
+
+    ``DotEnvSettingsSource`` passes on no undeclared name under ``"only_existing"``, and
+    under ``"match_prefix"`` only one that starts with ``env_prefix``, read in the model's
+    case policy. So ``extra="forbid"`` never sees the others: validate counted each as an
+    extra and failed a file the app loads (#1166).
+    """
+    if schema.dotenv_filtering == "only_existing":
+        return True
+    if schema.dotenv_filtering != "match_prefix":
+        return False
+    prefix = _normalize_env_name(schema.env_prefix, schema.case_sensitive)
+    return not _normalize_env_name(name, schema.case_sensitive).startswith(prefix)
+
+
 def _check_extra_vars(
     env_file: EnvFile,
     schema: SchemaMetadata,
@@ -747,7 +763,9 @@ def _check_extra_vars(
     init -> encrypt -> validate loop on an extra="forbid" schema (#472).
     Empty-valued unassigned variables are also skipped, matching
     ``DotEnvSettingsSource`` (#953), as are exploded ``env_nested_delimiter``
-    variables consumed by complex fields.
+    variables consumed by complex fields. Under ``extra="forbid"``, a name
+    ``dotenv_filtering`` keeps from the model is a warning, as an extra the model
+    ignores is (``_dropped_by_filtering``).
     """
     nested_prefixes = _all_nested_prefixes(schema)
     extra = {
@@ -757,6 +775,9 @@ def _check_extra_vars(
     }
     if schema.extra_policy == "forbid":
         extra.update(entry.env_var.name for entry in _unconsumed_field_entries(schema, env_by_name))
+        dropped = sorted(name for name in extra if _dropped_by_filtering(name, schema))
+        extra.difference_update(dropped)
+        result.warnings.extend(f"Extra variable '{name}' not in schema" for name in dropped)
     if not extra:
         return
     if schema.extra_policy == "forbid":

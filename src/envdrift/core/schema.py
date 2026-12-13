@@ -574,6 +574,10 @@ class SchemaMetadata:
     # and the modules of that dir the import ran, as it left them, by name.
     service_dir: str | None = None
     service_modules: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Mirrors SettingsConfigDict(dotenv_filtering=...): which undeclared .env names the dotenv
+    # source passes on to the model. "only_existing" passes none, and "match_prefix" only
+    # those that start with ``env_prefix`` (#1166).
+    dotenv_filtering: str | None = None
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -987,6 +991,7 @@ def _extract_model_config(
         env_nested_max_split=_optional_int(_config_value(model_config, "env_nested_max_split")),
         env_parse_none_str=parse_none_str,
         enable_decoding=enable_decoding,
+        dotenv_filtering=_non_empty_str(_config_value(model_config, "dotenv_filtering")),
     )
     schema.has_constraints = _config_has_constraints(model_config, schema)
     return schema, binding_cfg

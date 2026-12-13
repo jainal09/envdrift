@@ -171,6 +171,65 @@ def test_a_field_name_under_an_env_prefix_is_no_extra(
     assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
 
 
+class _OnlyExistingForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="forbid", dotenv_filtering="only_existing")
+    port: int = 1
+
+
+class _MatchPrefixForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+class _CaseSensitiveMatchPrefixForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", case_sensitive=True, extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "extra", "dropped"),
+    [
+        # only_existing: the source passes on the fields' own values and no other name.
+        (_OnlyExistingForbidSettings, "UNKNOWN=1\nPORT=5\n", set(), ["UNKNOWN"]),
+        (_OnlyExistingForbidSettings, "ZED=1\nALPHA=1\n", set(), ["ALPHA", "ZED"]),
+        # match_prefix: it passes on a name that starts with the env_prefix, and drops the rest.
+        (_MatchPrefixForbidSettings, "UNKNOWN=1\nAPP_PORT=5\n", set(), ["UNKNOWN"]),
+        (_MatchPrefixForbidSettings, "APP_OTHER=1\nAPP_PORT=5\n", {"APP_OTHER"}, []),
+        (_MatchPrefixForbidSettings, "app_other=1\nUNKNOWN=1\n", {"app_other"}, ["UNKNOWN"]),
+        # The prefix is matched in the model's case policy.
+        (_CaseSensitiveMatchPrefixForbidSettings, "app_other=1\n", set(), ["app_other"]),
+        (_CaseSensitiveMatchPrefixForbidSettings, "APP_OTHER=1\n", {"APP_OTHER"}, []),
+        # Without the option, the source passes every name on.
+        (_PrefixedForbidSettings, "UNKNOWN=1\nAPP_PORT=5\n", {"UNKNOWN"}, []),
+    ],
+)
+def test_a_name_dotenv_filtering_drops_is_no_extra(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    extra: set[str],
+    dropped: list[str],
+) -> None:
+    """``dotenv_filtering`` says which undeclared names the dotenv source passes on (#1166).
+
+    validate did not read it, counted every undeclared name as an extra, and under
+    ``extra="forbid"`` failed a file the app loads. A name the source drops is a warning, as
+    one the model ignores is under ``extra="ignore"``; one it passes on still fails the file.
+    """
+    _without_env(monkeypatch, "PORT", "APP_PORT", "APP_OTHER", "UNKNOWN", "ALPHA", "ZED")
+    expected_valid = not extra
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+    assert result.warnings == [f"Extra variable '{name}' not in schema" for name in dropped]
+
+
 class _Opts(BaseModel):
     host: str
     port: int

@@ -45,6 +45,13 @@ Type validation mirrors what the real app does at startup:
   (or `"all"`), `port` binds `MYAPP_PORT` under `env_prefix="MYAPP_"`, so the app skips
   `PORT=5`, which sets neither `port` nor an extra. Under `"alias"`, `port` binds `PORT`
   itself.
+- `SettingsConfigDict(dotenv_filtering=...)` decides which undeclared names
+  `DotEnvSettingsSource` passes on to the model, and so which of them `extra="forbid"`
+  rejects. With `"only_existing"` it passes on none. With `"match_prefix"` it passes on
+  only those that start with `env_prefix`, matched in any case unless
+  `case_sensitive=True`: under `env_prefix="MYAPP_"`, `MYAPP_OTHER=1` still fails the file
+  and `UNKNOWN=1` does not. A name the source drops is reported as a warning, as an extra
+  variable is under `extra="ignore"`.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
