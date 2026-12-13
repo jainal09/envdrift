@@ -10,10 +10,13 @@ them literally, and a failed download's description stays red.
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import io
 import json
+import os
 import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -232,3 +235,106 @@ def test_install_agent_names_the_destination_when_the_error_names_no_file(
     # The console wraps the long temp path mid-word, so whitespace is dropped.
     printed = "".join(capsys.readouterr().out.split())
     assert "".join(f"File System Error: {reason}".split()) in printed
+
+
+# The agent, as a script: it records each subcommand it is run with beside itself, says it
+# is running, and fails its own ``install``, as where auto-start cannot be set up.
+_AGENT = """\
+#!/bin/sh
+echo "$1" >> "$0.ran"
+[ "$1" = status ] && echo "Running: true"
+[ "$1" != install ]
+"""
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("sh") is None, reason="pastes the commands into a POSIX shell"
+)
+def test_install_agent_prints_commands_that_run_from_a_folder_with_a_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The agent's path was printed unquoted, so the shell ran ``<folder>/my`` (#1175).
+
+    A local release is downloaded, verified and moved into ``my agent dir`` for real, then
+    installed over with ``--force`` while the agent says it runs. Each ``<agent> <subcommand>``
+    the CLI suggests is pasted into ``sh``, and has to reach the agent.
+    """
+    sh = shutil.which("sh")
+    assert sh is not None
+    install_path = tmp_path / "my agent dir" / "envdrift-agent"
+    install_path.parent.mkdir()
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "envdrift-agent-linux-amd64").write_text(_AGENT, encoding="utf-8")
+    digest = hashlib.sha256(_AGENT.encode()).hexdigest()
+    (release / "checksums.txt").write_text(
+        f"{digest}  envdrift-agent-linux-amd64\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PATH", str(install_path.parent))  # where --force finds the agent
+    monkeypatch.setattr("envdrift.cli_commands.install._detect_platform", lambda: "linux-amd64")
+    monkeypatch.setattr("envdrift.cli_commands.install._get_install_path", lambda: install_path)
+    monkeypatch.setattr(
+        "envdrift.cli_commands.install._resolve_agent_release_url",
+        lambda: (release.as_uri(), (release / "checksums.txt").as_uri()),
+    )
+
+    results = [
+        _invoke("install", "agent", "--skip-register"),
+        _invoke("install", "agent", "--skip-register", "--force"),
+    ]
+
+    assert [result.exit_code for result in results] == [0, 0], [r.output for r in results]
+    commands = [
+        line.split(": ")[-1].strip()
+        for result in results
+        for line in result.output.splitlines()
+        if line.endswith((" install", " start", " stop"))
+    ]
+    assert [command.split()[-1] for command in commands] == [
+        *("install", "start"),
+        *("stop", "install", "start"),
+    ]
+    record = install_path.with_name("envdrift-agent.ran")
+    record.write_text("", encoding="utf-8")
+    for command in commands:
+        subprocess.run([sh, "-c", command], check=False, capture_output=True, timeout=30)
+    assert record.read_text(encoding="utf-8").split() == [c.split()[-1] for c in commands]
+
+
+@pytest.mark.parametrize(
+    ("path", "word", "notes"),
+    [
+        (r"C:\Users\ann\agent.exe", r"C:\Users\ann\agent.exe", []),
+        (
+            r"C:\Users\Ann Lee\agent.exe",
+            r'"C:\Users\Ann Lee\agent.exe"',
+            ["In PowerShell, put `& `"],
+        ),
+        (
+            r"C:\Users\A %B% C\agent.exe",
+            r'"C:\Users\A %B% C\agent.exe"',
+            ["In PowerShell, put `& `", "A name in a command here holds `%`"],
+        ),
+    ],
+    ids=["plain", "a-space", "a-percent-sign"],
+)
+def test_a_windows_agent_command_says_what_its_shells_need(
+    monkeypatch: pytest.MonkeyPatch, path: str, word: str, notes: list[str]
+):
+    """cmd.exe runs a path in double quotes; PowerShell runs one only after ``&``, and
+    cmd.exe expands ``%NAME%`` inside them. A path that needs no quotes needs no note.
+    """
+    from envdrift.cli_commands import install
+    from envdrift.utils import shell
+
+    out = io.StringIO()
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    monkeypatch.setattr(install, "console", Console(file=out, width=250, color_system=None))
+
+    install._print_agent_command("  [bold]{} start[/bold]", path)
+
+    command, *rest = out.getvalue().splitlines()
+    assert command == f"  {word} start"
+    assert bool(rest) is bool(notes)
+    for note in notes:
+        assert note in " ".join(rest)

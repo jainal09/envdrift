@@ -73,8 +73,9 @@ brackets and backslashes in them are never read as terminal styling, so
 too.
 
 A command that envdrift suggests you run, such as the `Run:` line of `encrypt --check`,
-the repair steps of `decrypt --verify-vault`, the next step `init` prints or the fix in a
-`guard` finding, names each path and value as one shell word, so it runs as printed when
+the repair steps of `decrypt --verify-vault`, the next step `init` prints, the agent commands
+`install agent` prints or the fix in a `guard` finding, names each path and value as one shell
+word, so it runs as printed when
 you paste it. A word that needs quotes gets them: single quotes on Linux and macOS
 (`'my dir/.env.production'`), double quotes on Windows (`"my dir\.env.production"`). On
 Windows that includes a word that starts with `~`, which PowerShell 7.6 reads as your home
@@ -82,7 +83,9 @@ folder (`"~\.env"`). A quoted word that ends in `\` gets it doubled, which keeps
 closing quote a quote (`"\\server\my share\\"`), and so does a double quote in a word, which a
 git ref can hold (`"release""blue"`). A path that starts with `-` gets a leading
 `./` (`.\` on Windows), so the command does not read it as an option, and so does one that
-starts with `:`, which git reads as pathspec magic.
+starts with `:`, which git reads as pathspec magic. Where the quoted word is the program to
+run, as in the agent commands, cmd.exe runs it as printed and PowerShell only after `&`: a
+note under the command says so.
 
 A suggested command is never broken across two lines at the terminal's width, however long its
 paths are: copied in two pieces, it ran without its tail, or with a line break in a quoted
