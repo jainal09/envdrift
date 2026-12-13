@@ -221,7 +221,9 @@ the value of a sensitive field `api_key` under the default case-insensitive matc
 `MYAPP_TOK` is the value of `alias="TOK"` when `env_prefix_target` is `"alias"` or `"all"`.
 A variable named exactly like a sensitive field (`DB_PASSWORD` there) is checked as well,
 even though the app does not read it under that prefix: by its name it holds that secret,
-so `--check` does not let it stay in plaintext.
+so `--check` does not let it stay in plaintext. Under `env_nested_delimiter`, a nested
+variable of a sensitive field is checked too: `DB__PASSWORD` for a model field `db`, and
+`CONFIG__VALUE` for a field read by `AliasPath("CONFIG", "value")`.
 
 With `--check`, a schema that cannot be imported fails the check with exit code 1 and
 `Could not load schema: …`: without it the check cannot tell which values the schema

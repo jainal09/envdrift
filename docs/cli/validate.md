@@ -465,7 +465,9 @@ envdrift validate .env.production -s config.settings:ProductionSettings --no-che
 When enabled, unencrypted sensitive fields are reported as **warnings** (not errors). Use `envdrift encrypt --check` for strict encryption enforcement.
 Sensitive fields are matched by every validation alias when present, so aliased
 fields (including all `AliasChoices` candidates) are not also reported as unmarked
-sensitive.
+sensitive. Under `env_nested_delimiter`, a plaintext nested variable counts for its
+sensitive field too: `DB__PASSWORD` for a model field `db`, and `CONFIG__VALUE` for a
+field read by `AliasPath("CONFIG", "value")`.
 
 ### `--fix`
 
