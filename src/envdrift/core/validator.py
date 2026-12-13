@@ -705,7 +705,9 @@ def _check_extra_vars(
     if schema.extra_policy == "forbid":
         result.extra_vars = extra
         return
-    for var_name in extra:
+    # A set iterates in hash-seed order, so the same file warned in a
+    # different order on every process (#1167).
+    for var_name in sorted(extra):
         result.warnings.append(f"Extra variable '{var_name}' not in schema")
 
 
