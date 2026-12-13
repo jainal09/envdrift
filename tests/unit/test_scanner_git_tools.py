@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from envdrift.scanner.git_secrets import (
     _existing_binary,
     _get_git_secrets_commit,
     _installed_binary,
+    _portable_pattern,
     get_venv_bin_dir,
 )
 
@@ -1156,6 +1158,7 @@ class TestGitSecretsScan:
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list
                 MagicMock(returncode=0, stdout="", stderr=""),  # --register-aws
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(
                     returncode=1,
                     stdout="secrets.env:1:AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
@@ -1228,15 +1231,17 @@ class TestGitSecretsScan:
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list (path1)
                 MagicMock(returncode=0, stdout="", stderr=""),  # --register-aws (path1)
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 RuntimeError("unexpected"),  # --scan (path1) — skipped
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list (path2)
                 MagicMock(returncode=0, stdout="", stderr=""),  # --register-aws (path2)
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(returncode=0, stdout="", stderr=""),  # --scan (path2)
             ]
             scanner = GitSecretsScanner(auto_install=False)
             result = scanner.scan([path1, path2])
         assert result.error == f"git-secrets could not scan {path1}: unexpected"
-        assert mock_run.call_count == 6  # confirms path2 was actually scanned
+        assert mock_run.call_count == 8  # confirms path2 was actually scanned
         assert result.files_scanned == 2  # both files counted; proves the loop continued past path1
 
     def test_scan_finds_parent_git_root(self, tmp_path: Path) -> None:
@@ -1293,12 +1298,13 @@ class TestGitSecretsScan:
                     stdout="secrets.patterns=A3T[A-Z0-9]AKIA...",
                     stderr="",
                 ),  # --list — AWS pattern already present
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(returncode=0, stdout="", stderr=""),  # --scan
             ]
             scanner = GitSecretsScanner(auto_install=False, register_aws=True)
             result = scanner.scan([tmp_path])
         assert result.error is None
-        assert mock_run.call_count == 2  # --list + --scan only
+        assert mock_run.call_count == 3  # --list + the patterns + --scan only
 
     def test_scan_register_aws_disabled_skips_registration(self, tmp_path: Path) -> None:
         """Test scan never calls --register-aws when register_aws=False."""
@@ -1309,12 +1315,13 @@ class TestGitSecretsScan:
         ):
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(returncode=0, stdout="", stderr=""),  # --scan
             ]
             scanner = GitSecretsScanner(auto_install=False, register_aws=False)
             result = scanner.scan([tmp_path])
         assert result.error is None
-        assert mock_run.call_count == 2  # --list + --scan, no --register-aws
+        assert mock_run.call_count == 3  # --list + the patterns + --scan, no --register-aws
 
     def test_scan_stderr_findings_are_deduped(self, tmp_path: Path) -> None:
         """Test scan does not duplicate findings that appear in both stdout and stderr."""
@@ -1327,6 +1334,7 @@ class TestGitSecretsScan:
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list
                 MagicMock(returncode=0, stdout="", stderr=""),  # --register-aws
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(
                     returncode=1, stdout=finding_line, stderr=finding_line
                 ),  # --scan (same finding in both streams)
@@ -1657,7 +1665,7 @@ class TestGitSecretsScanExtra:
             # Scanning a sub-directory — not a file, so path.is_file() is False
             result = scanner.scan([subdir])
         assert result.error is None
-        assert mock_run.call_count == 2  # --list + --scan (git root in parent)
+        assert mock_run.call_count == 3  # --list + the patterns + --scan (git root in parent)
 
     def test_scan_unique_stderr_finding_is_appended(self, tmp_path: Path) -> None:
         """Test scan appends a stderr finding that is not already in all_findings."""
@@ -1669,6 +1677,7 @@ class TestGitSecretsScanExtra:
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list
                 MagicMock(returncode=0, stdout="", stderr=""),  # --register-aws
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 # returncode=0 → stdout not parsed; stderr has a new finding
                 MagicMock(
                     returncode=0,
@@ -1690,8 +1699,78 @@ class TestGitSecretsScanExtra:
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout="", stderr=""),  # --list (no AWS)
                 RuntimeError("register-aws exploded"),  # --register-aws fails
+                MagicMock(returncode=1, stdout="", stderr=""),  # git config: the patterns
                 MagicMock(returncode=0, stdout="", stderr=""),  # --scan proceeds
             ]
             scanner = GitSecretsScanner(auto_install=False, register_aws=True)
             result = scanner.scan([tmp_path])
         assert result.error is None
+
+
+class TestPortablePatterns:
+    """The POSIX spelling of GNU's class escapes, which macOS's ``git grep -E`` does not read (#1199)."""
+
+    @pytest.mark.parametrize(
+        ("pattern", "portable"),
+        [
+            (r"password\s*=\s*\S+", "password[[:space:]]*=[[:space:]]*[^[:space:]]+"),
+            (r"\w+@\W", "[_[:alnum:]]+@[^_[:alnum:]]"),
+            # A backslash in a bracket expression is a backslash, and starts no escape.
+            (r"[\s,]x\s", r"[\s,]x[[:space:]]"),
+            (r"[^]\s]\s", r"[^]\s][[:space:]]"),
+            (r"[[:digit:]\s]\s", r"[[:digit:]\s][[:space:]]"),
+            # An escaped backslash or bracket is not the start of an escape or an expression.
+            (r"a\\s", r"a\\s"),
+            (r"\[\s\]", r"\[[[:space:]]\]"),
+            (r"[A-Z0-9]{16}\.\-", r"[A-Z0-9]{16}\.\-"),
+        ],
+    )
+    def test_portable_pattern(self, pattern: str, portable: str) -> None:
+        assert _portable_pattern(pattern) == portable
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    def test_scan_environment_adds_the_stored_patterns_that_change(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real git config: only a pattern with an escape is added, after the variables set."""
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+        for pattern in (r"password\s*=\s*\S+", "AKIA[A-Z0-9]{16}", r"token\s*=\s*\S+"):
+            subprocess.run(
+                ["git", "config", "--add", "secrets.patterns", pattern],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+            )
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)  # this machine's own patterns
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Test")
+        scanner = GitSecretsScanner(auto_install=False)
+
+        extra = scanner._portable_patterns_env(tmp_path, dict(os.environ))
+
+        assert extra == {
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_1": "secrets.patterns",
+            "GIT_CONFIG_VALUE_1": "password[[:space:]]*=[[:space:]]*[^[:space:]]+",
+            "GIT_CONFIG_KEY_2": "secrets.patterns",
+            "GIT_CONFIG_VALUE_2": "token[[:space:]]*=[[:space:]]*[^[:space:]]+",
+        }
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    def test_scan_environment_adds_nothing_without_an_escape(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "--add", "secrets.patterns", "AKIA[A-Z0-9]{16}"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+        scanner = GitSecretsScanner(auto_install=False)
+
+        assert scanner._portable_patterns_env(tmp_path, dict(os.environ)) == {}

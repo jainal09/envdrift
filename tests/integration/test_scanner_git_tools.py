@@ -9,6 +9,7 @@ Tests for:
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shutil
@@ -233,18 +234,6 @@ class TestScannerDetection:
                 pytest.fail(f"Invalid JSON output: {result.stdout[:200]}")
 
 
-class _MissingGitSecretsMatchesError(AssertionError):
-    """The scan succeeded and returned the incomplete result tracked in #1199."""
-
-
-_macos_missing_matches = pytest.mark.xfail(
-    sys.platform == "darwin",
-    reason="macOS git grep misses git-secrets patterns with GNU regex extensions (#1199)",
-    strict=False,
-    raises=_MissingGitSecretsMatchesError,
-)
-
-
 @pytest.mark.integration
 @pytest.mark.skipif(not _GIT_SECRETS_AVAILABLE, reason="git-secrets binary not installed")
 class TestGitSecretsRealBinary:
@@ -301,7 +290,6 @@ class TestGitSecretsRealBinary:
         assert any("aws" in f.rule_id for f in result.findings), result.findings
         assert (hook_repo / ".git" / "config").read_text() == hook_config
 
-    @_macos_missing_matches
     def test_scan_grades_an_aws_secret_access_key_critical(self, scanner_test_env):
         """git-secrets' AWS provider also flags a secret access key: CRITICAL like gitleaks."""
         work_dir = scanner_test_env["work_dir"]
@@ -314,10 +302,6 @@ class TestGitSecretsRealBinary:
         result = scanner.scan([work_dir])
 
         assert result.error is None
-        if not result.findings:
-            raise _MissingGitSecretsMatchesError(
-                "git-secrets did not match the AWS secret access key"
-            )
         assert [(f.rule_id, f.severity) for f in result.findings] == [
             ("git-secrets-aws-secret-key", FindingSeverity.CRITICAL)
         ]
@@ -350,7 +334,6 @@ class TestGitSecretsRealBinary:
         assert result.findings, "git-secrets reported no history finding"
         assert {f.file_path for f in result.findings} == {work_dir / "prod" / "app.env"}
 
-    @_macos_missing_matches
     def test_scan_grades_a_hash_rocket_secret_access_key_critical(self, scanner_test_env):
         """Puppet, Ruby and PHP assign with ``=>``, which git-secrets' AWS pattern matches too.
 
@@ -368,16 +351,11 @@ class TestGitSecretsRealBinary:
 
         assert result.error is None
         graded = {f.file_path.name: (f.rule_id, f.severity) for f in result.findings}
-        if not graded:
-            raise _MissingGitSecretsMatchesError(
-                "git-secrets did not match any hash-rocket assignments"
-            )
         assert graded == dict.fromkeys(
             ("puppet.pp", "ruby.rb", "php.php"),
             ("git-secrets-aws-secret-key", FindingSeverity.CRITICAL),
         )
 
-    @_macos_missing_matches
     def test_scan_grades_a_region_name_as_a_password_not_an_aws_key(self, scanner_test_env):
         """A flagged line holding the letters "asia" is not an AWS key: HIGH, not CRITICAL.
 
@@ -401,13 +379,53 @@ class TestGitSecretsRealBinary:
 
         assert result.error is None
         graded = {f.file_path.name: (f.rule_id, f.severity) for f in result.findings}
-        aws_finding = {"aws.cfg": ("git-secrets-aws-access-key", FindingSeverity.CRITICAL)}
-        if graded == aws_finding:
-            raise _MissingGitSecretsMatchesError("git-secrets matched only the AWS access key ID")
         assert graded == {
-            **aws_finding,
+            "aws.cfg": ("git-secrets-aws-access-key", FindingSeverity.CRITICAL),
             "region.cfg": ("git-secrets-password", FindingSeverity.HIGH),
         }
+
+    def test_scan_gives_git_grep_each_pattern_in_its_posix_spelling(
+        self, scanner_test_env, monkeypatch
+    ):
+        """git grep also gets ``\\s`` and ``\\S`` as ``[[:space:]]`` and ``[^[:space:]]``.
+
+        ``git grep -E`` reads a pattern with the platform's regex library, and macOS's does
+        not read GNU's class escapes: the AWS patterns and this one matched nothing there
+        (#1199). git's trace2 log says which pattern the grep that git-secrets ran was given.
+        """
+        work_dir = scanner_test_env["work_dir"]
+        self._init_repo_with_aws_patterns(work_dir)
+        subprocess.run(
+            ["git", "secrets", "--add", r"password\s*=\s*\S+"],
+            cwd=str(work_dir),
+            check=True,
+            capture_output=True,
+        )
+        (work_dir / "region.cfg").write_text("password=asia-northeast1\n")
+        events = work_dir.parent / "trace2.json"
+        monkeypatch.setenv("GIT_TRACE2_EVENT", str(events))
+
+        result = GitSecretsScanner(auto_install=False, register_aws=True).scan([work_dir])
+
+        assert result.error is None
+        assert [f.file_path.name for f in result.findings] == ["region.cfg"]
+        logged = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+        greps = [e["argv"] for e in logged if e["event"] == "start" and "grep" in e["argv"]]
+        assert len(greps) == 1, greps
+        patterns = greps[0][greps[0].index("-nwHEI") + 2].split("|")
+        assert r"password[[:space:]]*=[[:space:]]*[^[:space:]]+" in patterns
+        # The AWS secret access key pattern of --register-aws, around its assignment sign.
+        assert any("[[:space:]]*(:" in pattern for pattern in patterns), patterns
+        # The stored patterns are still given as they are, and the repository keeps them.
+        assert r"password\s*=\s*\S+" in patterns
+        stored = subprocess.run(
+            ["git", "config", "--get-all", "secrets.patterns"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "[[:space:]]" not in stored
 
     def test_scan_clean_repo_has_no_findings(self, scanner_test_env):
         """scan() of a repo without secrets yields no findings and no error."""
