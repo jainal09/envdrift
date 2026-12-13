@@ -490,6 +490,20 @@ DATABASE_URL=
 ```
 
 A missing optional variable is written commented out, with its default (`# WORKERS=4`).
+The default is written as text the app reads back as that default once the line is
+uncommented: JSON for a `list`, `dict`, `tuple`, `set` or nested model
+(`# TAGS=["a", "b"]`, not Python's `['a', 'b']`, which is not JSON and stops the app), and
+the value of an `Enum` member (`# COLOR=red`). `validate` reads each text the way it reads
+a value of the file, and shows a default only when one reads back as it. A `SecretStr`
+default is printed by pydantic only as its mask, which is no such text. Nor has a default
+of a type `validate` does not check (`Any`) one, or a complex default under
+`enable_decoding=False`. The line is then written with no value, under a comment:
+
+```text
+# default: not shown (validate found no .env text the app reads back as it)
+# PASSWORD=
+```
+
 The template does not call a `default_factory` to show the default it makes: the line is
 `# TAGS=`, under a `# default: from default_factory` comment. Validation itself still
 calls the factory of a field the file leaves unset, in the model it builds, as the app's
@@ -642,6 +656,9 @@ MISSING OPTIONAL VARIABLES (have defaults):
 A default that a `default_factory` makes is shown as `(default: from default_factory)`:
 `-v` does not call the factory to show it. Validation itself still calls the factory of a
 field the file leaves unset, in the model it builds, as the app's startup does.
+
+`-v` prints a default as Python prints it (`['a', 'b']` for a list), which is not always
+the text a `.env` line takes. The `--fix` template writes the line to paste.
 
 ## Schema Requirements
 

@@ -16,18 +16,30 @@ from inside the JSON value of ``PAYLOAD``: a filled ``PAYLOAD=`` line failed to 
 from __future__ import annotations
 
 import io
+from datetime import timedelta
+from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import pytest
 from dotenv import dotenv_values
-from pydantic import AliasChoices, AliasPath, Field, create_model
-from pydantic_settings import BaseSettings
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    Field,
+    SecretStr,
+    ValidationError,
+    create_model,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from typer.testing import CliRunner
 
 from envdrift.cli import app
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import Validator
+from tests.validator_helpers import _without_env
 
 runner = CliRunner()
 
@@ -398,3 +410,153 @@ def test_a_field_only_a_json_value_sets_gets_a_comment_and_no_line(default: obje
     note = "# token is not in this template: pydantic-settings reads it only from inside"
     assert f"{note} a JSON value of 'PAYLOAD'" in template.splitlines(), template
     assert dotenv_values(stream=io.StringIO(template)) == {}
+
+
+class _Point(BaseModel):
+    x: int = 1
+    y: int = 2
+
+
+class _Color(Enum):
+    RED = "red"
+
+
+class _TypedDefaults(BaseSettings):
+    """One optional field for each kind of default, and the line the template writes for it."""
+
+    tags: list[str] = ["a", "b"]
+    limits: dict[str, int] = {"cpu": 2}
+    pair: tuple[int, int] = (1, 2)
+    origin: _Point = _Point()
+    color: _Color = _Color.RED
+    blob: bytes = b"abc"
+    debug: bool = True
+    timeout: timedelta = timedelta(seconds=30)
+    data_dir: Path = Field(default="/data")
+
+
+_DEFAULT_LINES = {
+    "tags": '# tags=["a", "b"]',
+    "limits": '# limits={"cpu": 2}',
+    "pair": "# pair=[1, 2]",
+    "origin": '# origin={"x": 1, "y": 2}',
+    "color": "# color=red",
+    "blob": "# blob=abc",
+    # str() of these reads back as the default, so they stay as they were.
+    "debug": "# debug=True",
+    "timeout": "# timeout=0:00:30",
+    "data_dir": "# data_dir=/data",
+}
+_NOT_SHOWN = "# default: not shown (validate found no .env text the app reads back as it)"
+
+
+@pytest.mark.parametrize("name", list(_DEFAULT_LINES))
+def test_an_uncommented_default_loads_as_the_field_s_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """The template wrote each default with ``str()``: ``# tags=['a', 'b']`` (#1165).
+
+    Uncommented, that line stopped the app (``SettingsError``: a complex field is read as
+    JSON), as ``Color.RED`` did for an Enum (its value is ``red``), and ``b'abc'`` loaded as
+    other bytes. Each line is loaded by the real settings class, on its own.
+    """
+    _without_env(monkeypatch, *_DEFAULT_LINES)
+    env_file = tmp_path / ".env"
+    template = template_for(_TypedDefaults).splitlines()
+    line = next(line for line in template if line.startswith(f"# {name}="))
+
+    env_file.write_text(line.removeprefix("# ") + "\n", encoding="utf-8")
+    loaded = _TypedDefaults(_env_file=env_file)
+
+    assert loaded.model_fields_set == {name}
+    assert loaded.model_dump() == _TypedDefaults(_env_file=None).model_dump()
+    assert line == _DEFAULT_LINES[name]
+
+
+class _UnshownDefaults(BaseSettings):
+    model_config = SettingsConfigDict(enable_decoding=False)
+
+    password: SecretStr = SecretStr("dev-password")
+    port: int = Field(default="eighty", validate_default=False)
+    anything: Any = "abc"
+    hosts: list[str] = ["a"]
+
+
+@pytest.mark.parametrize(
+    ("name", "old_text"),
+    [
+        # The mask of a secret, which the app takes as the secret itself.
+        ("password", "**********"),
+        # A default its own type rejects: the app holds it unvalidated.
+        ("port", "eighty"),
+        # With decoding off the app gives the list field the text, which is no list.
+        ("hosts", "['a']"),
+    ],
+)
+def test_a_default_no_text_reads_back_as_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, old_text: str
+) -> None:
+    """``# password=**********`` passed validate, and the app ran with that password (#1165).
+
+    The template shows a default only as text the app reads back as that default.
+    """
+    _without_env(monkeypatch, *_UnshownDefaults.model_fields)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{name}={old_text}\n", encoding="utf-8")
+    default = getattr(_UnshownDefaults(_env_file=None), name)
+    try:
+        assert getattr(_UnshownDefaults(_env_file=env_file), name) != default
+    except ValidationError:
+        pass  # the old line stopped the app
+
+    template = template_for(_UnshownDefaults).splitlines()
+
+    at = template.index(f"# {name}=")
+    assert template[at - 1] == _NOT_SHOWN
+    assert old_text not in "\n".join(template)
+
+
+def test_a_default_of_a_type_validate_does_not_check_is_not_shown() -> None:
+    """validate has no reading of text for ``Any``, so it cannot tell the default reads back."""
+    template = template_for(_UnshownDefaults).splitlines()
+
+    assert template[template.index("# anything=") - 1] == _NOT_SHOWN
+
+
+TYPED_SETTINGS = """\
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env")
+
+    app_name: str
+    tags: list[str] = ["a", "b"]
+"""
+
+
+def test_validate_passes_the_file_its_own_template_makes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filled in and uncommented, the template failed the validate that wrote it (#1165)."""
+    monkeypatch.chdir(tmp_path)
+    _without_env(monkeypatch, "app_name", "tags")
+    (tmp_path / "fix_1165.py").write_text(TYPED_SETTINGS, encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    command = ["validate", ".env", "--schema", "fix_1165:Settings", "--no-check-encryption"]
+
+    first = runner.invoke(app, [*command, "--fix"])
+    assert first.exit_code == 0, first.output
+    template = template_of(first.output).splitlines()
+    assert '# tags=["a", "b"]' in template, template
+    filled = [
+        line.removeprefix("# ") + ("x" if line == "app_name=" else "")
+        for line in template
+        if "=" in line
+    ]
+    env_file.write_text("\n".join(filled) + "\n", encoding="utf-8")
+    second = runner.invoke(app, [*command, "--ci"])
+
+    assert second.exit_code == 0, second.output
+    assert "Validation PASSED" in " ".join(second.output.split())

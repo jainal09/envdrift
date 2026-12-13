@@ -72,6 +72,7 @@ from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
     _peel_annotation_step,
+    _resolve_adapter,
     _root_model_field,
     _unwrap_annotation,
     coerce_env_value,
@@ -537,6 +538,62 @@ def _factory_note(fm: FieldMetadata | None) -> list[str]:
     factory, which is the app's code (#1099).
     """
     return ["# default: from default_factory"] if fm and fm.default_factory is not None else []
+
+
+_DEFAULT_NOT_SHOWN = "# default: not shown (validate found no .env text the app reads back as it)"
+
+
+def _default_spellings(
+    adapter: pydantic.TypeAdapter[Any], default: Any, held: Any
+) -> Iterator[str]:
+    """The texts to try for a default: ``str()`` of it, then pydantic's JSON form of it."""
+    yield str(default)
+    as_json = adapter.dump_python(held, mode="json", warnings=False)
+    yield as_json if isinstance(as_json, str) else json.dumps(as_json)
+
+
+def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
+    """The .env text the app reads back as ``fm``'s default, or None when validate finds none.
+
+    ``str()`` of the default where that reads back as it, as for a plain scalar, else
+    pydantic's JSON form of it. ``str()`` alone wrote ``['a', 'b']`` for a list and
+    ``Color.RED`` for an Enum member, which stopped the app once the line was uncommented,
+    and a ``SecretStr`` as its mask, which the app took as the secret (#1165). The text is
+    read as validate reads a value of the file (``coerce_env_value``) and compared with the
+    default as the model holds it, since ``BaseSettings`` validates a default. A type of
+    the app's own can raise anything there: its default is not shown.
+    """
+    adapter = _resolve_adapter(fm.field_type, fm.type_metadata)
+    if adapter is None:
+        return None
+    options = EnvDecodeOptions(
+        enable_decoding=schema.enable_decoding, parse_none_str=schema.env_parse_none_str
+    )
+    try:
+        held = adapter.validate_python(fm.default)
+        for text in _default_spellings(adapter, fm.default, held):
+            read = coerce_env_value(fm.field_type, text, fm.type_metadata, options)
+            if read.status == "ok" and read.value == held:
+                return text
+    except Exception:  # validating, serializing or comparing a value of the app's own type
+        return None
+    return None
+
+
+def _default_lines(env_key: str, fm: FieldMetadata | None, schema: SchemaMetadata) -> list[str]:
+    """The comment lines the --fix template writes for a missing optional variable.
+
+    Its default as the text ``_default_text`` finds, else a line with no value, under a
+    comment saying why none is shown.
+    """
+    if fm is None or fm.default is None:
+        note = _factory_note(fm)
+    elif (text := _default_text(fm, schema)) is not None:
+        return _comment_lines(f"{env_key}={text}")
+    else:
+        note = [_DEFAULT_NOT_SHOWN]
+    # A quoted key can span lines: each of them stays a comment.
+    return [*note, *_comment_lines(f"{env_key}=")]
 
 
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
@@ -5228,7 +5285,8 @@ class Validator:
             comment saying so instead of a line that binds nothing (#951 review). Each line of
             a description or a default is a comment: a default spanning lines left its later
             lines live (#1010). A default a `default_factory` makes is named in a comment of
-            its own: the factory is not called to show it (#1099).
+            its own: the factory is not called to show it (#1099). A default is written as
+            text the app reads back as it, or not shown (``_default_text``, #1165).
         """
         lines = []
 
@@ -5254,15 +5312,10 @@ class Validator:
                 env_key, no_key_note = _template_key(var_name, field_meta)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
-                default = field_meta.default if field_meta else None
                 if env_key is None:
                     lines.extend(no_key_note)
-                elif default is not None:
-                    lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
-                    lines.extend(_factory_note(field_meta))
-                    # A quoted key can span lines: each of them stays a comment.
-                    lines.extend(_comment_lines(f"{env_key}="))
+                    lines.extend(_default_lines(env_key, field_meta, schema))
                 lines.append("")
 
         return "\n".join(lines)
