@@ -65,3 +65,33 @@ def test_looking_for_dotenvx_does_not_fail_on_a_home_it_cannot_write(no_dotenvx:
         monkeypatch.setenv(name, str(blocked))
 
     assert DotenvxWrapper().is_installed() is False
+
+
+@pytest.mark.parametrize("blocked", [False, True], ids=["fresh-home", "home-it-cannot-write"])
+def test_looking_for_sops_creates_nothing_and_fails_on_no_home(
+    no_dotenvx: Path, monkeypatch, blocked: bool
+):
+    """The sops lookup made the user bin folder too, and crashed where it could not (#1185).
+
+    ``encrypt`` with the sops backend asks whether sops is installed: it reports the missing
+    binary, with the home as it was, and with no ``NotADirectoryError`` from a home that is
+    a file.
+    """
+    from typer.testing import CliRunner
+
+    from envdrift.cli import app
+
+    if blocked:
+        home = no_dotenvx / "file"
+        home.write_text("not a folder\n", encoding="utf-8")
+        for name in ("HOME", "USERPROFILE", "APPDATA"):
+            monkeypatch.setenv(name, str(home))
+    Path(".env").write_text("API_TOKEN=value\n", encoding="utf-8")
+    before = sorted(no_dotenvx.iterdir())
+
+    result = CliRunner().invoke(app, ["encrypt", ".env", "--backend", "sops"])
+
+    assert result.exit_code == 1, result.output
+    assert not isinstance(result.exception, OSError), repr(result.exception)
+    assert "sops is not installed" in " ".join(result.output.split()).lower()
+    assert sorted(no_dotenvx.iterdir()) == before

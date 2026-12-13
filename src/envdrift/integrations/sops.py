@@ -57,7 +57,12 @@ SOPS_DOWNLOAD_URLS = {
 
 
 def get_sops_path() -> Path:
-    bin_dir = get_venv_bin_dir()
+    """Where the sops binary is installed: the virtual environment's bin, else the user's.
+
+    It only looks, so it creates no folder, and cannot fail on a home it cannot write
+    (#1185): the install creates the folder it writes to.
+    """
+    bin_dir = get_venv_bin_dir(create=False)
     binary_name = "sops.exe" if platform.system() == "Windows" else "sops"
     return bin_dir / binary_name
 
