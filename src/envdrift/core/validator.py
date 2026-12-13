@@ -4914,6 +4914,16 @@ def _moved_entry(entries: Mapping[str, Any], writer: str, reader: str) -> dict[s
     return moved
 
 
+# Why the file fails when the model pass raised ``RecursionError`` outside the model's build:
+# decoding or copying a JSON value nested too deeply did, which ended validate with no result
+# for the file, or for the files after it (#1201). The value is not named: it may be a secret.
+_MODEL_CHECK_RECURSED = (
+    "checking this file against the model raised RecursionError, as a value nested too "
+    "deeply for envdrift to decode or copy does, so the model's own validators could not "
+    "judge this file"
+)
+
+
 class Validator:
     """Validate .env files against Pydantic schemas."""
 
@@ -4989,7 +4999,10 @@ class Validator:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
         with service_dir_on_path(schema.service_dir, schema.service_modules):
-            self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
+            try:
+                self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
+            except RecursionError:
+                result.type_errors.setdefault(MODEL_ERROR_KEY, _MODEL_CHECK_RECURSED)
 
         # Determine overall validity
         # Note: unencrypted_secrets are warnings, not errors
@@ -5212,7 +5225,9 @@ class Validator:
         )
         values, outcome = _with_factory_ciphertexts(trial, values, ciphertext_fields, result)
         nested_state.model_input = values
-        given = _fresh_input(values)  # a mode="before" validator may change what it gets
+        # A mode="before" validator may change what it gets. Only the checks of an encrypted
+        # value as None read the copy, and copying a deeply nested value raises (#1201).
+        given = _fresh_input(values) if placed else values
         try:
             built = _built(outcome, model, values, bool(placed))
             _report_lost_stand_ins(built, placed, result)

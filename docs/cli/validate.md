@@ -58,6 +58,14 @@ Type validation mirrors what the real app does at startup:
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
   `SettingsConfigDict(enable_decoding=False)` are respected so custom `mode="before"`
   validators receive raw strings when decoding is disabled.
+- A JSON value nested too deeply for Python's `json.loads` stops the app with a
+  `RecursionError`, so it fails its field, and the message does not print the value. The
+  depth differs by Python version (3.11 stops near 1000 levels, later versions parse far
+  deeper), and `validate` judges with the Python it runs on. A value the app loads passes at
+  any depth. The one exception is a schema with validators of its own and an encrypted value
+  in the same file: `validate` then copies the model's input, and when that copy or a decode
+  inside the model checks raises `RecursionError`, the file fails with a `Model validation`
+  error that says so. The run goes on to the next file either way.
 - `SettingsConfigDict(env_nested_delimiter="__")` (and `env_nested_max_split`) explodes
   nested variables (`DATABASE__URL`, `DATABASE__POOL_SIZE`) into complex fields, satisfying
   required nested models without flagging the exploded names as extra variables and

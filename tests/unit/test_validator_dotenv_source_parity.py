@@ -7,7 +7,6 @@ write one input key were written in the wrong order.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -2385,25 +2384,6 @@ class _NullableChoiceSettings(BaseSettings):
     )
 
 
-class _DeepListSettings(BaseSettings):
-    deep: list[Any] = Field(default_factory=list)
-
-
-_DEEP_JSON = "[" * 5000 + "]" * 5000
-
-
-def _json_parses(text: str) -> bool:
-    """Whether this Python's ``json.loads`` parses ``text``, as the app must to start on it.
-
-    Python 3.11's decoder raises ``RecursionError`` at a depth 3.14's parses.
-    """
-    try:
-        json.loads(text)
-    except RecursionError:
-        return False
-    return True
-
-
 # Shapes validate still judges unlike the app, each filed: the case, and why.
 _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
     "union-member-path": (
@@ -2442,10 +2422,6 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
         ),
         "an encrypted first choice that can decrypt to null (see #1197)",
     ),
-    "deeply-nested-json": (
-        _AppCase(_DeepListSettings, ["DEEP=" + _DEEP_JSON], "", _json_parses(_DEEP_JSON)),
-        "a deeply nested JSON value raises RecursionError in validate (see #1201)",
-    ),
 }
 
 
@@ -2459,7 +2435,7 @@ def test_the_app_s_verdict_on_each_filed_alias_shape(
 ) -> None:
     """The app's own verdict on each filed shape, unmarked: a change in it fails here, not as
     the expected failure of the validate test below (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
 
     assert _app_loads(case.settings_cls, tmp_path, _gap_lines(case, case.plain)) is case.app_loads
 
@@ -2475,7 +2451,7 @@ def test_validate_judges_each_filed_alias_shape_as_the_app_does(
     monkeypatch: pytest.MonkeyPatch, case: _AppCase
 ) -> None:
     """validate's verdict on each filed shape, which should be the app's (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
 
     result = _validate(case.settings_cls, _gap_lines(case, _dotenvx_ciphertext(8)))
 
@@ -3030,6 +3006,129 @@ def test_a_value_nested_too_deeply_to_parse_fails_its_field(
     assert result.valid is False
     assert "Expected valid JSON in PAYLOAD" in message, message
     assert "[[" not in message, message
+
+
+class _DeepListSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+
+
+class _DeepBesideSecretSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+    token: str = "none"
+
+    @model_validator(mode="after")
+    def _one_item_at_most(self) -> _DeepBesideSecretSettings:
+        if len(self.deep) > 1:
+            raise ValueError("deep takes one item at most")
+        return self
+
+
+class _DeepNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    deep: dict[str, Any] = Field(default_factory=dict)
+
+
+def _nested_list(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize(
+    ("depth", "loads"),
+    [
+        # copy.deepcopy raised from about 500 levels, far below what any json.loads parses.
+        (600, True),
+        # Python 3.11's json.loads raises RecursionError here, and 3.14's parses.
+        (5000, None),
+        (200000, False),
+    ],
+)
+def test_a_deeply_nested_json_value_gets_the_app_s_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, depth: int, loads: bool | None
+) -> None:
+    """validate raised ``RecursionError`` on it, and checked no later file (#1201).
+
+    It copied the model's input, which no check reads unless a value is encrypted, and the
+    copy raised on a value the app loads. A value this Python's ``json.loads`` cannot parse
+    stops the app with the same error: validate fails its field, naming no value.
+    """
+    _without_env(monkeypatch, "DEEP")
+    text = f"DEEP={_nested_list(depth)}\n"
+    app_loads = _app_loads(_DeepListSettings, tmp_path, text)
+    assert loads in (None, app_loads)
+
+    result = _validate(_DeepListSettings, text)
+
+    assert result.valid is app_loads, sorted(result.type_errors)
+    assert sorted(result.type_errors) == ([] if app_loads else ["deep"])
+    assert "[[" not in " ".join(result.type_errors.values())
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines"),
+    [
+        # A model with a check of its own gets a stand-in for the encrypted TOKEN, and
+        # validate copies its input to run that check again with the value None.
+        (_DeepBesideSecretSettings, f"DEEP={_nested_list(600)}\nTOKEN={{secret}}\n"),
+        # The nested variable leaves the value's JSON to the model pass to decode.
+        (_DeepNestedSettings, "DEEP=" + '{{"a":' * 200000 + "1" + "}}" * 200000 + "\nDEEP__B=1\n"),
+    ],
+    ids=["copied-beside-a-stand-in", "decoded-in-the-model-pass"],
+)
+def test_a_deep_value_the_model_pass_cannot_handle_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], lines: str
+) -> None:
+    """A ``RecursionError`` in the model pass fails the file, unjudged, and names no value (#1201).
+
+    validate cannot copy or decode the value there, so the model's validators do not run:
+    that is no PASS, and it must not end the run for the files after this one.
+    """
+    _without_env(monkeypatch, "DEEP", "TOKEN")
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    message = " ".join(result.type_errors[MODEL_ERROR_KEY].split())
+    assert result.valid is False
+    assert "RecursionError" in message, message
+    assert "could not judge this file" in message, message
+    assert "[[" not in message and '{"a"' not in message, message
+
+
+_DEEP_SCHEMA = """\
+from typing import Any
+
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    deep: list[Any] = []
+"""
+
+
+def test_a_deep_value_in_one_file_does_not_end_the_run_for_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The command ended on the ``RecursionError``, with no result for any file (#1201)."""
+    from typer.testing import CliRunner
+
+    from envdrift.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "200")
+    _without_env(monkeypatch, "DEEP")
+    (tmp_path / "deep_1201.py").write_text(_DEEP_SCHEMA, encoding="utf-8")
+    (tmp_path / "deep.env").write_text(f"DEEP={_nested_list(200000)}\n", encoding="utf-8")
+    (tmp_path / "flat.env").write_text("DEEP=[1]\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["validate", "deep.env", "flat.env", "--schema", "deep_1201:Settings", "--ci"]
+    )
+
+    output = " ".join(result.output.split())
+    assert result.exit_code == 1, output[:2000]
+    assert "deep: Expected valid JSON for complex type" in output, output[:2000]
+    assert "nested too deeply to parse" in output, output[:2000]
+    assert (output.count("Validation FAILED"), output.count("Validation PASSED")) == (1, 1)
+    assert "[[" not in output
 
 
 class _RawFallbackSettings(BaseSettings):
