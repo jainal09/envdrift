@@ -322,7 +322,7 @@ provider = "aws"
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "nonexistent/secret"
@@ -365,7 +365,7 @@ folder_path = "."
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "dummy"
@@ -418,7 +418,7 @@ class TestProfileActivation:
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "main"
@@ -476,7 +476,7 @@ activate_to = ".env.production"
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "main"

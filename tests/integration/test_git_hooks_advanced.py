@@ -22,6 +22,12 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHONPATH = str(REPO_ROOT / "src")
 
+# These tests encrypt with the real dotenvx. Their configs set auto_install, which used to
+# download it into the suite's virtualenv when it was missing (#1174).
+needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
+
 
 def _run_envdrift(
     args: list[str], *, cwd: Path, env: dict[str, str], check: bool = True
@@ -236,6 +242,7 @@ def test_hook_blocks_custom_mapped_env_file(git_hook_env):
     assert "postgresql.env" in combined_output
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_hook_allows_encrypted_commit(git_hook_env):
     """Test that pre-commit hook allows commits with encrypted files.
@@ -402,6 +409,7 @@ def test_hook_refuses_env_keys_file(git_hook_env):
     assert ".env.keys" in (result.stderr + result.stdout)
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_hook_allows_encrypted_secret_with_plaintext_clear(git_hook_env):
     """The real partial-encryption commit: encrypted .secret + plaintext .clear.
@@ -502,6 +510,7 @@ def _remote_has(remote_dir: Path, branch: str) -> subprocess.CompletedProcess:
     return _run_git(args, cwd=remote_dir, check=False)
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_hook_pre_push_lock_check(git_hook_env):
     """The pre-push hook runs lock --check, which refuses a push while a file is plaintext.
@@ -544,6 +553,7 @@ class _PlaintextCommitPushedError(AssertionError):
     """The pre-push hook let a commit that holds a plaintext secret through (#1168)."""
 
 
+@needs_dotenvx
 @pytest.mark.integration
 @pytest.mark.xfail(
     strict=False,
@@ -575,6 +585,7 @@ def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_e
     assert _remote_has(remote_dir, current_branch).returncode != 0, "the remote has the branch"
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_smart_encrypt_dirty_workdir(git_hook_env):
     """Test smart encryption behavior with uncommitted changes in working directory.
@@ -622,6 +633,7 @@ def test_smart_encrypt_dirty_workdir(git_hook_env):
     )
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_smart_encrypt_no_git_repo(tmp_path):
     """Test that smart encryption gracefully handles non-git directories.
@@ -674,6 +686,7 @@ def test_smart_encrypt_no_git_repo(tmp_path):
     assert "encrypted:" in content.lower(), "File should be re-encrypted"
 
 
+@needs_dotenvx
 @pytest.mark.integration
 def test_hook_blocks_env_keys_commit(git_hook_env):
     """Test that pre-commit hook blocks commits containing .env.keys files.
