@@ -21,8 +21,8 @@ These are the conventions we actually enforce — follow them on every change.
 > production-ready, every change is judged by whether it makes the tool *more
 > reliable* — not more capable. Fail loud and fail closed; never report success
 > while the real outcome failed; every bug fix ships a regression test that fails
-> before the fix; no known-broken merges (even in a secondary artifact); fix-or-file
-> pre-existing bugs.
+> before the fix; no known-broken merges (even in a secondary artifact); fix the
+> bugs you find in the same PR.
 >
 > **AGENTS.md is imported above, so it is already in your context** — the full
 > operating guide (verify-then-fix discipline, real-backend battle-testing, the
@@ -44,10 +44,11 @@ These are the conventions we actually enforce — follow them on every change.
   `azure` / `gcp` / `slow`. Container/cred tests must **skip-gate** cleanly when a
   binary or credential is absent (`shutil.which` / `importlib.util.find_spec` /
   `pytest.importorskip`) so the suite is green locally and runs fully in CI.
-- **Every bug fix ships a real regression test.** For a confirmed bug you are
-  *not* fixing in this PR, add a test asserting the correct behavior and mark it
-  `@pytest.mark.xfail(strict=False, reason="… (see #NNN)")`, referencing the
-  filed issue. Flip the `xfail` to a passing assertion in the PR that fixes it.
+- **Every bug fix ships a real regression test.** A bug you find along the way is
+  fixed in the same PR with its own test (see *Bugs found along the way*). Don't add
+  an `xfail` for a bug you are leaving: an `xfail` names an issue, and PRs don't open
+  issues. An existing `xfail` names an open issue; flip it to a passing assertion in
+  the PR that fixes it.
 - **Coverage:** touched files stay **≥ 80%** line coverage (codecov `patch` and
   `project` must stay green). Add focused unit tests for new lines/branches.
 - **CI runs tests two ways.** PR `CI` splits them (`-m "not integration"` then
@@ -83,10 +84,20 @@ These are the conventions we actually enforce — follow them on every change.
   repo-root-relative), but display/scan with paths relative to cwd so output
   stays short and config matching is stable.
 
-## Pre-existing issues
+## Bugs found along the way
 
-If you discover a pre-existing bug while working, **fix it or file a GitHub
-issue** — don't silently leave it. Cite `file:line` and evidence in the issue.
+- **Fix it in the same PR.** A bug in, or next to, the code you are changing gets
+  its own regression test and its own commit in this PR. Don't open an issue for it.
+- **Realism bar.** It is a bug worth a fix when a config or command a user would
+  plausibly write hits it. A shape that only adversarial probing produces (several
+  rare features stacked on one key, a file name nobody has) gets no fix, no test and
+  no review round. If the docs promise otherwise, correct the docs.
+- **Don't open issues from a PR.** A real bug that can't ride along (it needs the
+  maintainer's decision, or it lives in an unrelated subsystem) goes under *Noticed,
+  not fixed* in the PR description, with `file:line` and a minimal repro. The
+  maintainer decides whether it becomes an issue.
+- **Code health has one issue, #1045.** A declined CodeScene finding cites it. A
+  hotspot it doesn't list is added there as a checklist line.
 
 ## Pull requests
 
@@ -103,6 +114,10 @@ issue** — don't silently leave it. Cite `file:line` and evidence in the issue.
   the batch needs goes inside the override block too, and so does a `BREAKING CHANGE:`
   footer a fix carries, right under that fix's header. Put a blank line between one fix
   and the next: without it, release-please gives a footer to the batch's first fix.
+- **Review before the bots do.** Each CodeRabbit finding costs an hour, so its one
+  review should confirm a PR, not find its bugs. Before opening a PR, have the diff
+  read by someone who did not write it (a fresh agent given only the diff and the
+  issues), told to find what a reviewer would. Fix what is real, then open the PR.
 - **Batch review fixes into one commit/push**, resolve threads online on GitHub,
   and wait for CodeRabbit + other bots to finish before pushing again.
 - **Keep docs in sync** — update `docs/` in the same PR as the behavior change.
@@ -201,13 +216,17 @@ These have bitten us in CI or review and aren't obvious from the code alone.
 
 ## CodeRabbit & review bots
 
-- CodeRabbit is rate-limited (~1 review/hour) and **silently skips** the
-  incremental review on commits pushed in a burst — no "skipped" notice. **Green
-  CI + zero unresolved threads does NOT mean it reviewed your latest commits.**
-  Verify by the walkthrough's coverage range: the trailing SHA in
-  `between <40hex> and <40hex>` must equal the PR head
-  (`gh pr view <n> --json headRefOid`). A plain `@coderabbitai review` is a no-op
-  unless auto-review is paused — use `@coderabbitai full review` to force one.
+- **One CodeRabbit review per PR.** CodeRabbit is rate-limited (~1 review/hour, for
+  the whole repo). A PR merges once CodeRabbit has reviewed it, every finding is
+  fixed with a regression test or rebutted with evidence, and its threads are
+  resolved. A push that only fixes those findings needs no second pass: CodeRabbit
+  confirms a fixed thread in its reply, which is not rate-limited. Ask for another
+  review only when a push goes beyond the findings (a new approach, new feature code).
+- **Check that the one review happened.** CodeRabbit **silently skips** commits
+  pushed in a burst or while it is rate-limited — no "skipped" notice. Its
+  walkthrough names the range it read (`between <40hex> and <40hex>`); the trailing
+  SHA must be the head the PR had when you asked. A plain `@coderabbitai review` is a
+  no-op unless auto-review is paused — use `@coderabbitai full review` to force one.
 - Treat any unresolved review thread (CodeRabbit, Greptile, the review-bot) as the
   PR being **incomplete**: fix the underlying bug with a regression test, then
   resolve the thread — never resolve-to-unblock. An `update-branch` merge commit
