@@ -49,9 +49,9 @@ A variable is matched to its field as pydantic-settings matches it: by the field
 `env_prefix_target="all"`) is masked when it is the alias of a sensitive field, and
 compared through that field's type. A name that several fields share is masked when any
 one of them is sensitive, and its values differ when any one of those fields reads them
-differently. Under `env_nested_delimiter`, a nested variable of a sensitive field is masked
-too: `DB__PASSWORD` for a model field `db`, and `CONFIG__VALUE` for a field read by
-`AliasPath("CONFIG", "value")`.
+differently. Under `env_nested_delimiter`, the nested variables of a sensitive field are
+masked too: each `DB__…` variable of a model field `db`, and each `CONFIG__…` variable of a
+field read by `AliasPath("CONFIG", "value")`, `CONFIG__VALUE` and any other under that name.
 
 A schema that cannot be imported fails the command with exit code 1 and
 `Could not load schema: …`, and no value is printed: without the schema, diff cannot
