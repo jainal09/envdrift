@@ -210,9 +210,15 @@ def print_validation_result(
         console.print(f"[bold]Summary:[/bold] {err_count} error(s), {warn_count} warning(s)")
         console.print()
     # --fix writes a template only for a failed report that is missing variables.
-    missing = bool(result.missing_required or result.missing_optional)
-    if not fix and not result.valid and missing:
+    if _should_show_fix_hint(result, fix):
         console.print("[dim]Run with --fix to generate template for missing variables.[/dim]")
+
+
+def _should_show_fix_hint(result: ValidationResult, fix: bool) -> bool:
+    """Whether to show the ``--fix`` hint for this report."""
+    if fix or result.valid:
+        return False
+    return bool(result.missing_required or result.missing_optional)
 
 
 def _default_label(field_meta: FieldMetadata | None) -> str:

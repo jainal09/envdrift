@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from typer.testing import CliRunner
@@ -96,53 +97,6 @@ class Settings(BaseSettings):
 """
 
 
-def test_type_error_does_not_offer_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _write_schema(tmp_path, _TYPE_ERROR)
-    code, output = _validate(tmp_path, monkeypatch, "PORT=nope\n", "--ci", "--no-check-encryption")
-    assert code == 1, output
-    assert "TYPE ERRORS" in output
-    assert HINT not in output
-    assert "Fix template:" not in output
-
-    code, output = _validate(
-        tmp_path, monkeypatch, "PORT=nope\n", "--ci", "--fix", "--no-check-encryption"
-    )
-    assert code == 1, output
-    assert HINT not in output
-    assert "Fix template:" not in output
-
-
-def test_forbidden_extra_does_not_offer_fix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_schema(tmp_path, _EXTRA_FORBID)
-    code, output = _validate(
-        tmp_path, monkeypatch, "APP_NAME=ok\nZEBRA=1\n", "--ci", "--no-check-encryption"
-    )
-    assert code == 1, output
-    assert "EXTRA VARIABLES" in output
-    assert HINT not in output
-
-
-def test_missing_variables_offer_fix_until_it_is_passed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_schema(tmp_path, _MISSING)
-    code, output = _validate(tmp_path, monkeypatch, "PORT=nope\n", "--ci", "--no-check-encryption")
-    assert code == 1, output
-    assert "MISSING REQUIRED" in output
-    assert HINT in output
-    assert "Fix template:" not in output
-
-    code, output = _validate(
-        tmp_path, monkeypatch, "PORT=nope\n", "--ci", "--fix", "--no-check-encryption"
-    )
-    assert code == 1, output
-    assert "Fix template:" in output
-    assert "APP_NAME=" in output
-    assert HINT not in output
-
-
 _OPTIONAL_AND_REQUIRED = """\
 from pydantic_settings import BaseSettings
 
@@ -154,49 +108,69 @@ class Settings(BaseSettings):
 """
 
 
-def test_missing_optional_beside_a_type_error_still_offers_fix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class _FixHintCase(NamedTuple):
+    schema: str
+    env_text: str
+    exit_code: int
+    section: str
+    expect_hint: bool
+    template_snippet: str | None = None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _FixHintCase(_TYPE_ERROR, "PORT=nope\n", 1, "TYPE ERRORS", False),
+            id="type-error",
+        ),
+        pytest.param(
+            _FixHintCase(_EXTRA_FORBID, "APP_NAME=ok\nZEBRA=1\n", 1, "EXTRA VARIABLES", False),
+            id="forbidden-extra",
+        ),
+        pytest.param(
+            _FixHintCase(_MISSING, "PORT=nope\n", 1, "MISSING REQUIRED", True, "APP_NAME="),
+            id="missing-required",
+        ),
+        pytest.param(
+            _FixHintCase(
+                _OPTIONAL_AND_REQUIRED,
+                "APP_NAME=ok\nPORT=nope\n",
+                1,
+                "TYPE ERRORS",
+                True,
+                "# NICKNAME=vault",
+            ),
+            id="missing-optional-beside-type-error",
+        ),
+        pytest.param(
+            _FixHintCase(_OPTIONAL, "APP_NAME=ok\n", 0, "PASSED", False),
+            id="optional-only-passing",
+        ),
+    ],
+)
+def test_fix_hint_and_template_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: _FixHintCase
 ) -> None:
-    """A defaulted gap is part of the template, so the hint stays while the file fails."""
-    _write_schema(tmp_path, _OPTIONAL_AND_REQUIRED)
-    code, output = _validate(
-        tmp_path, monkeypatch, "APP_NAME=ok\nPORT=nope\n", "--ci", "--no-check-encryption"
-    )
-    assert code == 1, output
-    assert HINT in output
+    """Offer ``--fix`` only on failed reports with missing variables, never after ``--fix``."""
+    _write_schema(tmp_path, case.schema)
 
-    code, output = _validate(
-        tmp_path,
-        monkeypatch,
-        "APP_NAME=ok\nPORT=nope\n",
-        "--ci",
-        "--fix",
-        "--no-check-encryption",
-    )
-    assert code == 1, output
-    assert "Fix template:" in output
-    assert "# NICKNAME=vault" in output
-    assert HINT not in output
-
-
-def test_optional_only_gap_does_not_offer_fix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A passing file with a defaulted gap is valid, so ``--fix`` writes nothing."""
-    _write_schema(tmp_path, _OPTIONAL)
-    code, output = _validate(
-        tmp_path, monkeypatch, "APP_NAME=ok\n", "--ci", "--no-check-encryption"
-    )
-    assert code == 0, output
-    assert "PASSED" in output
-    assert HINT not in output
-
-    code, output = _validate(
-        tmp_path, monkeypatch, "APP_NAME=ok\n", "--ci", "--fix", "--no-check-encryption"
-    )
-    assert code == 0, output
-    assert HINT not in output
+    code, output = _validate(tmp_path, monkeypatch, case.env_text, "--ci", "--no-check-encryption")
+    assert code == case.exit_code, output
+    assert case.section in output
+    assert (HINT in output) is case.expect_hint
     assert "Fix template:" not in output
+
+    code, output = _validate(
+        tmp_path, monkeypatch, case.env_text, "--ci", "--fix", "--no-check-encryption"
+    )
+    assert code == case.exit_code, output
+    assert HINT not in output
+    if case.template_snippet is None:
+        assert "Fix template:" not in output
+    else:
+        assert "Fix template:" in output
+        assert case.template_snippet in output
 
 
 @pytest.mark.parametrize("policy", ["ignore", "allow"])
