@@ -63,10 +63,6 @@ def _super_prefixes_git_received(events: Path) -> list[str]:
     return [value for name, value in received if name == "GIT_INTERNAL_SUPER_PREFIX"]
 
 
-class _SuperPrefixReachedGitError(AssertionError):
-    """A git that a lookup ran got GIT_INTERNAL_SUPER_PREFIX (#1169)."""
-
-
 class TestHookGitVariables:
     """The repository lookups answer for the path's repository, whatever a git hook exported.
 
@@ -145,34 +141,31 @@ class TestHookGitVariables:
         assert _super_prefixes_git_received(events) == []
 
     @_needs_git
-    @pytest.mark.xfail(
-        strict=False,
-        raises=_SuperPrefixReachedGitError,
-        reason="_hook_env passes GIT_INTERNAL_SUPER_PREFIX on to git (see #1169)",
-    )
+    @pytest.mark.parametrize("location", [{}, {"GIT_DIR": "repo/.git"}, {"GIT_DIR": "{repo}/.git"}])
     @pytest.mark.parametrize(
         "lookup",
         [
             lambda path: is_file_tracked(path / "app.txt"),
-            lambda path: is_file_modified(path / "app.txt"),
-            lambda path: get_file_from_git(path / "app.txt"),
+            lambda path: not is_file_modified(path / "app.txt"),
+            lambda path: get_file_from_git(path / "app.txt") == "hello\n",
         ],
         ids=["is_file_tracked", "is_file_modified", "get_file_from_git"],
     )
     def test_git_internal_super_prefix_does_not_reach_a_hook_env_lookups_git(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup, location: dict[str, str]
     ):
-        """With no location variable set, ``_hook_env`` gives the git these lookups run this
-        process's own environment, GIT_INTERNAL_SUPER_PREFIX included, and git < 2.40 refuses
-        it in commands such as status and show (#1169). Only a super prefix that reached git
-        is the expected failure (``raises``): a failure anywhere else fails the test."""
+        """``_hook_env`` gave the git these lookups run this process's own environment, with no
+        location variable set or with ones that name the file's repository (relative, then
+        absolute), GIT_INTERNAL_SUPER_PREFIX included, and git < 2.40 refuses it in commands
+        such as status and show (#1169). The trace2 log says what reached each git."""
         repo, events = _traced_repository(tmp_path, monkeypatch)
+        monkeypatch.chdir(tmp_path)
+        for name, value in location.items():
+            monkeypatch.setenv(name, value.format(repo=repo))
 
-        lookup(repo)
+        assert lookup(repo)
 
-        received = _super_prefixes_git_received(events)
-        if received:
-            raise _SuperPrefixReachedGitError(f"git received GIT_INTERNAL_SUPER_PREFIX {received}")
+        assert _super_prefixes_git_received(events) == []
 
     @_needs_git
     def test_lookups_answer_for_another_repository_from_a_push_hook(
