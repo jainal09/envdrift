@@ -85,6 +85,21 @@ def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool
     return single
 
 
+def _dotenvx_failure(
+    row: ServiceSyncResult | None, exc: Exception, temp_copy: Path, target_file: Path
+) -> DecryptionTestResult:
+    """Put on ``row`` why dotenvx did not decrypt ``temp_copy``: the check failed.
+
+    The row said only "Decryption: FAILED", for a path dotenvx cannot open as for a key
+    that does not decrypt the file, and the cause went to the debug log alone (#1192).
+    The cause names ``target_file``, the user's file: the copy is the check's own.
+    """
+    if row is not None:
+        cause = str(exc).replace(str(temp_copy), str(target_file))
+        row.decryption_error = cause if str(target_file) in cause else f"{target_file}: {cause}"
+    return DecryptionTestResult.FAILED
+
+
 def _write_after_backup(
     env_keys_file: EnvKeysFile, ctx: _ServiceSyncContext, held: list[str], backup: Path
 ) -> None:
@@ -167,7 +182,7 @@ class SyncEngine:
             if self.mode.check_decryption and service_result.action != SyncAction.ERROR:
                 self._progress(f"Testing decryption: {mapping.folder_path}")
                 service_result.decryption_result = self._test_decryption(
-                    mapping, service_result.vault_key_value
+                    mapping, service_result.vault_key_value, service_result
                 )
 
             # Schema validation if enabled
@@ -588,13 +603,18 @@ class SyncEngine:
         return None
 
     def _test_decryption(
-        self, mapping: ServiceMapping, vault_key: str | None = None
+        self,
+        mapping: ServiceMapping,
+        vault_key: str | None = None,
+        row: ServiceSyncResult | None = None,
     ) -> DecryptionTestResult:
         """
         Verify that the synchronized key can decrypt the service's env file.
 
         ``vault_key`` is the key of an ephemeral mapping, fetched from the vault
         and never stored: it is the key tested then, not one from the keys file.
+        ``row`` is the mapping's result row: it gets why dotenvx did not decrypt
+        the copy (``_dotenvx_failure``).
 
         Locates the mapping's environment file, checks that it holds a value
         dotenvx decrypts, and has dotenvx decrypt the ciphertexts of a copy in an
@@ -646,7 +666,7 @@ class SyncEngine:
 
         environment = detection.environment or mapping.effective_environment
         return self._verify_decryption_on_copy(
-            dotenvx, target_file, mapping, environment, vault_key
+            dotenvx, target_file, mapping, environment, vault_key, row
         )
 
     def _verify_decryption_on_copy(
@@ -656,6 +676,7 @@ class SyncEngine:
         mapping: ServiceMapping,
         environment: str,
         vault_key: str | None = None,
+        row: ServiceSyncResult | None = None,
     ) -> DecryptionTestResult:
         """
         Have dotenvx decrypt the ciphertexts of a temp-dir copy of ``target_file``.
@@ -718,7 +739,7 @@ class SyncEngine:
                     return DecryptionTestResult.FAILED
                 except DotenvxError as exc:
                     logger.debug("Decryption test failed for %s: %s", target_file, exc)
-                    return DecryptionTestResult.FAILED
+                    return _dotenvx_failure(row, exc, temp_copy, target_file)
                 # A copy with no ciphertext tested no key (#1024).
                 return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
         except Exception:

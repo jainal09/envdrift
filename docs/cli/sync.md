@@ -167,6 +167,11 @@ with the key sync fetched from the vault. dotenvx reads that key from a
 written to disk. A file the vault key cannot decrypt fails the check, as it would
 fail `envdrift pull`.
 
+A row that says `Decryption: FAILED` says why on the next line when dotenvx did not
+decrypt the file: its own error for a key that does not decrypt a value, or what kept
+it from running (a file name or a temp folder it cannot open, say). The line names the
+mapping's file, not the copy the check hands dotenvx.
+
 If any decryption test fails, `sync` exits 1 — with or without `--ci`. The
 check also refuses to run when dotenvx is not installed: skipping every test
 would verify nothing, so `sync` reports the missing binary and exits 1

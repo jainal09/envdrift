@@ -136,8 +136,8 @@ no path for a file with no encrypted value, which is left as it is, as anywhere 
 no new key on disk, and it pulls the key for a file with nothing to decrypt.
 `sync --check-decryption` writes the keys, then checks a copy of each file in the temp
 folder: a folder that holds such a byte does not stop it, but a file name or a temp folder
-that holds one fails the check with a bare `Decryption: FAILED`, the cause only in the
-debug log (#1192). A mapping can find a file by its name in the folder (`svc-production.env`,
+that holds one fails the check: its row says `Decryption: FAILED`, and why on the next
+line. A mapping can find a file by its name in the folder (`svc-production.env`,
 say), so the name can hold such a byte. Give the folder or file a UTF-8 name, or point
 `TMPDIR` at a folder whose path is UTF-8.
 

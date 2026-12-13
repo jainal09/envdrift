@@ -50,6 +50,9 @@ class ServiceSyncResult:
     # The local key differs from the vault's and replacing it was declined at the
     # prompt: the row is SKIPPED, but the local key is not the vault key (#959).
     update_declined: bool = False
+    # Why dotenvx did not decrypt the file in a failed ``--check-decryption``: a path it
+    # cannot open is not a key that does not decrypt the file (#1192).
+    decryption_error: str | None = None
 
 
 @dataclass

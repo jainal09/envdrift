@@ -22,6 +22,7 @@ from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.engine import SyncEngine, SyncMode
 from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
 from envdrift.vault.base import SecretNotFoundError, SecretValue
+from tests.helpers import DotenvxStandIn, native_path
 
 runner = CliRunner()
 
@@ -407,3 +408,29 @@ def test_sync_ci_fails_a_decryption_check_that_could_not_run_dotenvx(
     assert "Decryption Tests: Passed: 0 Failed: 1" in out
     assert "Sync completed with errors" in out
     assert "skipped (no encrypted file)" not in out
+
+
+# --- #1192: a failed decryption check says why ------------------------------------------
+
+
+def test_sync_says_why_dotenvx_did_not_decrypt_the_file(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row read a bare "Decryption: FAILED" whatever stopped the check (#1192).
+
+    dotenvx is a stand-in that fails as the real one does; everything around it runs for
+    real. The cause is on the row, so --ci shows it too, and it names the user's file.
+    """
+    DotenvxStandIn(returncode=1, stderr="[TAG] could not decrypt API_TOKEN").install(monkeypatch)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    env_file = native_path("svc/.env.production")
+    assert result.exit_code == 1, result.output
+    assert "Decryption: FAILED" in out
+    assert f"{env_file}: dotenvx decryption failed: [TAG] could not decrypt API_TOKEN" in out
+    assert "envdrift-check-decryption" not in out
