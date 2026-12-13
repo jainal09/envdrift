@@ -51,7 +51,8 @@ Type validation mirrors what the real app does at startup:
   only those that start with `env_prefix`, matched in any case unless
   `case_sensitive=True`: under `env_prefix="MYAPP_"`, `MYAPP_OTHER=1` still fails the file
   and `UNKNOWN=1` does not. A name the source drops is reported as a warning, as an extra
-  variable is under `extra="ignore"`.
+  variable is under `extra="ignore"`. Under `"match_prefix"` a prefixed name is passed on
+  even when its value is empty (`MYAPP_OTHER=`), unless `env_ignore_empty=True` drops it.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and

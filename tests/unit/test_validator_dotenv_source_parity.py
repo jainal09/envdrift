@@ -230,6 +230,47 @@ def test_a_name_dotenv_filtering_drops_is_no_extra(
     assert result.warnings == [f"Extra variable '{name}' not in schema" for name in dropped]
 
 
+class _MatchPrefixIgnoreEmptyForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", env_ignore_empty=True, extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "extra"),
+    [
+        (_MatchPrefixForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", {"APP_OTHER"}),
+        # Without the prefix the name is dropped, empty or not.
+        (_MatchPrefixForbidSettings, "UNKNOWN=\nAPP_PORT=5\n", set()),
+        # env_ignore_empty drops an empty value before the source filters the names.
+        (_MatchPrefixIgnoreEmptyForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", set()),
+        # Without the option, the source skips an empty value.
+        (_PrefixedForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", set()),
+    ],
+)
+def test_match_prefix_passes_on_a_prefixed_name_with_an_empty_value(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    extra: set[str],
+) -> None:
+    """Under ``dotenv_filtering="match_prefix"`` an empty prefixed name is an extra too.
+
+    The dotenv source otherwise skips an undeclared name with an empty value, and validate
+    skipped it under ``match_prefix`` as well: ``APP_OTHER=`` passed a file that
+    ``extra="forbid"`` stops the app on.
+    """
+    _without_env(monkeypatch, "PORT", "APP_PORT", "APP_OTHER", "UNKNOWN")
+    expected_valid = not extra
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+    assert result.warnings == []
+
+
 class _Opts(BaseModel):
     host: str
     port: int

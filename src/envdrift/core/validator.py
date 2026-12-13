@@ -704,7 +704,7 @@ def _is_declared_or_exempt_var(
     norm_name = _normalize_env_name(name, schema.case_sensitive)
     if norm_name in schema_names:
         return True
-    if env_var.value == "" or is_dotenvx_public_key_var(name):
+    if is_dotenvx_public_key_var(name) or _skipped_as_empty(name, env_var, schema):
         return True
     if schema.env_prefix and norm_name in schema.fields:
         return True
@@ -731,6 +731,21 @@ def _unconsumed_field_entries(
         for key, entry in entries.items()
         if key not in winning_keys
     ]
+
+
+def _skipped_as_empty(name: str, env_var: EnvVar, schema: SchemaMetadata) -> bool:
+    """Whether the dotenv source skips the undeclared ``name`` because its value is empty.
+
+    It passes on no empty value as an extra, but for ``dotenv_filtering="match_prefix"``:
+    there a name that starts with ``env_prefix`` goes on whatever it holds, unless
+    ``env_ignore_empty`` dropped the value first. ``APP_OTHER=`` was skipped there too, and
+    validate passed a file that ``extra="forbid"`` stops the app on.
+    """
+    if env_var.value != "":
+        return False
+    if schema.dotenv_filtering != "match_prefix" or schema.env_ignore_empty:
+        return True
+    return _dropped_by_filtering(name, schema)
 
 
 def _dropped_by_filtering(name: str, schema: SchemaMetadata) -> bool:
