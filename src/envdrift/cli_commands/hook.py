@@ -78,3 +78,37 @@ def hook(
             print_success("Pre-commit hooks installed")
         else:
             print_success("Pre-commit hooks already installed — nothing to do")
+
+
+def pre_push_check() -> None:
+    """Refuse a push when a pushed commit holds a plaintext env file or a key file (#1168).
+
+    Reads git's pre-push lines on stdin. Fails closed when the pushed commits cannot be
+    worked out.
+    """
+    import sys
+
+    from envdrift.integrations.hook_check import (
+        PushRangeError,
+        plaintext_files_in_commits,
+        pushed_commits,
+    )
+
+    # Bytes, decoded as UTF-8: a ref name is not always in the locale's encoding.
+    ref_lines = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    try:
+        found = plaintext_files_in_commits(pushed_commits(ref_lines))
+    except PushRangeError as exc:
+        typer.echo(
+            f"envdrift: cannot check the commits being pushed ({exc}); refusing push", err=True
+        )
+        raise typer.Exit(code=1) from exc
+    for problem in found:
+        typer.echo(f"envdrift: {problem}", err=True)
+    if found:
+        typer.echo(
+            "envdrift: a later commit does not take it out of the history: rewrite those "
+            "commits (git commit --amend, git rebase -i) before pushing",
+            err=True,
+        )
+        raise typer.Exit(code=1)

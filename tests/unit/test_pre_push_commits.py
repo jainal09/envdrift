@@ -1,0 +1,232 @@
+"""The pre-push hook's check of the commits being pushed (#1168).
+
+``envdrift lock --check`` reads the working tree, so a plaintext commit made with
+``git commit --no-verify`` reached the remote once a later commit encrypted the file again.
+Every test drives real git in a temporary repository.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from envdrift.cli import app
+from envdrift.integrations.hook_check import (
+    PushRangeError,
+    plaintext_files_in_commits,
+    pushed_commits,
+)
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+_ZERO = "0" * 40
+_PLAIN = "API_KEY=supersecret123\n"
+_ENCRYPTED = 'DOTENV_PUBLIC_KEY="02ab"\nAPI_KEY="encrypted:BDqk3x8m"\n'
+_SOPS = "API_KEY=ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]\nsops_version=3.9.0\n"
+
+
+def _git(*args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, check=True
+    )
+    return result.stdout.strip()
+
+
+def _commit(files: dict[str, str | None], message: str = "change") -> str:
+    """Commit ``files`` (None deletes one) in the current repository; return the commit."""
+    for name, content in files.items():
+        path = Path(name)
+        if content is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    _git("add", "--all", "--force")
+    _git("commit", "-q", "--allow-empty", "-m", message)
+    return _git("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A git repository that is the current directory, as it is for a hook."""
+    monkeypatch.chdir(tmp_path)
+    _git("init", "-q", ".")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test User")
+    return tmp_path
+
+
+def _push_line(local: str, remote: str = _ZERO) -> str:
+    return f"refs/heads/main {local} refs/heads/main {remote}\n"
+
+
+def test_a_plaintext_commit_under_an_encrypted_head_is_found(repo: Path) -> None:
+    first = _commit({"svc/.env.production": _ENCRYPTED})
+    plaintext = _commit({"svc/.env.production": _PLAIN})
+    head = _commit({"svc/.env.production": _ENCRYPTED})
+
+    commits = pushed_commits(_push_line(head))
+
+    assert commits == [head, plaintext, first]
+    assert plaintext_files_in_commits(commits) == [
+        f"commit {plaintext[:12]} holds the plaintext env file svc/.env.production"
+    ]
+
+
+def test_only_the_commits_the_remote_lacks_are_checked(repo: Path) -> None:
+    pushed_before = _commit({".env.production": _PLAIN})
+    head = _commit({".env.production": _ENCRYPTED})
+
+    commits = pushed_commits(_push_line(head, pushed_before))
+
+    assert commits == [head]
+    assert plaintext_files_in_commits(commits) == []
+
+
+def test_a_new_ref_sends_the_commits_on_no_remote_tracking_ref(repo: Path) -> None:
+    on_remote = _commit({"README": "one\n"})
+    _git("update-ref", "refs/remotes/origin/main", on_remote)
+    head = _commit({"README": "two\n"})
+
+    assert pushed_commits(f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n") == [head]
+
+
+def test_a_forced_push_over_a_commit_never_fetched_is_still_checked(repo: Path) -> None:
+    """The remote's commit is not in this repository: the push is checked, not refused."""
+    on_remote = _commit({"README": "one\n"})
+    _git("update-ref", "refs/remotes/origin/main", on_remote)
+    plaintext = _commit({".env.production": _PLAIN})
+    never_fetched = "1234567890abcdef1234567890abcdef12345678"
+
+    commits = pushed_commits(_push_line(plaintext, never_fetched))
+
+    assert commits == [plaintext]
+    assert len(plaintext_files_in_commits(commits)) == 1
+
+
+def test_a_deleted_ref_and_a_blank_line_send_nothing(repo: Path) -> None:
+    head = _commit({"README": "one\n"})
+
+    assert pushed_commits(f"\n(delete) {_ZERO} refs/heads/gone {head}\n") == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "refs/heads/main refs/heads/main",
+        f"refs/heads/main --all refs/heads/main {_ZERO}",
+        f"refs/heads/main {'f' * 40} refs/heads/main {_ZERO}",
+    ],
+    ids=["two-fields", "an-option-for-a-commit", "a-commit-git-does-not-have"],
+)
+def test_a_line_or_range_that_cannot_be_read_raises(repo: Path, line: str) -> None:
+    _commit({"README": "one\n"})
+
+    with pytest.raises(PushRangeError):
+        pushed_commits(line)
+
+
+def test_a_key_file_is_found_though_a_later_commit_deletes_it(repo: Path) -> None:
+    with_key = _commit({"svc/.env.keys": "DOTENV_PRIVATE_KEY_PRODUCTION=abc\n"})
+    head = _commit({"svc/.env.keys": None})
+
+    assert plaintext_files_in_commits([head, with_key]) == [
+        f"commit {with_key[:12]} holds the private key file svc/.env.keys"
+    ]
+
+
+def test_files_the_pre_commit_guard_lets_through_are_not_found(repo: Path) -> None:
+    """Encrypted, example, clear, ignored and empty env files, with their config."""
+    config = (
+        '[guard]\nignore_paths = ["tests/**", "config/.env.dev"]\n\n'
+        '[guard.ignore_rules]\n"unencrypted-env-file" = [".env.development"]\n\n'
+        "[partial_encryption]\nenabled = true\n\n"
+        "[[partial_encryption.environments]]\n"
+        'name = "production"\nclear_file = "config/.env.public"\n'
+        'secret_file = "config/.env.production.secret"\ncombined_file = "config/.env.production"\n'
+    )
+    head = _commit(
+        {
+            "envdrift.toml": config,
+            ".env.production": _ENCRYPTED,
+            ".env.staging": _SOPS,
+            ".env.example": _PLAIN,
+            ".env.staging.clear": "REGION=us-east-1\n",
+            "config/.env.public": "REGION=us-east-1\n",
+            "tests/fixtures/.env.test": _PLAIN,
+            "deploy/config/.env.dev": _PLAIN,
+            ".env.development": _PLAIN,
+            ".env.local": "",
+            "app/settings.py": 'API_KEY = "supersecret123"\n',
+        }
+    )
+
+    assert plaintext_files_in_commits([head]) == []
+
+
+def test_a_mapped_env_file_with_its_own_name_is_found(repo: Path) -> None:
+    config = (
+        '[vault]\nprovider = "aws"\n\n[vault.aws]\nregion = "us-east-1"\n\n'
+        "[[vault.sync.mappings]]\n"
+        'secret_name = "key"\nfolder_path = "svc"\nenv_file = "settings.conf"\n'
+    )
+    files = {"svc/settings.conf": _PLAIN, "other.conf": _PLAIN, "svc/.env.prod.secret": _PLAIN}
+    head = _commit({"envdrift.toml": config, **files})
+
+    assert plaintext_files_in_commits([head]) == [
+        f"commit {head[:12]} holds the plaintext env file svc/.env.prod.secret",
+        f"commit {head[:12]} holds the plaintext env file svc/settings.conf",
+    ]
+
+
+def test_a_merge_is_judged_by_what_it_changes_itself(repo: Path) -> None:
+    """A file a merge takes from a parent the remote already has is not found again."""
+    base = _commit({"README": "one\n"})
+    _git("checkout", "-q", "-b", "topic")
+    _commit({"app.py": "print()\n"})
+    _git("checkout", "-q", "-B", "upstream", base)
+    on_remote = _commit({".env.legacy": _PLAIN})
+    _git("checkout", "-q", "topic")
+    _git("merge", "-q", "--no-edit", "upstream")
+    merge = _git("rev-parse", "HEAD")
+
+    commits = pushed_commits(f"refs/heads/topic {merge} refs/heads/topic {on_remote}\n")
+
+    assert merge in commits and on_remote not in commits
+    assert plaintext_files_in_commits(commits) == []
+
+
+def test_pre_push_check_refuses_the_push_and_names_the_commit_and_file(repo: Path) -> None:
+    plaintext = _commit({".env.production": _PLAIN})
+    head = _commit({".env.production": _ENCRYPTED})
+
+    result = CliRunner().invoke(app, ["pre-push-check"], input=_push_line(head))
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1, out
+    assert f"commit {plaintext[:12]} holds the plaintext env file .env.production" in out
+    assert "rewrite those commits" in out
+
+
+def test_pre_push_check_passes_a_push_of_encrypted_commits(repo: Path) -> None:
+    head = _commit({".env.production": _ENCRYPTED})
+
+    result = CliRunner().invoke(app, ["pre-push-check"], input=_push_line(head))
+
+    assert result.exit_code == 0, result.output
+    assert result.output == ""
+
+
+def test_pre_push_check_refuses_a_push_it_cannot_read(repo: Path) -> None:
+    _commit({".env.production": _ENCRYPTED})
+
+    result = CliRunner().invoke(app, ["pre-push-check"], input="not a pre-push line\n")
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1, out
+    assert "cannot check the commits being pushed" in out
+    assert "refusing push" in out
