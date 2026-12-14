@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from envdrift.integrations.hook_check import plaintext_files_in_commits, pushed_commits
 from envdrift.utils.git import (
     _hook_env,
     get_file_from_git,
@@ -165,6 +166,32 @@ class TestHookGitVariables:
 
         assert lookup(repo)
 
+        assert _super_prefixes_git_received(events) == []
+
+    @_needs_git
+    def test_git_internal_super_prefix_does_not_reach_the_pre_push_checks_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The check of the pushed commits runs rev-list, config, diff-tree and cat-file itself.
+
+        They got this process's environment, the prefix included, which git < 2.40 refuses:
+        a push from a submodule was refused for a range git would not list (#1169).
+        """
+        repo, events = _traced_repository(tmp_path, monkeypatch)
+        monkeypatch.chdir(repo)
+        (repo / ".env.production").write_text("API_KEY=plaintext\n")
+        _git(repo, "add", ".env.production")
+        _git(repo, "commit", "-qm", "plaintext")
+        head = subprocess.run(  # nosec B603 B607
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        events.unlink()  # only the check's own git is asked about
+
+        commits = pushed_commits(f"refs/heads/main {head} refs/heads/main {'0' * 40}\n", "origin")
+        found = plaintext_files_in_commits(commits)
+
+        assert len(commits) == 2
+        assert len(found) == 1 and ".env.production" in found[0], found
         assert _super_prefixes_git_received(events) == []
 
     @_needs_git

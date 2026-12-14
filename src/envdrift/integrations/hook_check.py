@@ -19,7 +19,7 @@ from envdrift.config import (
     partial_encryption_enabled,
 )
 from envdrift.integrations.precommit import verify_hooks_installed
-from envdrift.utils.git import without_git_location
+from envdrift.utils.git import _without_super_prefix, without_git_location
 
 if TYPE_CHECKING:
     from envdrift.scanner.native import NativeScanner
@@ -742,13 +742,18 @@ class PushRangeError(Exception):
 
 
 def _git(args: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run git in the hook's directory, with the repository location git gave the hook."""
+    """Run git in the hook's directory, with the repository location git gave the hook.
+
+    Not GIT_INTERNAL_SUPER_PREFIX, which git exports to a hook it runs in a submodule and
+    git before 2.40 refuses in these commands: the push was refused for it (#1169).
+    """
     return subprocess.run(  # nosec B603 B607
         ["git", *args],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         check=False,
+        env=_without_super_prefix(None),
     )
 
 
@@ -766,7 +771,11 @@ def _git_bytes(args: list[str], lines: list[str]) -> bytes:
     """
     given = "".join(f"{line}\n" for line in lines).encode()
     result = subprocess.run(  # nosec B603 B607
-        ["git", *args], input=given, capture_output=True, check=False
+        ["git", *args],
+        input=given,
+        capture_output=True,
+        check=False,
+        env=_without_super_prefix(None),
     )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
