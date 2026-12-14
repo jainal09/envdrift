@@ -178,6 +178,21 @@ def test_a_forced_push_over_a_commit_never_fetched_is_still_checked(repo: Path) 
     assert len(plaintext_files_in_commits(commits)) == 1
 
 
+def test_a_ref_name_with_a_no_break_space_is_read_whole(repo: Path) -> None:
+    """git separates the four fields of a line with one space, and takes a no-break space in a name.
+
+    Split at any whitespace, such a line had five fields, and the push of a clean branch
+    was refused as unreadable. A line that ends in a carriage return is still read.
+    """
+    head = _commit({"README": "one\n"})
+    ref = "refs/heads/release\u00a0candidate"
+
+    assert pushed_commits(f"{ref} {head} {ref} {_ZERO}\n") == [head]
+    assert pushed_commits(f"{ref} {head} {ref} {_ZERO}\r\n") == [head]
+    with pytest.raises(PushRangeError, match="unreadable pre-push line"):
+        pushed_commits(f"refs/heads/a b {head} refs/heads/a b {_ZERO}\n")
+
+
 def test_a_deleted_ref_and_a_blank_line_send_nothing(repo: Path) -> None:
     head = _commit({"README": "one\n"})
 

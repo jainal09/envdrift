@@ -104,7 +104,11 @@ _PRE_PUSH_HOOK_LINES = [
     # git gives the refs being pushed on stdin: check every commit they push (#1168), then
     # give the same lines back to the rest of the hook. $1 is the remote pushed to: the
     # commits it already has are the ones not checked.
-    "envdrift_push_refs=$(cat)",
+    # A read that fails leaves no refs: that is not a push of nothing, so it is refused.
+    "if ! envdrift_push_refs=$(cat); then",
+    '  echo "envdrift: could not read the refs being pushed" >&2',
+    "  exit 1",
+    "fi",
     "if ! envdrift lock --check; then",
     '  echo "envdrift: lock --check failed" >&2',
     "  exit 1",
@@ -831,13 +835,15 @@ def pushed_commits(ref_lines: str, remote: str | None = None) -> list[str]:
 
     ``remote`` is the remote pushed to, as git names it to the hook (``_already_pushed``).
     A deleted ref (all-zero local sha) sends nothing. Any line or range envdrift cannot
-    read raises.
+    read raises. git ends a line with a newline and separates its fields with one space:
+    a ref name can hold other whitespace, such as a no-break space, and is read whole.
     """
     commits: list[str] = []
-    for line in ref_lines.splitlines():
-        if not line.strip():
+    for line in ref_lines.split("\n"):
+        line = line.rstrip("\r")
+        if not line.strip(" \t"):
             continue
-        parts = line.split()
+        parts = line.split(" ")
         if len(parts) != 4 or not all(_is_object_name(sha) for sha in parts[1::2]):
             raise PushRangeError(f"unreadable pre-push line: {line!r}")
         local_sha, remote_sha = parts[1::2]

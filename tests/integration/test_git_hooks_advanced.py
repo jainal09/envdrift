@@ -11,6 +11,7 @@ Tests Category H: Git Integration
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -680,7 +681,7 @@ def test_hook_pre_push_gives_the_pushed_refs_to_the_rest_of_the_hook(git_hook_en
     _run_git(["commit", "--amend", "-m", "Encrypted again"], cwd=work_dir)
     seen = work_dir.parent / "refs-seen"
     with (work_dir / ".git" / "hooks" / "pre-push").open("a", encoding="utf-8") as hook:
-        hook.write(f"cat > '{seen.as_posix()}'\n")
+        hook.write(f"cat > {shlex.quote(seen.as_posix())}\n")
 
     result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
 
@@ -689,6 +690,35 @@ def test_hook_pre_push_gives_the_pushed_refs_to_the_rest_of_the_hook(git_hook_en
     ref = f"refs/heads/{current_branch}"
     assert seen.read_text(encoding="utf-8") == f"{ref} {head} {ref} {'0' * len(head)}\n"
     assert _remote_has(remote_dir, current_branch).stdout.strip() == head
+
+
+@needs_dotenvx
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform == "win32", reason="closes the hook's standard input with sh")
+def test_hook_pre_push_refuses_a_push_whose_refs_it_cannot_read(git_hook_env):
+    """A hook that cannot read git's ref lines does not take that for a push of nothing.
+
+    The read's status was not looked at: with every file encrypted, `lock --check` passed,
+    the check of the pushed commits got an empty line, and the hook exited 0 (#1168).
+    """
+    work_dir = git_hook_env["work_dir"]
+    env = git_hook_env["env"]
+    env_file, _, _ = _commit_a_plaintext_secret(work_dir, env)
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    _run_git(["commit", "-am", "Encrypted again"], cwd=work_dir)
+    hook = work_dir / ".git" / "hooks" / "pre-push"
+
+    result = subprocess.run(
+        ["sh", "-c", 'exec sh "$0" origin unused <&-', str(hook)],
+        cwd=str(work_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "envdrift: could not read the refs being pushed" in result.stderr
 
 
 @needs_dotenvx
