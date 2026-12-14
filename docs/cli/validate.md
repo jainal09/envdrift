@@ -509,11 +509,15 @@ A missing optional variable is written commented out, with its default (`# WORKE
 The default is written as text the app reads back as that default once the line is
 uncommented: JSON for a `list`, `dict`, `tuple`, `set` or nested model
 (`# TAGS=["a", "b"]`, not Python's `['a', 'b']`, which is not JSON and stops the app), and
-the value of an `Enum` member (`# COLOR=red`). `validate` reads each text the way it reads
+the value of an `Enum` member (`# COLOR=red`). A text python-dotenv reads otherwise when it
+is bare (one with a ` #`, with spaces at either end, in quotes, or on several lines) is
+written in the quotes it reads it back from: `# LABEL='changeme #1'`, not
+`# LABEL=changeme #1`, which loads as `changeme`. `validate` reads each text the way it reads
 a value of the file, and shows a default only when one reads back as it. A `SecretStr`
 default is printed by pydantic only as its mask, which is no such text. Nor has a default
-of a type `validate` does not check (`Any`) one, or a complex default under
-`enable_decoding=False`. The line is then written with no value, under a comment:
+of a type `validate` does not check (`Any`) one, a complex default under
+`enable_decoding=False`, or a text python-dotenv expands (`${NAME}`). The line is then
+written with no value, under a comment:
 
 ```text
 # default: not shown (validate found no .env text the app reads back as it)

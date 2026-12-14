@@ -85,7 +85,8 @@ def test_the_template_is_printed_whole_and_literal(
     assert "# STYLED=[bold]x[/bold]" in lines
     assert "# Shown as [red]red[/red] :warning:" in lines
     assert lines[lines.index("# Two lines") :][:2] == ["# Two lines", "# LEAKED=1"]
-    assert lines[lines.index("# CERT=line1") :][:2] == ["# CERT=line1", "# EXTRA=2"]
+    # In the quotes python-dotenv reads both lines back from, once they are uncommented.
+    assert lines[lines.index("# CERT='line1") :][:2] == ["# CERT='line1", "# EXTRA=2'"]
     # Pasted into a file, the only assignment is the required variable's.
     assert {k: v.value for k, v in EnvParser().parse_string(template).variables.items()} == {
         "DATABASE_URL": ""
@@ -434,6 +435,12 @@ class _TypedDefaults(BaseSettings):
     timeout: timedelta = timedelta(seconds=30)
     # A default of another type than the field's: BaseSettings validates it into a Path.
     data_dir: Path = Field(default="/data")  # pyrefly: ignore[bad-assignment]
+    # Texts python-dotenv reads otherwise when bare: `` #`` starts a comment there, the
+    # spaces around a bare value are dropped, and quotes around it are taken off.
+    label: str = "changeme #1"
+    sep: str = ", "
+    quoted: str = '"x"'
+    motto: str = 'it\'s "fine" #1'
 
 
 _DEFAULT_LINES = {
@@ -447,6 +454,12 @@ _DEFAULT_LINES = {
     "debug": "# debug=True",
     "timeout": "# timeout=0:00:30",
     "data_dir": "# data_dir=/data",
+    # Bare, these loaded as ``changeme``, ``,``, ``x`` and ``it's "fine"``: each is written
+    # in the quotes python-dotenv reads it back from.
+    "label": "# label='changeme #1'",
+    "sep": "# sep=', '",
+    "quoted": """# quoted='"x"'""",
+    "motto": r'''# motto="it's \"fine\" #1"''',
 }
 _NOT_SHOWN = "# default: not shown (validate found no .env text the app reads back as it)"
 

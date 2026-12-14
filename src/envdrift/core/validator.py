@@ -7,6 +7,7 @@ import contextvars
 import copy
 import functools
 import inspect
+import io
 import itertools
 import json
 import re
@@ -552,6 +553,25 @@ def _default_spellings(
     yield as_json if isinstance(as_json, str) else json.dumps(as_json)
 
 
+def _dotenv_spelling(text: str) -> str | None:
+    """``text`` as a .env value python-dotenv reads back as ``text``, or None when none does.
+
+    Bare where that holds, else in single quotes, else in double quotes with ``\\`` and
+    ``"`` escaped. Bare, ``label=changeme #1`` loaded as ``changeme`` and ``sep=, `` as
+    ``,``: a `` #`` starts a comment there, the spaces around a bare value are dropped and
+    quotes around it are taken off. Each spelling is read by python-dotenv itself, as the
+    app reads the file, so one it reads otherwise (``${NAME}``, which it expands) is not
+    shown.
+    """
+    from dotenv import dotenv_values
+
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    for spelled in (text, f"'{text}'", f'"{escaped}"'):
+        if dotenv_values(stream=io.StringIO(f"K={spelled}\n")).get("K") == text:
+            return spelled
+    return None
+
+
 def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
     """The .env text the app reads back as ``fm``'s default, or None when validate finds none.
 
@@ -561,7 +581,8 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
     and a ``SecretStr`` as its mask, which the app took as the secret (#1165). The text is
     read as validate reads a value of the file (``coerce_env_value``) and compared with the
     default as the model holds it, since ``BaseSettings`` validates a default. A type of
-    the app's own can raise anything there: its default is not shown.
+    the app's own can raise anything there: its default is not shown. The text is written
+    as python-dotenv reads it back (``_dotenv_spelling``).
     """
     adapter = _resolve_adapter(fm.field_type, fm.type_metadata)
     if adapter is None:
@@ -574,7 +595,7 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
         for text in _default_spellings(adapter, fm.default, held):
             read = coerce_env_value(fm.field_type, text, fm.type_metadata, options)
             if read.status == "ok" and read.value == held:
-                return text
+                return _dotenv_spelling(text)
     except Exception:  # validating, serializing or comparing a value of the app's own type
         return None
     return None
