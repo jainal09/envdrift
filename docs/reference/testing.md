@@ -139,6 +139,8 @@ instead of the marker contract.
 - The Integration Tests workflow, which installs dotenvx, sops and the secret scanners, selects with `-m integration`
   across the whole tree, not `tests/integration/`, so an integration test outside that directory runs where its binary is
   installed ([#1121](https://github.com/jainal09/envdrift/issues/1121)).
+- The Cross-Platform Integration workflow, which installs them on macOS and Windows, runs every test its `-m` expression
+  selects across the whole tree too ([#1172](https://github.com/jainal09/envdrift/issues/1172)).
 - Mock-SDK fixtures that `importlib.reload()` a vault provider module must reload it again on teardown so the real SDK bindings are
   restored for later tests in the same process. Never reload the `envdrift.vault` package module itself.
 - No unconditional `pytest.mark.skip` without a tracking-issue reference (`#NNN`) in the reason — use a conditional `skipif` gate

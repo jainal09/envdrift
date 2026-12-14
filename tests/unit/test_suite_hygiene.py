@@ -16,6 +16,8 @@ These tests pin the lane contract the suite is built on:
    issue reference (dead tests must be visible).
 5. The Integration Tests job, which installs the binaries, collects every
    ``integration`` test, wherever it lives (#1121).
+6. The Cross-Platform Integration job, which installs them on macOS and
+   Windows, collects every test its ``-m`` expression selects (#1172).
 
 Each check drives the real pytest (as a subprocess) or scans the real test
 tree -- nothing about the behavior under test is mocked.
@@ -39,6 +41,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "tests"
 INTEGRATION_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "integration-tests.yml"
+CROSS_PLATFORM_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "cross-platform-integration.yml"
 # Flags that change only how much pytest prints: ``--collect-only -q`` prints a node id per line,
 # which a ``-v`` from the workflow would undo.
 _VERBOSITY_FLAGS = frozenset({"-v", "-vv", "-vvv", "--verbose", "-q", "-qq", "--quiet"})
@@ -149,16 +152,16 @@ def test_scanner_binary_integration_classes_run_in_integration_lane() -> None:
     )
 
 
-def _integration_job_pytest_args() -> list[str]:
-    """The arguments the Integration Tests job gives pytest, less its verbosity flags."""
-    workflow = yaml.safe_load(INTEGRATION_WORKFLOW.read_text(encoding="utf-8"))
+def _job_pytest_args(workflow_file: Path, job: str) -> list[str]:
+    """The arguments ``job`` of ``workflow_file`` gives pytest, less its verbosity flags."""
+    workflow = yaml.safe_load(workflow_file.read_text(encoding="utf-8"))
     commands = [
         words
-        for step in workflow["jobs"]["integration-tests"]["steps"]
+        for step in workflow["jobs"][job]["steps"]
         for line in step.get("run", "").replace("\\\n", " ").splitlines()
         if "pytest" in (words := shlex.split(line, comments=True))
     ]
-    assert len(commands) == 1, f"expected one pytest run in the Integration Tests job: {commands}"
+    assert len(commands) == 1, f"expected one pytest run in the {job} job: {commands}"
     words = commands[0]
     return [word for word in words[words.index("pytest") + 1 :] if word not in _VERBOSITY_FLAGS]
 
@@ -172,12 +175,33 @@ def test_the_integration_job_collects_every_integration_test() -> None:
     jobs that collect them install no binary.
     """
     marked = _collected("-m", "integration")
-    in_job = _collected(*_integration_job_pytest_args())
+    in_job = _collected(*_job_pytest_args(INTEGRATION_WORKFLOW, "integration-tests"))
 
     missing = sorted(set(marked) - set(in_job))
     assert missing == [], (
         f"{len(missing)} integration test(s) are left out by the Integration Tests job, which "
         "installs the binaries they need:\n" + "\n".join(missing)
+    )
+
+
+def test_the_cross_platform_job_collects_every_test_its_markers_select() -> None:
+    """The macOS and Windows job must run every test its ``-m`` expression selects (#1172).
+
+    The Cross-Platform Integration job installs dotenvx, sops and the secret scanners on both
+    systems, and it collected only ``tests/integration/``: the real-binary scanner tests in
+    ``tests/scanner`` and the dotenvx contract tests never ran on macOS or Windows.
+    """
+    args = _job_pytest_args(CROSS_PLATFORM_WORKFLOW, "integration")
+    assert "-m" in args, f"the Cross-Platform Integration job selects by no marker: {args}"
+    markers = args[args.index("-m") + 1]
+    selected = _collected("-m", markers)
+    in_job = _collected(*args)
+
+    missing = sorted(set(selected) - set(in_job))
+    assert missing == [], (
+        f'{len(missing)} test(s) that `-m "{markers}"` selects are left out by the '
+        "Cross-Platform Integration job, which installs the binaries they need:\n"
+        + "\n".join(missing)
     )
 
 

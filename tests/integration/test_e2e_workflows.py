@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.integration]
 
 
+def _one_line(result: subprocess.CompletedProcess[str]) -> str:
+    """The command's output with its line wraps collapsed, so a phrase matches at any width."""
+    return " ".join((result.stdout + result.stderr).split())
+
+
 class TestPullDecryptWorkflow:
     """Test complete pull-to-decrypt workflows."""
 
@@ -296,6 +301,7 @@ auto_install = true
                 )
 
 
+@pytest.mark.skipif(not DOTENVX_AVAILABLE, reason="dotenvx binary required")
 class TestCIModeNonInteractive:
     """Test CI mode (non-interactive) behavior."""
 
@@ -322,7 +328,7 @@ provider = "aws"
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "nonexistent/secret"
@@ -346,9 +352,9 @@ folder_path = "."
             timeout=30,  # Should complete quickly, not hang waiting for input
         )
 
-        # In CI mode, should return exit code (not hang)
-        # Exit code 1 is expected when there are issues
-        assert result.returncode in (0, 1, 2), f"Unexpected exit code: {result.returncode}"
+        # It ran the check, without a prompt, and reported the file that needs encrypting.
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Found 1 file(s) that need encryption" in _one_line(result)
 
     def test_e2e_ci_mode_returns_nonzero_on_plaintext(
         self,
@@ -361,11 +367,14 @@ folder_path = "."
         # Create project with plaintext .env (not encrypted)
         pyproject = work_dir / "pyproject.toml"
         pyproject.write_text("""
+[tool.envdrift.vault]
+provider = "aws"
+
 [tool.envdrift.encryption]
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "dummy"
@@ -374,7 +383,8 @@ folder_path = "."
 
         # Create plaintext .env with sensitive-looking content
         env_file = work_dir / ".env"
-        env_file.write_text("DATABASE_PASSWORD=super_secret_password\nAPI_KEY=sk-1234567890\n")
+        plaintext = "DATABASE_PASSWORD=super_secret_password\nAPI_KEY=sk-1234567890\n"
+        env_file.write_text(plaintext)
 
         env = os.environ.copy()
         env["PYTHONPATH"] = integration_pythonpath
@@ -388,13 +398,14 @@ folder_path = "."
             timeout=30,
         )
 
-        # lock --check should return non-zero when plaintext secrets are found
-        # This is the expected behavior for CI gates
-        assert result.returncode in (0, 1), (
-            f"Unexpected exit code: {result.returncode}\nstderr: {result.stderr}"
-        )
+        # lock --check returns non-zero when a file is still plaintext: that is the CI gate.
+        # It is a dry run, so the file is left as it was.
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Found 1 file(s) that need encryption" in _one_line(result)
+        assert env_file.read_text() == plaintext
 
 
+@pytest.mark.skipif(not DOTENVX_AVAILABLE, reason="dotenvx binary required")
 class TestProfileActivation:
     """Test profile-based environment filtering."""
 
@@ -414,11 +425,14 @@ class TestProfileActivation:
         # Create project with profile configuration
         pyproject = work_dir / "pyproject.toml"
         pyproject.write_text("""
+[tool.envdrift.vault]
+provider = "aws"
+
 [tool.envdrift.encryption]
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "main"
@@ -454,9 +468,12 @@ activate_to = ".env.production"
             timeout=30,
         )
 
-        # Command should complete (pass or fail based on encryption status)
-        # but not crash due to profile config parsing issues
-        assert result.returncode in (0, 1), f"Command failed unexpectedly: {result.stderr}"
+        # The config is read and the check runs. With no --profile, only the mapping that
+        # names no profile is a service.
+        output = _one_line(result)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Services: 1" in output
+        assert "Found 1 file(s) that need encryption" in output
 
     def test_e2e_pull_with_profile_flag(
         self,
@@ -472,11 +489,14 @@ activate_to = ".env.production"
         # Create project with profile configuration
         pyproject = work_dir / "pyproject.toml"
         pyproject.write_text("""
+[tool.envdrift.vault]
+provider = "aws"
+
 [tool.envdrift.encryption]
 backend = "dotenvx"
 
 [tool.envdrift.encryption.dotenvx]
-auto_install = true
+auto_install = false
 
 [[tool.envdrift.vault.sync.mappings]]
 secret_name = "main"
@@ -506,10 +526,9 @@ activate_to = ".env.development"
             timeout=30,
         )
 
-        # Should complete without hanging/crashing
-        assert result.returncode in (0, 1), (
-            f"Pull with profile failed unexpectedly: {result.stderr}"
-        )
+        # The development mapping is processed: its file is activated from .env.
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (work_dir / ".env.development").read_text() == env_file.read_text()
 
 
 @pytest.mark.slow
