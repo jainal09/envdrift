@@ -432,7 +432,8 @@ class _TypedDefaults(BaseSettings):
     blob: bytes = b"abc"
     debug: bool = True
     timeout: timedelta = timedelta(seconds=30)
-    data_dir: Path = Field(default="/data")
+    # A default of another type than the field's: BaseSettings validates it into a Path.
+    data_dir: Path = Field(default="/data")  # pyrefly: ignore[bad-assignment]
 
 
 _DEFAULT_LINES = {
@@ -477,37 +478,39 @@ class _UnshownDefaults(BaseSettings):
     model_config = SettingsConfigDict(enable_decoding=False)
 
     password: SecretStr = SecretStr("dev-password")
-    port: int = Field(default="eighty", validate_default=False)
+    port: int = Field(default="eighty", validate_default=False)  # pyrefly: ignore[bad-assignment]
     anything: Any = "abc"
     hosts: list[str] = ["a"]
 
 
 @pytest.mark.parametrize(
-    ("name", "old_text"),
+    ("name", "old_text", "old_text_loads"),
     [
         # The mask of a secret, which the app takes as the secret itself.
-        ("password", "**********"),
+        ("password", "**********", True),
         # A default its own type rejects: the app holds it unvalidated.
-        ("port", "eighty"),
+        ("port", "eighty", False),
         # With decoding off the app gives the list field the text, which is no list.
-        ("hosts", "['a']"),
+        ("hosts", "['a']", False),
     ],
 )
 def test_a_default_no_text_reads_back_as_is_not_shown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, old_text: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, old_text: str, old_text_loads: bool
 ) -> None:
     """``# password=**********`` passed validate, and the app ran with that password (#1165).
 
-    The template shows a default only as text the app reads back as that default.
+    The template shows a default only as text the app reads back as that default. The text
+    it wrote for each of these stops the app, or loads as another value.
     """
     _without_env(monkeypatch, *_UnshownDefaults.model_fields)
     env_file = tmp_path / ".env"
     env_file.write_text(f"{name}={old_text}\n", encoding="utf-8")
-    default = getattr(_UnshownDefaults(_env_file=None), name)
-    try:
+    if old_text_loads:
+        default = getattr(_UnshownDefaults(_env_file=None), name)
         assert getattr(_UnshownDefaults(_env_file=env_file), name) != default
-    except ValidationError:
-        pass  # the old line stopped the app
+    else:
+        with pytest.raises(ValidationError):
+            _UnshownDefaults(_env_file=env_file)
 
     template = template_for(_UnshownDefaults).splitlines()
 

@@ -3064,25 +3064,36 @@ def test_a_deeply_nested_json_value_gets_the_app_s_verdict(
 
 
 @pytest.mark.parametrize(
-    ("settings_cls", "lines"),
+    ("settings_cls", "lines", "app_loads"),
     [
         # A model with a check of its own gets a stand-in for the encrypted TOKEN, and
-        # validate copies its input to run that check again with the value None.
-        (_DeepBesideSecretSettings, f"DEEP={_nested_list(600)}\nTOKEN={{secret}}\n"),
+        # validate copies its input to run that check again with the value None. The app
+        # loads the file: validate cannot make the copy, so it cannot say so.
+        (_DeepBesideSecretSettings, f"DEEP={_nested_list(600)}\nTOKEN={{secret}}\n", True),
         # The nested variable leaves the value's JSON to the model pass to decode.
-        (_DeepNestedSettings, "DEEP=" + '{{"a":' * 200000 + "1" + "}}" * 200000 + "\nDEEP__B=1\n"),
+        (
+            _DeepNestedSettings,
+            "DEEP=" + '{{"a":' * 200000 + "1" + "}}" * 200000 + "\nDEEP__B=1\n",
+            False,
+        ),
     ],
     ids=["copied-beside-a-stand-in", "decoded-in-the-model-pass"],
 )
 def test_a_deep_value_the_model_pass_cannot_handle_fails_the_file(
-    monkeypatch: pytest.MonkeyPatch, settings_cls: type[BaseSettings], lines: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: str,
+    app_loads: bool,
 ) -> None:
     """A ``RecursionError`` in the model pass fails the file, unjudged, and names no value (#1201).
 
     validate cannot copy or decode the value there, so the model's validators do not run:
-    that is no PASS, and it must not end the run for the files after this one.
+    that is no PASS, even for a file the app loads, and it must not end the run for the
+    files after this one.
     """
     _without_env(monkeypatch, "DEEP", "TOKEN")
+    assert _app_loads(settings_cls, tmp_path, lines.format(secret="t")) is app_loads
 
     result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
 
