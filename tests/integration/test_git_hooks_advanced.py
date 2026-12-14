@@ -694,12 +694,15 @@ def test_hook_pre_push_gives_the_pushed_refs_to_the_rest_of_the_hook(git_hook_en
 
 @needs_dotenvx
 @pytest.mark.integration
-@pytest.mark.skipif(sys.platform == "win32", reason="closes the hook's standard input with sh")
+@pytest.mark.skipif(sys.platform == "win32", reason="opens a directory as the hook's input")
 def test_hook_pre_push_refuses_a_push_whose_refs_it_cannot_read(git_hook_env):
     """A hook that cannot read git's ref lines does not take that for a push of nothing.
 
     The read's status was not looked at: with every file encrypted, `lock --check` passed,
     the check of the pushed commits got an empty line, and the hook exited 0 (#1168).
+
+    The input is a directory, which no `cat` can read. A closed input does not do: the
+    `cat` of uutils coreutils (Ubuntu 25.10 and later) reads one as empty.
     """
     work_dir = git_hook_env["work_dir"]
     env = git_hook_env["env"]
@@ -708,14 +711,19 @@ def test_hook_pre_push_refuses_a_push_whose_refs_it_cannot_read(git_hook_env):
     _run_git(["commit", "-am", "Encrypted again"], cwd=work_dir)
     hook = work_dir / ".git" / "hooks" / "pre-push"
 
-    result = subprocess.run(
-        ["sh", "-c", 'exec sh "$0" origin unused <&-', str(hook)],
-        cwd=str(work_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    unreadable = os.open(work_dir, os.O_RDONLY)
+    try:
+        result = subprocess.run(
+            ["sh", str(hook), "origin", "unused"],
+            cwd=str(work_dir),
+            env=env,
+            stdin=unreadable,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.close(unreadable)
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "envdrift: could not read the refs being pushed" in result.stderr
