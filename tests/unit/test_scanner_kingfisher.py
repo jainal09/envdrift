@@ -437,6 +437,29 @@ class TestKingfisherScanner:
         assert result.error is None
         assert [finding.verified for finding in result.findings] == [True]
 
+    @patch("shutil.which")
+    @patch("subprocess.run")
+    def test_a_scan_that_ends_early_still_names_the_paths_it_could_not_take(
+        self, mock_run, mock_which, tmp_path
+    ):
+        """A path with no history to read was named only when every other scan finished.
+
+        With one path outside a repository and Kingfisher failing on another, the first
+        path's error was dropped, and the next run was needed to learn of it.
+        """
+        mock_which.return_value = "/opt/homebrew/bin/kingfisher"
+        mock_run.return_value = MagicMock(returncode=2, stdout="", stderr="boom")
+        no_history = "Cannot scan Git history for elsewhere: not inside a Git repository"
+
+        with patch(
+            "envdrift.scanner.kingfisher._scan_targets", return_value=([tmp_path], [no_history])
+        ):
+            result = KingfisherScanner(auto_install=False).scan(
+                [tmp_path, Path("elsewhere")], include_git_history=True
+            )
+
+        assert result.error == f"Kingfisher error: boom; {no_history}"
+
     @pytest.mark.parametrize(
         ("secret", "snippet", "expected"),
         [

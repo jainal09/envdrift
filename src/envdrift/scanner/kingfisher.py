@@ -153,6 +153,15 @@ def _finding_path(finding: dict[str, Any], base_path: Path, *, in_history: bool 
     return (base_path / path_str).resolve()
 
 
+def _and(error: str, unscanned: list[str]) -> str:
+    """``error`` with why each path of ``unscanned`` could not be scanned.
+
+    A scan that ends early on one path still names the others it could not take, so one run
+    says everything there is to fix.
+    """
+    return "; ".join([error, *unscanned])
+
+
 def _commit_of(finding: dict[str, Any]) -> str | None:
     """The commit Kingfisher read a history finding from; None for a finding in today's files.
 
@@ -442,7 +451,7 @@ class KingfisherScanner(ScannerBackend):
                 return ScanResult(
                     scanner_name=self.name,
                     findings=all_findings,
-                    error=f"Failed to create temp file: {e}",
+                    error=_and(f"Failed to create temp file: {e}", unscanned),
                     duration_ms=int((time.time() - start_time) * 1000),
                 )
 
@@ -554,7 +563,7 @@ class KingfisherScanner(ScannerBackend):
                     return ScanResult(
                         scanner_name=self.name,
                         findings=all_findings,
-                        error=f"Kingfisher error: {error_msg}",
+                        error=_and(f"Kingfisher error: {error_msg}", unscanned),
                         duration_ms=int((time.time() - start_time) * 1000),
                     )
 
@@ -563,7 +572,10 @@ class KingfisherScanner(ScannerBackend):
                     return ScanResult(
                         scanner_name=self.name,
                         findings=all_findings,
-                        error=f"Kingfisher wrote a report for {path} that envdrift cannot parse",
+                        error=_and(
+                            f"Kingfisher wrote a report for {path} that envdrift cannot parse",
+                            unscanned,
+                        ),
                         duration_ms=int((time.time() - start_time) * 1000),
                     )
                 # Count unique files with findings
@@ -586,7 +598,7 @@ class KingfisherScanner(ScannerBackend):
                 return ScanResult(
                     scanner_name=self.name,
                     findings=all_findings,
-                    error=f"Scan timed out for {path}",
+                    error=_and(f"Scan timed out for {path}", unscanned),
                     duration_ms=int((time.time() - start_time) * 1000),
                 )
             except Exception as e:
@@ -594,9 +606,12 @@ class KingfisherScanner(ScannerBackend):
                     scanner_name=self.name,
                     findings=all_findings,
                     # A report envdrift cannot parse is named as such, not as an exception.
-                    error=str(e)
-                    if isinstance(e, UnparsableReportError)
-                    else f"{type(e).__name__}: {e}",
+                    error=_and(
+                        str(e)
+                        if isinstance(e, UnparsableReportError)
+                        else f"{type(e).__name__}: {e}",
+                        unscanned,
+                    ),
                     duration_ms=int((time.time() - start_time) * 1000),
                 )
             finally:
