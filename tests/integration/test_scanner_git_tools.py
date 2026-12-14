@@ -100,7 +100,7 @@ class TestGitSecretsCLI:
         test_file.write_text("No secrets here\n")
 
         result = _run_envdrift(
-            ["guard", "--git-secrets", "--verbose", str(work_dir)],
+            ["guard", "--git-secrets", "--no-auto-install", "--verbose", str(work_dir)],
             cwd=work_dir,
             env=env,
             check=False,
@@ -128,7 +128,7 @@ class TestGitSecretsCLI:
         test_file.write_text("No secrets here\n")
 
         result = _run_envdrift(
-            ["guard", "--verbose", str(work_dir)],
+            ["guard", "--no-auto-install", "--verbose", str(work_dir)],
             cwd=work_dir,
             env=env,
             check=False,
@@ -197,7 +197,7 @@ class TestScannerDetection:
         )
 
         result = _run_envdrift(
-            ["guard", "--verbose", str(work_dir)],
+            ["guard", "--no-auto-install", "--verbose", str(work_dir)],
             cwd=work_dir,
             env=env,
             check=False,
@@ -645,7 +645,7 @@ class TestScannerConfiguration:
         test_file.write_text("No secrets\n")
 
         result = _run_envdrift(
-            ["guard", "--verbose", str(work_dir)],
+            ["guard", "--no-auto-install", "--verbose", str(work_dir)],
             cwd=work_dir,
             env=env,
             check=False,
@@ -671,7 +671,7 @@ class TestScannerConfiguration:
         test_file.write_text("No secrets\n")
 
         result = _run_envdrift(
-            ["guard", "--no-git-secrets", "--verbose", str(work_dir)],
+            ["guard", "--no-git-secrets", "--no-auto-install", "--verbose", str(work_dir)],
             cwd=work_dir,
             env=env,
             check=False,

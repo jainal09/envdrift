@@ -59,6 +59,41 @@ def searchable_tmp_path(tmp_path: Path) -> Iterator[Path]:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def _names_in(directory: Path) -> set[str]:
+    """The names in ``directory``, or none when it does not exist."""
+    try:
+        return {entry.name for entry in directory.iterdir()}
+    except FileNotFoundError:
+        return set()
+
+
+@pytest.fixture(scope="session")
+def _default_install_dir() -> Path:
+    """Where envdrift installs a binary when nothing redirects it: this virtualenv's bin."""
+    from envdrift.integrations.dotenvx import get_venv_bin_dir
+
+    return get_venv_bin_dir(create=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_install_into_the_suite_virtualenv(_default_install_dir):
+    """Fail a test that installs a binary into the virtualenv the suite runs in (#1174).
+
+    The CLI run with ``auto_install = true`` downloads a missing dotenvx into that bin, which
+    is on PATH, so every later test gated on ``shutil.which("dotenvx")`` ran instead of
+    skipping: which tests a run exercised depended on their order. A test that needs an
+    install points ``VIRTUAL_ENV`` at a directory under ``tmp_path``.
+    """
+    before = _names_in(_default_install_dir)
+    yield
+    added = sorted(_names_in(_default_install_dir) - before)
+    if added:
+        pytest.fail(
+            f"this test added {', '.join(added)} to {_default_install_dir}, where every later "
+            "test finds it. Run it with auto_install off, or with VIRTUAL_ENV under tmp_path."
+        )
+
+
 @pytest.fixture(autouse=True)
 def _tools_run_through_subprocess_run(request, monkeypatch):
     """Let the unit tests stub the tools envdrift runs by patching ``subprocess.run``.

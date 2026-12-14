@@ -33,6 +33,11 @@ pytestmark = [
 _needs_pre_commit = pytest.mark.skipif(
     importlib.util.find_spec("pre_commit") is None, reason="pre-commit not installed"
 )
+# lock --check reads a plaintext file's state with dotenvx: without it, the push is refused for
+# the missing binary. The test passed only once another test had installed dotenvx (#1174).
+_needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
 
 _DIRECT = '[git_hook_check]\nmethod = "direct git hook"\n'
 # lock needs a [vault.sync] mapping; lock --check never contacts this dummy vault.
@@ -174,6 +179,7 @@ def test_the_pre_commit_check_runs_in_a_hook_that_ends_in_exec(
 
 
 @_needs_pre_commit
+@_needs_dotenvx
 def test_the_pre_push_check_runs_in_the_pre_commit_frameworks_hook(
     git_repo: Path, env: dict[str, str], tmp_path: Path
 ) -> None:
