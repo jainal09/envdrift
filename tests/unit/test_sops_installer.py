@@ -15,7 +15,7 @@ from tests.helpers import write_checksums_for
 
 def test_get_sops_path_uses_venv_bin(monkeypatch, tmp_path: Path):
     """get_sops_path should resolve to venv bin directory."""
-    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda: tmp_path)
+    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda **_: tmp_path)
     monkeypatch.setattr("platform.system", lambda: "Linux")
 
     assert get_sops_path() == tmp_path / "sops"
@@ -23,7 +23,7 @@ def test_get_sops_path_uses_venv_bin(monkeypatch, tmp_path: Path):
 
 def test_get_sops_path_windows(monkeypatch, tmp_path: Path):
     """get_sops_path should use .exe on Windows."""
-    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda: tmp_path)
+    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda **_: tmp_path)
     monkeypatch.setattr("platform.system", lambda: "Windows")
 
     assert get_sops_path().name == "sops.exe"
@@ -54,7 +54,7 @@ def _serve_bytes(body: bytes):
 def test_install_downloads_binary(monkeypatch, tmp_path: Path):
     """Installer downloads the binary into the target path (real local HTTP)."""
     target_dir = tmp_path / "bin"
-    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda: target_dir)
+    monkeypatch.setattr("envdrift.integrations.sops.get_venv_bin_dir", lambda **_: target_dir)
     monkeypatch.setattr("platform.system", lambda: "Linux")
 
     body = b"sops-binary-bytes"

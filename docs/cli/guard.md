@@ -240,6 +240,20 @@ installed it again. On Windows, git-secrets is a Bash script that only Git's she
 it as `git secrets`, unless your `PATH` holds a git-secrets program or batch file (`.exe`, `.com`,
 `.bat` or `.cmd`).
 
+git-secrets matches its patterns with `git grep -E`, which reads them with the platform's regex
+library. GNU's reads `\s`, `\S`, `\w` and `\W` as character classes; macOS's does not, so a pattern that
+has one, as the AWS patterns of `git secrets --register-aws` do, matched nothing there and the scan
+passed. For a scan, envdrift also gives git-secrets each stored pattern (`secrets.patterns`) with those
+escapes in their POSIX spelling (`[[:space:]]`, `[^[:space:]]`, `[_[:alnum:]]`, `[^_[:alnum:]]`), which
+means the same on every platform. It passes them as git command-line configuration: the patterns your
+repository stores are not changed. A pattern that a `secrets.providers` command prints is passed on as
+it is.
+
+A stored pattern with a backreference (`\1` to `\9`) gets no second spelling: git-secrets joins its
+patterns into one expression, and a backreference in a second copy fails the whole scan. On macOS such a
+pattern still matches nothing where it uses `\s`, `\S`, `\w` or `\W`. Store it with the POSIX
+classes above for it to match on every platform.
+
 ### `--talisman` / `--no-talisman`
 
 Enable or disable Talisman scanner. Disabled by default.

@@ -322,18 +322,15 @@ def test_decrypt_names_a_file_whose_own_name_dotenvx_cannot_open(tmp_path: Path)
 
 
 @needs_dotenvx
-@pytest.mark.xfail(
-    strict=False,
-    reason="sync --check-decryption prints a bare 'Decryption: FAILED' when its check could "
-    "not run, the cause only in the debug log (see #1192)",
-)
-def test_sync_check_decryption_says_why_a_temp_folder_stops_the_check(
-    folder: Path, tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("named", [False, True], ids=["temp-folder", "file-name"])
+def test_sync_check_decryption_says_why_the_check_could_not_run(
+    folder: Path, tmp_path: Path, monkeypatch, named: bool
 ) -> None:
     """The check decrypts a copy of the file in the temp folder, so a ``TMPDIR`` whose name
-    holds a byte that is not UTF-8 stops it before dotenvx runs. sync printed only
-    ``Decryption: FAILED``, the line a key that does not decrypt the file gets, with the
-    cause in the debug log alone. It should say why, and name the user's file.
+    holds a byte that is not UTF-8 stops it before dotenvx runs, and so does such a byte in
+    the file's own name. sync printed only ``Decryption: FAILED``, the line a key that does
+    not decrypt the file gets, with the cause in the debug log alone (#1192). It says why,
+    and names the user's file, not the copy.
     """
     pytest.importorskip("hvac")
     from tests.integration.kv2_standin import TOKEN, KV2StandIn
@@ -346,7 +343,10 @@ def test_sync_check_decryption_says_why_a_temp_folder_stops_the_check(
     (key,) = assignment_values(
         keys_file.read_text(encoding="utf-8"), "DOTENV_PRIVATE_KEY_PRODUCTION"
     )
-    monkeypatch.setenv("TMPDIR", str(folder))
+    if named:  # the mapping finds the file by its name in the folder
+        (svc / ".env.production").rename(svc / f"svc{_FOLDER[-1]}-production.env")
+    else:
+        monkeypatch.setenv("TMPDIR", str(folder))
     no_proxy = ",".join(filter(None, [os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost"]))
 
     with KV2StandIn() as vault:
@@ -368,4 +368,8 @@ def test_sync_check_decryption_says_why_a_temp_folder_stops_the_check(
     assert code == 1, output
     assert "Decryption: FAILED" in flat
     assert "holds a byte that is not UTF-8" in flat
-    assert "svc/.env.production" in flat
+    if named:
+        assert "dotenvx cannot decrypt svc/svc\\udce9-production.env: its name holds" in flat
+        assert "envdrift-check-decryption" not in flat
+    else:
+        assert "svc/.env.production: dotenvx cannot open" in flat

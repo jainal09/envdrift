@@ -32,6 +32,7 @@ from envdrift.core.schema import SchemaMetadata
 from envdrift.core.validator import ValidationResult
 from envdrift.output import rich as rich_output
 from envdrift.scanner.base import EXIT_CRITICAL_FINDINGS, EXIT_OPERATIONAL_ERROR
+from envdrift.utils.shell import path_word
 
 runner = CliRunner()
 
@@ -209,8 +210,8 @@ def test_the_agent_install_commands_print_on_one_line(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
-    assert f"  Run manually: {binary} install" in lines, result.output
-    assert f"  {binary} start" in lines, result.output
+    assert f"  Run manually: {path_word(binary)} install" in lines, result.output
+    assert f"  {path_word(binary)} start" in lines, result.output
 
 
 def test_lock_prints_the_command_in_an_error_on_one_line(monkeypatch: pytest.MonkeyPatch) -> None:

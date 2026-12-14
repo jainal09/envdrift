@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from envdrift.integrations.hook_check import plaintext_files_in_commits, pushed_commits
+from envdrift.utils import git as git_utils
 from envdrift.utils.git import (
     _hook_env,
     get_file_from_git,
@@ -61,10 +63,6 @@ def _super_prefixes_git_received(events: Path) -> list[str]:
     received = [(e["param"], e["value"]) for e in logged if e["event"] == "def_param"]
     assert ("ENVDRIFT_TEST_PROBE", "kept") in received, logged
     return [value for name, value in received if name == "GIT_INTERNAL_SUPER_PREFIX"]
-
-
-class _SuperPrefixReachedGitError(AssertionError):
-    """A git that a lookup ran got GIT_INTERNAL_SUPER_PREFIX (#1169)."""
 
 
 class TestHookGitVariables:
@@ -145,34 +143,76 @@ class TestHookGitVariables:
         assert _super_prefixes_git_received(events) == []
 
     @_needs_git
-    @pytest.mark.xfail(
-        strict=False,
-        raises=_SuperPrefixReachedGitError,
-        reason="_hook_env passes GIT_INTERNAL_SUPER_PREFIX on to git (see #1169)",
-    )
+    @pytest.mark.parametrize("location", [{}, {"GIT_DIR": "repo/.git"}, {"GIT_DIR": "{repo}/.git"}])
     @pytest.mark.parametrize(
         "lookup",
         [
             lambda path: is_file_tracked(path / "app.txt"),
-            lambda path: is_file_modified(path / "app.txt"),
-            lambda path: get_file_from_git(path / "app.txt"),
+            lambda path: not is_file_modified(path / "app.txt"),
+            lambda path: get_file_from_git(path / "app.txt") == "hello\n",
         ],
         ids=["is_file_tracked", "is_file_modified", "get_file_from_git"],
     )
     def test_git_internal_super_prefix_does_not_reach_a_hook_env_lookups_git(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup, location: dict[str, str]
     ):
-        """With no location variable set, ``_hook_env`` gives the git these lookups run this
-        process's own environment, GIT_INTERNAL_SUPER_PREFIX included, and git < 2.40 refuses
-        it in commands such as status and show (#1169). Only a super prefix that reached git
-        is the expected failure (``raises``): a failure anywhere else fails the test."""
+        """``_hook_env`` gave the git these lookups run this process's own environment, with no
+        location variable set or with ones that name the file's repository (relative, then
+        absolute), GIT_INTERNAL_SUPER_PREFIX included, and git < 2.40 refuses it in commands
+        such as status and show (#1169). The trace2 log says what reached each git."""
         repo, events = _traced_repository(tmp_path, monkeypatch)
+        monkeypatch.chdir(tmp_path)
+        for name, value in location.items():
+            monkeypatch.setenv(name, value.format(repo=repo))
 
-        lookup(repo)
+        assert lookup(repo)
 
-        received = _super_prefixes_git_received(events)
-        if received:
-            raise _SuperPrefixReachedGitError(f"git received GIT_INTERNAL_SUPER_PREFIX {received}")
+        assert _super_prefixes_git_received(events) == []
+
+    def test_git_location_for_drops_the_super_prefix_when_no_location_variable_is_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With no location variable exported, the environment was None: this process's own.
+
+        That hands GIT_INTERNAL_SUPER_PREFIX to the git the partial-encryption commands run
+        in the file's folder, and git < 2.40 refuses it in ``update-index`` (#1169).
+        """
+        for name in git_utils.GIT_LOCATION_VARIABLES:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("GIT_INTERNAL_SUPER_PREFIX", "sub/")
+
+        folder, env = git_utils.git_location_for(tmp_path / "app.txt")
+
+        assert folder == tmp_path
+        assert env is not None and "GIT_INTERNAL_SUPER_PREFIX" not in env
+        monkeypatch.delenv("GIT_INTERNAL_SUPER_PREFIX")
+        assert git_utils.git_location_for(tmp_path / "app.txt") == (tmp_path, None)
+
+    @_needs_git
+    def test_git_internal_super_prefix_does_not_reach_the_pre_push_checks_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The check of the pushed commits runs rev-list, config, diff-tree and cat-file itself.
+
+        They got this process's environment, the prefix included, which git < 2.40 refuses:
+        a push from a submodule was refused for a range git would not list (#1169).
+        """
+        repo, events = _traced_repository(tmp_path, monkeypatch)
+        monkeypatch.chdir(repo)
+        (repo / ".env.production").write_text("API_KEY=plaintext\n")
+        _git(repo, "add", ".env.production")
+        _git(repo, "commit", "-qm", "plaintext")
+        head = subprocess.run(  # nosec B603 B607
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        events.unlink()  # only the check's own git is asked about
+
+        commits = pushed_commits(f"refs/heads/main {head} refs/heads/main {'0' * 40}\n", "origin")
+        found = plaintext_files_in_commits(commits)
+
+        assert len(commits) == 2
+        assert len(found) == 1 and ".env.production" in found[0], found
+        assert _super_prefixes_git_received(events) == []
 
     @_needs_git
     def test_lookups_answer_for_another_repository_from_a_push_hook(
