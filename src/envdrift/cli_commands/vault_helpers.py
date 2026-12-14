@@ -19,7 +19,7 @@ from envdrift.env_files import EnvFileDetection, resolve_custom_env_file, resolv
 from envdrift.output.rich import console, print_error, print_success, print_warning
 from envdrift.utils.text import styled_text
 
-from .keys_gitignore import KeysFilesOutOfGit
+from .keys_gitignore import KeysFilesOutOfGit, keys_file_states, protect_written_keys_files
 from .sync_config_helpers import require_profile_mappings
 from .vault_keys import push_key_problem, read_push_key, write_pull_key
 
@@ -758,6 +758,21 @@ def _normalize_pull_target(request: VaultPullRequest, target: Path, env_keys_pat
     return before
 
 
+def _normalize_out_of_git(request: VaultPullRequest, target: Path, env_keys_path: Path) -> bytes:
+    """``_normalize_pull_target``, with a keys file it changes kept out of git (#1176).
+
+    The rename changes the keys file as writing the key does. With the key already there,
+    the pull had run no check, and went on to decrypt beside a keys file git would stage.
+    Such a file stops the pull before it decrypts, with the env file's header put back.
+    """
+    held = keys_file_states([env_keys_path])
+    before = _normalize_pull_target(request, target, env_keys_path)
+    if not protect_written_keys_files(held):
+        print_error(f"Not decrypting {target}.{_undo_header_rewrite(target, before)}")
+        raise typer.Exit(code=1)
+    return before
+
+
 def _decrypt_pull_target(
     request: VaultPullRequest,
     target: Path,
@@ -779,7 +794,7 @@ def _decrypt_pull_target(
     backend, provider = _resolve_pull_backend(request.connection.config)
     before: bytes | None = None
     if provider == EncryptionProvider.DOTENVX and request.env_file is not None:
-        before = _normalize_pull_target(request, target, env_keys_path)
+        before = _normalize_out_of_git(request, target, env_keys_path)
     try:
         result = backend.decrypt(target.resolve(), keys_file=env_keys_path.resolve())
     except (EncryptionNotFoundError, EncryptionBackendError) as e:

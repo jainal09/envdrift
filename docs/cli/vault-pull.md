@@ -91,6 +91,8 @@ repository's `.gitignore` (saying so) and then asks git whether it ignores it. W
 still stage it (git tracks it, or a `!` rule re-includes it) or `.gitignore` cannot be read or
 written, `vault-pull` names the file and the fix, and exits 1 before it decrypts anything. A
 keys file it did not change (the key was already there, or the write was refused) gets no entry.
+With `--env-file`, giving the key its canonical name in the keys file is a change too, and is
+checked the same way before anything is decrypted.
 
 Where git cannot answer (the folder has a `.git` and no `git` is on `PATH`, or git refuses the
 checkout for its "dubious ownership"), `vault-pull` exits 1 the same way, with

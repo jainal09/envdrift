@@ -141,6 +141,33 @@ def test_a_key_that_is_already_there_adds_no_entry(project) -> None:
     assert len(backend.decrypt_calls) == 1
 
 
+def test_a_tracked_keys_file_the_env_file_rename_changes_stops_the_pull(project) -> None:
+    """``--env-file`` renames the key dotenvx named after the file, in the keys file too.
+
+    The key was already there under its canonical name, so the pull wrote nothing and ran
+    no check. The rename then changed the keys file git tracks, and the pull went on to
+    decrypt. A keys file the pull changes this way is checked as one it writes the key to,
+    and the env file's header is put back.
+    """
+    vault_key = _new_key()
+    repo, backend = project(vault_key)
+    custom = repo / "svc" / "custom.env"
+    header = 'DOTENV_PUBLIC_KEY_CUSTOM="03abc"\nAPI_TOKEN=encrypted:QUJD\n'
+    custom.write_text(header, encoding="utf-8")
+    held = f"{KEY_NAME}={vault_key}\n# custom.env\nDOTENV_PRIVATE_KEY_CUSTOM={vault_key}\n"
+    _commit_keys(repo, held)
+
+    result = runner.invoke(app, [*ARGS, "--env-file", "custom.env"])
+
+    out = _flat(result.output)
+    assert f"already in {KEYS}" in out
+    assert (repo / "svc" / ".env.keys").read_text(encoding="utf-8") != held, "nothing renamed"
+    assert result.exit_code == 1, result.output
+    assert f"git tracks {KEYS}, which holds the private key" in out
+    assert backend.decrypt_calls == []
+    assert custom.read_text(encoding="utf-8") == header
+
+
 def test_a_refused_write_adds_no_entry(project) -> None:
     """Without ``--force`` a different local key is kept: nothing is written or ignored."""
     repo, backend = project(_new_key())
