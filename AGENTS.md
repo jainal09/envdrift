@@ -30,10 +30,19 @@ Concretely, reliability-first means:
   a VS Code extension that crashes on activation, or a binary install that can
   corrupt an existing binary, it is not done, even if an issue is filed. Fix it or
   don't merge it.
-- **Fix-or-file for pre-existing bugs.** If you find a real bug you're not fixing
-  in this PR, file a GitHub issue with `file:line` + a minimal repro and, where the
-  behavior is testable, add an `@pytest.mark.xfail(strict=False, reason="… #NNN")`
-  so the day it's fixed the suite tells you.
+- **Fix what you find, in the same PR.** A bug in, or next to, the code you are
+  changing is fixed here, with its own regression test and its own commit. Don't
+  open an issue for it, and don't leave an `xfail` behind. (Filing every corner case
+  a review turned up grew the board faster than PRs closed it: a five-fix PR would
+  file ten issues.)
+- **Realism bar.** It is a bug worth a fix when a config or command a user would
+  plausibly write hits it. A shape that only adversarial probing produces (several
+  rare features stacked on one key, a file name nobody has) gets no fix, no test and
+  no review round. If the docs promise otherwise, correct the docs.
+- **Don't open issues from a PR.** A real bug that can't ride along (it needs the
+  maintainer's decision, or it lives in an unrelated subsystem) goes under *Noticed,
+  not fixed* in the PR description, with `file:line` and a minimal repro. The
+  maintainer decides whether it becomes an issue.
 
 ---
 
@@ -159,16 +168,35 @@ dotenvx-v2 regression that CI caught only because CI runs everything.
 The user should not have to babysit a long task or repeat instructions. Drive it to
 completion; surface only genuine decisions, real bugs, and the finish.
 
+### Review before the bots do
+
+CodeRabbit gives the whole repo about one review an hour, so each finding it makes
+costs an hour. Its one review should confirm a PR, not find its bugs. Before opening
+a PR:
+
+- Re-read `git diff origin/main...HEAD` as an adversary. For each fix: which input
+  next to the issue's still gets the wrong answer, what else changed, what can raise?
+- Have the diff read by someone who did not write it (a fresh agent given only the
+  diff and the issues), told to find what a reviewer would. Fix what is real.
+- Push once. CodeRabbit skips burst pushes, and many pushes pause its reviews.
+
 ### The merge gate (every PR clears all of these before merge)
 
 1. **CI green on the *exact* head SHA** — verify the check run's commit, not just
    "the PR is green" (a stale run can be green on an old head).
 2. **Zero unresolved review threads** — and threads are resolved by *fixing*, never
    to unblock (see §6).
-3. **CodeRabbit has reviewed the current head** — its walkthrough's trailing SHA
-   must equal the PR head. CodeRabbit is rate-limited (~1/hr) and silently skips
-   burst-pushed commits; a plain `@coderabbitai review` is a no-op when auto-review
-   is active — use `@coderabbitai full review`.
+3. **CodeRabbit has reviewed the PR once, and that review is settled** — every
+   finding fixed with a regression test or rebutted with evidence, every thread
+   resolved. A push that only fixes those findings needs no second pass: CodeRabbit
+   confirms a fixed thread in its reply, which is not rate-limited. Ask for another
+   review only when a push goes beyond the findings (a new approach, new feature
+   code). CodeRabbit is rate-limited (~1/hr) and silently skips burst-pushed commits,
+   so check that each review you asked for happened: its walkthrough names the commit
+   range it read (`between <40hex> and <40hex>`), and the trailing SHA must be the head
+   the PR had when you asked. An earlier walkthrough does not vouch for a later push.
+   A plain `@coderabbitai review` is a no-op when auto-review is active — use
+   `@coderabbitai full review`.
 
 ### Serial merges under strict up-to-date
 
@@ -256,18 +284,20 @@ underlying issue with a regression test, then resolve — **never resolve-to-unb
 - **CodeRabbit / cubic / Greptile** raise real correctness/security findings
   (confidence-scored). Verify each against the actual code; fix real ones with a
   test, rebut non-issues with a concrete runnable repro. These bots caught genuine
-  bugs late into the campaign — do not wave them off.
+  bugs late into the campaign — do not wave them off. The realism bar (§0) applies
+  to their findings too: for a shape no real config has, decline with that reason.
+  Don't fix it and don't file it.
 - **CodeScene** is a **non-required** code-health advisory. When a threshold-edge
   finding is the direct, unavoidable cost of a mandated fix (e.g. +1 cyclomatic
   complexity from a fail-loud `except` branch), decline it **with reasoning and a
-  precedent/tracking-issue reference** — don't degrade real code to satisfy a metric.
-  For genuinely large pre-existing hotspots, file a tracking issue with an extraction
-  plan and cite it.
+  reference to #1045** — don't degrade real code to satisfy a metric. #1045 is the
+  one code-health tracking issue: if it doesn't list the hotspot, add a checklist
+  line there. Don't open a new issue.
 - Bots re-review on every push and often post fresh threads after an
   `update-branch` merge commit (many are retarget-window artifacts flagging main's
   code, not your delta — decline those with `git diff origin/main...HEAD` evidence).
-  Re-check threads after every push; green CI + zero threads at one moment does not
-  mean the latest push was reviewed.
+  Re-check threads after every push: a late thread still has to be settled before
+  the merge.
 
 ---
 

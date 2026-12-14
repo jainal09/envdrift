@@ -287,6 +287,7 @@ class TestSyncOutput:
             vault_value_preview="def",
             backup_path="relative/backup",
             decryption_result=DecryptionTestResult.FAILED,
+            decryption_error="svc/.env: dotenvx said [why]",
             schema_valid=False,
         )
         with patch.object(console, "print") as mock_print:
@@ -295,6 +296,7 @@ class TestSyncOutput:
         assert "updated" in joined or "~" in joined
         assert "Error" in joined
         assert "Decryption" in joined
+        assert "svc/.env: dotenvx said [why]" in joined  # the cause, printed as it is (#1192)
         assert "Schema" in joined
 
     def test_service_sync_status_does_not_leak_secret_prefix(self):

@@ -114,6 +114,33 @@ def _holds_credential(rule_type: str, content: str) -> bool:
     return True
 
 
+# ``git grep -E`` reads git-secrets' patterns with the platform's regex library. GNU's reads
+# \s, \S, \w and \W as character classes; macOS's does not, so a pattern that has one,
+# as the AWS patterns of ``--register-aws`` do, matched nothing there (#1199). The POSIX
+# spelling of each class means the same to both.
+_POSIX_CLASSES = {
+    "s": "[[:space:]]",
+    "S": "[^[:space:]]",
+    "w": "[_[:alnum:]]",
+    "W": "[^_[:alnum:]]",
+}
+# A bracket expression, where a backslash is a backslash and starts no escape, or an escape.
+_BRACKET_OR_ESCAPE_RE = re.compile(r"(\[\^?\]?(?:\[[:.=].*?[:.=]\]|[^\]])*\])|\\(.)")
+
+
+# A backreference. git-secrets joins its patterns with ``|``, and one in a second copy of a
+# pattern fails the whole grep ("Invalid back reference"): such a pattern gets no copy.
+_BACKREFERENCE_RE = re.compile(r"\\[1-9]")
+
+
+def _portable_pattern(pattern: str) -> str:
+    """``pattern`` with each GNU class escape outside a bracket expression spelled in POSIX."""
+    return _BRACKET_OR_ESCAPE_RE.sub(
+        lambda match: match.group(1) or _POSIX_CLASSES.get(match.group(2), match.group(0)),
+        pattern,
+    )
+
+
 def _scan_error(
     result: subprocess.CompletedProcess[str], found: list[ScanFinding], path: Path
 ) -> str | None:
@@ -590,6 +617,33 @@ class GitSecretsScanner(ScannerBackend):
         self._binary_path = installer.install()
         return self._binary_path
 
+    def _portable_patterns_env(self, cwd: Path, env: dict[str, str]) -> dict[str, str]:
+        """The variables that give a scan at ``cwd`` its patterns in their POSIX spelling too.
+
+        They are git's command-line configuration, numbered after any that ``env`` already
+        holds: the patterns the repository stores stay as they are, and git-secrets reads
+        both (#1199).
+        """
+        listed = run_tool(
+            ["git", "config", "--get-all", "secrets.patterns"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            cwd=cwd,
+            env=env,
+        )
+        stored = listed.stdout.splitlines()
+        copied = [p for p in stored if not _BACKREFERENCE_RE.search(p)]
+        added = [p for p in dict.fromkeys(map(_portable_pattern, copied)) if p not in stored]
+        first = int(env.get("GIT_CONFIG_COUNT") or 0)
+        extra = {"GIT_CONFIG_COUNT": str(first + len(added))} if added else {}
+        for number, pattern in enumerate(added, start=first):
+            extra[f"GIT_CONFIG_KEY_{number}"] = "secrets.patterns"
+            extra[f"GIT_CONFIG_VALUE_{number}"] = pattern
+        return extra
+
     def _run_git_secrets(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess:
         """Run git-secrets command.
 
@@ -604,6 +658,8 @@ class GitSecretsScanner(ScannerBackend):
         # git-secrets reads, and with --register-aws writes, the config of the repository at cwd,
         # not a git hook's (#915).
         env = without_git_location()
+        if args[0].startswith("--scan"):
+            env.update(self._portable_patterns_env(cwd, env))
         if script is not None:
             # The git-secrets _find_binary found or installed, on PATH or not (#908). Its
             # directory goes on the child's PATH as well: git-secrets runs the providers

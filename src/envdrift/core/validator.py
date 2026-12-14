@@ -762,16 +762,77 @@ def _all_nested_prefixes(schema: SchemaMetadata) -> tuple[str, ...]:
     )
 
 
-def _sensitive_nested_prefixes(schema: SchemaMetadata) -> tuple[str, ...]:
-    """``<binding><delimiter>`` prefixes across sensitive complex fields, or ``()``."""
-    if not schema.env_nested_delimiter:
-        return ()
-    return tuple(
-        prefix
-        for fm in schema.fields.values()
-        if fm.sensitive
-        for prefix in _nested_prefixes_for_field(fm, schema)
+class _NestedNames(NamedTuple):
+    """Nested variable names, as the schema reads them: ``exact`` ones, and all under ``prefixes``."""
+
+    exact: frozenset[str] = frozenset()
+    prefixes: tuple[str, ...] = ()
+
+    def holds(self, name: str) -> bool:
+        """Whether the normalized ``name`` is one of them."""
+        return name in self.exact or name.startswith(self.prefixes)
+
+
+def _sensitive_nested_names(schema: SchemaMetadata) -> _NestedNames:
+    """The nested variables that may hold a sensitive field's value, across the schema."""
+    held = [
+        _secret_nested_names_for_field(fm, schema) for fm in schema.fields.values() if fm.sensitive
+    ]
+    return _NestedNames(
+        frozenset(name for names in held for name in names.exact),
+        tuple(prefix for names in held for prefix in names.prefixes),
     )
+
+
+def _secret_nested_names_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> _NestedNames:
+    """The nested variables that may hold ``fm``'s value.
+
+    Every variable under a complex field's names (``_nested_prefixes_for_field``). For a field
+    read by a multi-part ``AliasPath``, the ones along the path: the env source merges the
+    variables under each of the field's names into one value, and the path reads its keys in
+    it. For ``AliasPath("CONFIG", "auth", "value")`` these are ``CONFIG__AUTH__VALUE``, the
+    container ``CONFIG__AUTH`` it goes into, and any below ``CONFIG__AUTH__VALUE__``. Which
+    names it merges depends on the file (``_merged_nested_prefixes``); a secret is looked
+    for under all of them (#1180). ``CONFIG__REGION`` is another field's, or nobody's:
+    counted, it failed ``encrypt --check`` beside an encrypted secret.
+    """
+    prefixes = _nested_prefixes_for_field(fm, schema)
+    delim = schema.env_nested_delimiter
+    if prefixes or not (delim and fm.nested_binding_names):
+        return _NestedNames(prefixes=prefixes)
+    return _names_along(
+        [
+            (head, *tail)
+            for head in _primary_lookup_keys(fm, schema.case_sensitive)
+            for tail in _path_tails(fm, schema)
+        ],
+        delim,
+    )
+
+
+def _names_along(paths: list[tuple[str, ...]], delim: str) -> _NestedNames:
+    """The variables along ``paths``: each container a path goes into, its end, and any below."""
+    return _NestedNames(
+        frozenset(delim.join(keys[:depth]) for keys in paths for depth in range(2, len(keys) + 1)),
+        tuple(delim.join((*keys, "")) for keys in paths),
+    )
+
+
+def _path_tails(fm: FieldMetadata, schema: SchemaMetadata) -> list[tuple[str, ...]]:
+    """The keys each multi-part ``AliasPath`` of ``fm`` reads after its first, as variables name them.
+
+    Without the model class no path is known, and the one empty tail given then counts every
+    variable under the field's names.
+    """
+    model = schema.model_class
+    info = model.model_fields.get(fm.name) if model is not None else None
+    if model is None or info is None:
+        return [()]
+    return [
+        tuple(_normalize_env_name(str(key), schema.case_sensitive) for key in path[1:])
+        for path in _choice_paths(fm.name, info, model.model_config)
+        if len(path) > 1
+    ]
 
 
 def _is_declared_or_exempt_var(
@@ -5155,11 +5216,9 @@ class Validator:
             for lookup_key in _field_lookup_keys(field_meta, schema.case_sensitive)
         ):
             return True
-        prefixes = _nested_prefixes_for_field(field_meta, schema)
-        if not prefixes:
-            return False
+        nested = _secret_nested_names_for_field(field_meta, schema)
         return any(
-            norm_key.startswith(prefixes) and ev.encryption_status == EncryptionStatus.PLAINTEXT
+            nested.holds(norm_key) and ev.encryption_status == EncryptionStatus.PLAINTEXT
             for norm_key, ev in env_by_name.items()
         )
 
@@ -5186,16 +5245,14 @@ class Validator:
             if field_meta.sensitive
             for lookup_key in _field_lookup_keys(field_meta, schema.case_sensitive)
         }
-        sensitive_prefixes = _sensitive_nested_prefixes(schema)
+        sensitive_nested = _sensitive_nested_names(schema)
         for var_name, env_var in env_file.variables.items():
             if is_dotenvx_public_key_var(var_name):
                 continue
             if env_var.encryption_status != EncryptionStatus.PLAINTEXT:
                 continue
             norm_var = _normalize_env_name(var_name, schema.case_sensitive)
-            if norm_var in sensitive_names or (
-                sensitive_prefixes and norm_var.startswith(sensitive_prefixes)
-            ):
+            if norm_var in sensitive_names or sensitive_nested.holds(norm_var):
                 continue
             if self.is_value_suspicious(env_var.value):
                 result.warnings.append(

@@ -73,8 +73,9 @@ brackets and backslashes in them are never read as terminal styling, so
 too.
 
 A command that envdrift suggests you run, such as the `Run:` line of `encrypt --check`,
-the repair steps of `decrypt --verify-vault`, the next step `init` prints or the fix in a
-`guard` finding, names each path and value as one shell word, so it runs as printed when
+the repair steps of `decrypt --verify-vault`, the next step `init` prints, the agent commands
+`install agent` prints or the fix in a `guard` finding, names each path and value as one shell
+word, so it runs as printed when
 you paste it. A word that needs quotes gets them: single quotes on Linux and macOS
 (`'my dir/.env.production'`), double quotes on Windows (`"my dir\.env.production"`). On
 Windows that includes a word that starts with `~`, which PowerShell 7.6 reads as your home
@@ -82,7 +83,9 @@ folder (`"~\.env"`). A quoted word that ends in `\` gets it doubled, which keeps
 closing quote a quote (`"\\server\my share\\"`), and so does a double quote in a word, which a
 git ref can hold (`"release""blue"`). A path that starts with `-` gets a leading
 `./` (`.\` on Windows), so the command does not read it as an option, and so does one that
-starts with `:`, which git reads as pathspec magic.
+starts with `:`, which git reads as pathspec magic. Where the quoted word is the program to
+run, as in the agent commands, cmd.exe runs it as printed and PowerShell only after `&`: a
+note under the command says so.
 
 A suggested command is never broken across two lines at the terminal's width, however long its
 paths are: copied in two pieces, it ran without its tail, or with a line break in a quoted
@@ -136,8 +139,8 @@ no path for a file with no encrypted value, which is left as it is, as anywhere 
 no new key on disk, and it pulls the key for a file with nothing to decrypt.
 `sync --check-decryption` writes the keys, then checks a copy of each file in the temp
 folder: a folder that holds such a byte does not stop it, but a file name or a temp folder
-that holds one fails the check with a bare `Decryption: FAILED`, the cause only in the
-debug log (#1192). A mapping can find a file by its name in the folder (`svc-production.env`,
+that holds one fails the check: its row says `Decryption: FAILED`, and why on the next
+line. A mapping can find a file by its name in the folder (`svc-production.env`,
 say), so the name can hold such a byte. Give the folder or file a UTF-8 name, or point
 `TMPDIR` at a folder whose path is UTF-8.
 

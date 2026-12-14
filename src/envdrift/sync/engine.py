@@ -85,6 +85,60 @@ def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool
     return single
 
 
+# The shortest leading part of a key taken out of dotenvx's error: dotenvx 1.x quotes seven.
+_KEY_PART = 6
+
+
+def _without_key(cause: str, key: str | None) -> str:
+    """``cause`` with every leading part of the private key under test taken out.
+
+    The cause is dotenvx's own error, and dotenvx before 2.x quotes the first characters of
+    a private key it could not use. Shown on the row, they reached the terminal and the CI
+    log.
+    """
+    for length in range(len(key or ""), _KEY_PART - 1, -1):
+        cause = cause.replace((key or "")[:length], "[key withheld]")
+    return cause
+
+
+def _dotenvx_failure(
+    row: ServiceSyncResult | None, exc: Exception, files: tuple[Path, Path], key: str | None
+) -> DecryptionTestResult:
+    """Put on ``row`` why dotenvx did not decrypt the copy of the file: the check failed.
+
+    The row said only "Decryption: FAILED", for a path dotenvx cannot open as for a key
+    that does not decrypt the file, and the cause went to the debug log alone (#1192).
+    ``files`` are the check's own copy and the user's file, which the cause names instead.
+    ``key`` is the private key that was tried: no part of it is shown (``_without_key``).
+    """
+    temp_copy, target_file = files
+    cause = _without_key(str(exc), key).replace(str(temp_copy), str(target_file))
+    return _failed(row, cause if str(target_file) in cause else f"{target_file}: {cause}")
+
+
+_NO_DOTENVX = "dotenvx cannot be found, so no key was tried"
+
+
+def _failed(row: ServiceSyncResult | None, reason: str) -> DecryptionTestResult:
+    """Put ``reason`` on ``row``, why its check failed, and give the failed result (#1192).
+
+    A check that ends before dotenvx tries the key words its reason itself, from nothing
+    the file or an error's text holds: no key and no value can be in it.
+    """
+    if row is not None:
+        row.decryption_error = reason
+    return DecryptionTestResult.FAILED
+
+
+def _unreadable(target_file: Path, exc: OSError | UnicodeDecodeError) -> str:
+    """Why the check could not read ``target_file``, with nothing of what the file holds."""
+    if isinstance(exc, UnicodeDecodeError):
+        return f"{target_file} is not UTF-8 text, so no key was tried"
+    return (
+        f"{target_file} cannot be read ({exc.strerror or type(exc).__name__}), so no key was tried"
+    )
+
+
 def _write_after_backup(
     env_keys_file: EnvKeysFile, ctx: _ServiceSyncContext, held: list[str], backup: Path
 ) -> None:
@@ -167,7 +221,7 @@ class SyncEngine:
             if self.mode.check_decryption and service_result.action != SyncAction.ERROR:
                 self._progress(f"Testing decryption: {mapping.folder_path}")
                 service_result.decryption_result = self._test_decryption(
-                    mapping, service_result.vault_key_value
+                    mapping, service_result.vault_key_value, service_result
                 )
 
             # Schema validation if enabled
@@ -588,13 +642,18 @@ class SyncEngine:
         return None
 
     def _test_decryption(
-        self, mapping: ServiceMapping, vault_key: str | None = None
+        self,
+        mapping: ServiceMapping,
+        vault_key: str | None = None,
+        row: ServiceSyncResult | None = None,
     ) -> DecryptionTestResult:
         """
         Verify that the synchronized key can decrypt the service's env file.
 
         ``vault_key`` is the key of an ephemeral mapping, fetched from the vault
         and never stored: it is the key tested then, not one from the keys file.
+        ``row`` is the mapping's result row: it gets why dotenvx did not decrypt
+        the copy (``_dotenvx_failure``).
 
         Locates the mapping's environment file, checks that it holds a value
         dotenvx decrypts, and has dotenvx decrypt the ciphertexts of a copy in an
@@ -626,8 +685,8 @@ class SyncEngine:
         # whole sync run (see #413).
         try:
             content = target_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return DecryptionTestResult.FAILED
+        except (OSError, UnicodeDecodeError) as exc:
+            return _failed(row, _unreadable(target_file, exc))
 
         # Only a value dotenvx decrypts counts, found by dotenvx's own scanner. The
         # whole-file substring test took a comment such as "# not encrypted: dev
@@ -642,11 +701,11 @@ class SyncEngine:
         dotenvx = DotenvxWrapper()
         if not dotenvx.is_installed():
             logger.warning("Decryption check for %s failed: dotenvx cannot be found", target_file)
-            return DecryptionTestResult.FAILED
+            return _failed(row, _NO_DOTENVX)
 
         environment = detection.environment or mapping.effective_environment
         return self._verify_decryption_on_copy(
-            dotenvx, target_file, mapping, environment, vault_key
+            dotenvx, target_file, mapping, environment, vault_key, row
         )
 
     def _verify_decryption_on_copy(
@@ -656,6 +715,7 @@ class SyncEngine:
         mapping: ServiceMapping,
         environment: str,
         vault_key: str | None = None,
+        row: ServiceSyncResult | None = None,
     ) -> DecryptionTestResult:
         """
         Have dotenvx decrypt the ciphertexts of a temp-dir copy of ``target_file``.
@@ -702,7 +762,9 @@ class SyncEngine:
                 temp_copy = temp_dir_path / target_file.name
                 shutil.copy2(target_file, temp_copy)
                 if not self._provide_key(mapping, vault_key, key_name, temp_dir_path, child_env):
-                    return DecryptionTestResult.FAILED
+                    return _failed(
+                        row, f"{key_name} holds more than one key, so there is no one key to try"
+                    )
 
                 try:
                     decrypted = dotenvx.check_decryption(
@@ -715,13 +777,16 @@ class SyncEngine:
                     # dotenvx vanished since it was found. Nothing was verified, so
                     # the check failed (#1089); nothing in the working tree was touched.
                     logger.warning("Decryption check for %s failed: %s", target_file, exc)
-                    return DecryptionTestResult.FAILED
+                    return _failed(row, _NO_DOTENVX)
                 except DotenvxError as exc:
                     logger.debug("Decryption test failed for %s: %s", target_file, exc)
-                    return DecryptionTestResult.FAILED
+                    tried = child_env.get(key_name) or EnvKeysFile(
+                        temp_dir_path / ".env.keys"
+                    ).read_key(key_name)
+                    return _dotenvx_failure(row, exc, (temp_copy, target_file), tried)
                 # A copy with no ciphertext tested no key (#1024).
                 return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
-        except Exception:
+        except Exception as exc:
             # Timeout, copy failure, vanished temp dir, … — the check could not
             # prove the key works, so it is a failed test; the live file was
             # never modified, so there is nothing to restore. Log the cause so
@@ -729,7 +794,10 @@ class SyncEngine:
             logger.warning(
                 "Decryption check for %s failed unexpectedly", target_file, exc_info=True
             )
-            return DecryptionTestResult.FAILED
+            kind = type(exc).__name__
+            return _failed(
+                row, f"{target_file}: the check could not run ({kind}), so no key was tried"
+            )
 
     def _provide_key(
         self,
