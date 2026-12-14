@@ -189,6 +189,17 @@ jobs:
           # The git-secrets tests are skip-gated on shutil.which: fail here instead.
           uv run --no-sync python -c "import shutil, sys; sys.exit(shutil.which('git-secrets') is None)"
 
+      - name: Install Kingfisher
+        run: |
+          # envdrift installs Kingfisher only with Homebrew, which pins no version. The script
+          # the cross-platform job uses fetches the kingfisher_version of constants.json (kept
+          # current by Renovate) into ~/.envdrift-test-bin, and adds that to PATH for the steps
+          # below. Kingfisher publishes no checksums file: the download is installed only once
+          # its SHA-256 is the one the provenance file of its release gives for it (#931).
+          uv run --no-sync python .github/scripts/install_test_binaries.py kingfisher
+          # The Kingfisher tests are skip-gated on shutil.which: fail here instead.
+          "$HOME/.envdrift-test-bin/kingfisher" --version
+
       - name: Verify services are accessible
         run: |
           # Wait for services to fully start after health checks pass

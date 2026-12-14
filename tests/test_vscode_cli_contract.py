@@ -319,8 +319,11 @@ class TestPackagingAndDocsContract:
 class TestAgentCliContract:
     """The agent argv the extension uses must work on the real Go binary."""
 
+    # A classmethod: a class-scoped fixture defined as an instance method is deprecated
+    # in pytest 9 (PytestRemovedIn10Warning) and errors at setup in pytest 10 (#1173).
     @pytest.fixture(scope="class")
-    def agent_binary(self, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    @classmethod
+    def agent_binary(cls, tmp_path_factory: pytest.TempPathFactory) -> Path:
         go = shutil.which("go")
         if not go:
             pytest.skip("go toolchain not available")

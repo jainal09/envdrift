@@ -22,6 +22,12 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHONPATH = str(REPO_ROOT / "src")
 
+# These tests encrypt with the real dotenvx. Their configs set auto_install, which used to
+# download it into the suite's virtualenv when it was missing (#1174).
+needs_dotenvx = pytest.mark.skipif(
+    shutil.which("dotenvx") is None, reason="dotenvx binary not installed"
+)
+
 
 def _run_envdrift(
     args: list[str], *, cwd: Path, env: dict[str, str], check: bool = True
@@ -123,6 +129,7 @@ def guard_test_env(tmp_path):
 
 
 @pytest.mark.integration
+@needs_dotenvx
 class TestHookMethodConfiguration:
     """Test different hook installation methods."""
 
@@ -220,6 +227,7 @@ class TestHookMethodConfiguration:
 
 
 @pytest.mark.integration
+@needs_dotenvx
 class TestHookDetection:
     """Test hook detection and verification."""
 
@@ -296,6 +304,7 @@ class TestHookDetection:
 
 
 @pytest.mark.integration
+@needs_dotenvx
 class TestGitWorktreeSupport:
     """Test hook setup in git worktrees."""
 
@@ -410,6 +419,7 @@ class TestHookConfigEdgeCases:
         # Encryption should still work
         assert env_file.exists()
 
+    @needs_dotenvx
     def test_hook_method_disabled(self, guard_test_env):
         """Test that hooks are not installed when method is not configured."""
         work_dir = guard_test_env["work_dir"]
@@ -438,6 +448,7 @@ class TestHookConfigEdgeCases:
         if pre_commit.exists():
             assert "envdrift" not in pre_commit.read_text()
 
+    @needs_dotenvx
     def test_hook_custom_precommit_path(self, guard_test_env):
         """Test custom pre-commit config path."""
         pytest.importorskip("yaml")
@@ -475,6 +486,7 @@ class TestHookConfigEdgeCases:
 class TestHookAutoFixVsCheckOnly:
     """Test auto-fix vs check-only modes for hooks."""
 
+    @needs_dotenvx
     def test_hook_auto_fix_enabled(self, guard_test_env):
         """Test that hooks are automatically installed when auto_fix is true."""
         work_dir = guard_test_env["work_dir"]
@@ -539,6 +551,7 @@ class TestHookAutoFixVsCheckOnly:
 
 
 @pytest.mark.integration
+@needs_dotenvx
 class TestHookScriptContent:
     """Test the content of generated hook scripts."""
 
