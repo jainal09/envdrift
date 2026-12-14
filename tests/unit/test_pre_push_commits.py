@@ -16,8 +16,11 @@ import pytest
 from typer.testing import CliRunner
 
 from envdrift.cli import app
+from envdrift.integrations import hook_check
 from envdrift.integrations.hook_check import (
     PushRangeError,
+    check_direct_hooks,
+    install_direct_hooks,
     plaintext_files_in_commits,
     pushed_commits,
 )
@@ -91,12 +94,49 @@ def test_only_the_commits_the_remote_lacks_are_checked(repo: Path) -> None:
     assert plaintext_files_in_commits(commits) == []
 
 
-def test_a_new_ref_sends_the_commits_on_no_remote_tracking_ref(repo: Path) -> None:
-    on_remote = _commit({"README": "one\n"})
-    _git("update-ref", "refs/remotes/origin/main", on_remote)
-    head = _commit({"README": "two\n"})
+def test_a_new_ref_sends_the_commits_on_no_tracking_ref_of_its_remote(repo: Path) -> None:
+    """Another remote's refs say nothing about this one: what only it has is still sent.
 
-    assert pushed_commits(f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n") == [head]
+    Every remote's refs were left out, so a plaintext commit already on ``origin`` went to
+    a second remote unchecked: a private repository pushed to a public one.
+    """
+    on_origin = _commit({"README": "one\n"})
+    _git("update-ref", "refs/remotes/origin/main", on_origin)
+    head = _commit({"README": "two\n"})
+    line = f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n"
+
+    assert pushed_commits(line, "origin") == [head]
+    assert pushed_commits(line, "public") == [head, on_origin]
+    # A push to a URL has no remote-tracking ref, and an older hook gives no name.
+    assert pushed_commits(line, "../public.git") == [head, on_origin]
+    assert pushed_commits(line) == [head, on_origin]
+
+
+def test_a_commit_on_another_ref_of_the_remote_is_not_checked_again(repo: Path) -> None:
+    """A teammate's commit on ``origin/main``, merged into a branch ``origin`` already has.
+
+    Only the replaced ref's commits were left out, so the push of the branch was refused for
+    a plaintext commit that was on the remote already, and not the user's to rewrite.
+    """
+    base = _commit({"README": "one\n"})
+    _git("checkout", "-q", "-b", "feat")
+    on_origin_feat = _commit({"app.py": "print()\n"})
+    _git("checkout", "-q", "-B", "mate", base)
+    _commit({".env.production": _PLAIN})
+    on_origin_main = _commit({".env.production": _ENCRYPTED})
+    _git("update-ref", "refs/remotes/origin/main", on_origin_main)
+    _git("update-ref", "refs/remotes/origin/team/feat", on_origin_feat)
+    _git("checkout", "-q", "feat")
+    _git("merge", "-q", "--no-edit", "refs/remotes/origin/main")
+    merge = _git("rev-parse", "HEAD")
+    line = f"refs/heads/feat {merge} refs/heads/feat {on_origin_feat}\n"
+
+    assert pushed_commits(line, "origin") == [merge]
+    assert plaintext_files_in_commits(pushed_commits(line, "origin")) == []
+    # Rebased onto origin/main and pushed with --force: the same commits are left out.
+    assert pushed_commits(f"refs/heads/feat {merge} refs/heads/feat {_ZERO}\n", "origin") == [merge]
+    # To another remote, the plaintext commit is one of the commits sent.
+    assert len(plaintext_files_in_commits(pushed_commits(line, "public"))) == 1
 
 
 def test_a_forced_push_over_a_commit_never_fetched_is_still_checked(repo: Path) -> None:
@@ -106,7 +146,7 @@ def test_a_forced_push_over_a_commit_never_fetched_is_still_checked(repo: Path) 
     plaintext = _commit({".env.production": _PLAIN})
     never_fetched = "1234567890abcdef1234567890abcdef12345678"
 
-    commits = pushed_commits(_push_line(plaintext, never_fetched))
+    commits = pushed_commits(_push_line(plaintext, never_fetched), "origin")
 
     assert commits == [plaintext]
     assert len(plaintext_files_in_commits(commits)) == 1
@@ -360,3 +400,72 @@ def test_pre_push_check_refuses_a_push_it_cannot_read(repo: Path) -> None:
     assert result.exit_code == 1, out
     assert "cannot check the commits being pushed" in out
     assert "refusing push" in out
+
+
+def test_pre_push_check_takes_the_remote_the_hook_is_given(repo: Path) -> None:
+    """``envdrift pre-push-check -- "$1"``: the commits ``$1`` already has are not checked."""
+    on_origin = _commit({".env.production": _PLAIN})
+    _git("update-ref", "refs/remotes/origin/main", on_origin)
+    head = _commit({".env.production": _ENCRYPTED})
+    line = f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n"
+
+    to_origin = CliRunner().invoke(app, ["pre-push-check", "--", "origin"], input=line)
+    to_public = CliRunner().invoke(app, ["pre-push-check", "--", "public"], input=line)
+
+    assert to_origin.exit_code == 0, to_origin.output
+    out = " ".join(to_public.output.split())
+    assert to_public.exit_code == 1, out
+    assert f"commit {on_origin[:12]} holds the plaintext env file .env.production" in out
+
+
+def test_pre_push_check_without_a_remote_checks_every_commit_of_the_ref(repo: Path) -> None:
+    """The hook of an envdrift that gave no remote still works, and lets nothing more through."""
+    on_origin = _commit({".env.production": _PLAIN})
+    _git("update-ref", "refs/remotes/origin/main", on_origin)
+    head = _commit({".env.production": _ENCRYPTED})
+    line = f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n"
+
+    result = CliRunner().invoke(app, ["pre-push-check"], input=line)
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1, out
+    assert f"commit {on_origin[:12]} holds the plaintext env file .env.production" in out
+
+
+# The pre-push blocks older envdrifts wrote: the one that ran `lock --check` only, and the one
+# that checked the pushed commits without the remote's name.
+_LOCK_CHECK_ONLY_LINES = [
+    "# >>> envdrift hook: pre-push",
+    "if ! command -v envdrift >/dev/null 2>&1; then",
+    '  echo "envdrift not found; aborting push" >&2',
+    "  exit 1",
+    "fi",
+    "if ! envdrift lock --check; then",
+    '  echo "envdrift: lock --check failed" >&2',
+    "  exit 1",
+    "fi",
+    "# <<< envdrift hook: pre-push",
+]
+_NO_REMOTE_LINES = [line.replace(' -- "$1"', "") for line in hook_check._PRE_PUSH_HOOK_LINES]
+
+
+@pytest.mark.parametrize("older", [_LOCK_CHECK_ONLY_LINES, _NO_REMOTE_LINES], ids=["lock", "refs"])
+def test_an_older_pre_push_hook_is_out_of_date_and_replaced(
+    tmp_path: Path, older: list[str]
+) -> None:
+    """The hook now gives the remote's name: an installed one without it is not current."""
+    assert older != hook_check._PRE_PUSH_HOOK_LINES
+    hooks_dir = tmp_path / "hooks"
+    hooks_dir.mkdir()
+    hook = hooks_dir / "pre-push"
+    hook.write_text("#!/bin/sh\n" + "\n".join(older) + '\ngit lfs pre-push "$@"\n')
+    hook.chmod(0o755)
+
+    assert check_direct_hooks(hooks_dir)["pre-push"] is False
+    assert install_direct_hooks(hooks_dir)["pre-push"] is True
+
+    assert check_direct_hooks(hooks_dir)["pre-push"] is True
+    text = hook.read_text()
+    assert text.count("# >>> envdrift hook: pre-push") == 1
+    assert 'envdrift pre-push-check -- "$1"; then' in text
+    assert text.endswith('git lfs pre-push "$@"\n')

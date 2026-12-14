@@ -433,9 +433,19 @@ enabled, a configured `clear_file`, the paths in `[guard] ignore_paths`, and the
 `[guard.ignore_rules]` lists for `unencrypted-env-file` (`unencrypted-secret-file` for
 a `.secret` file).
 
-The commits checked are the ones the remote ref does not have yet (for a new branch or
-tag, the ones on no remote-tracking ref). A push envdrift cannot work out the commits of
-is refused. The rest of the hook still gets git's ref lines on its standard input.
+The commits checked are the ones the remote being pushed to does not have yet: those
+that are neither on the ref the push replaces nor on a remote-tracking ref of that remote
+(`refs/remotes/<remote>/*`). So a commit merged from another branch of the same remote
+is not checked again, and one that only `origin` has is checked when it is pushed to a
+second remote. A push to a URL, or to a remote never fetched from, has no remote-tracking
+ref: every commit of the pushed branch is checked. A push envdrift cannot work out the
+commits of is refused. The rest of the hook still gets git's ref lines on its standard
+input.
+
+The hook gives `envdrift pre-push-check` the name of the remote. A `pre-push` hook an
+earlier envdrift installed does not, and is out of date: `envdrift lock --check` warns
+about it on each push, and the next `envdrift lock`, `encrypt`, `decrypt`, `pull` or
+`sync` replaces envdrift's block in it.
 
 With `method = "direct git hook"`, envdrift puts its checks in the `pre-commit` and
 `pre-push` hooks of the repository (`.git/hooks`, or the `core.hooksPath` folder). In

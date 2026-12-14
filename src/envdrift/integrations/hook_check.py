@@ -101,13 +101,14 @@ _PRE_PUSH_HOOK_LINES = [
     "  exit 1",
     "fi",
     # git gives the refs being pushed on stdin: check every commit they push (#1168), then
-    # give the same lines back to the rest of the hook.
+    # give the same lines back to the rest of the hook. $1 is the remote pushed to: the
+    # commits it already has are the ones not checked.
     "envdrift_push_refs=$(cat)",
     "if ! envdrift lock --check; then",
     '  echo "envdrift: lock --check failed" >&2',
     "  exit 1",
     "fi",
-    'if ! printf "%s\\n" "$envdrift_push_refs" | envdrift pre-push-check; then',
+    'if ! printf "%s\\n" "$envdrift_push_refs" | envdrift pre-push-check -- "$1"; then',
     '  echo "envdrift: pushed commits check failed" >&2',
     "  exit 1",
     "fi",
@@ -771,20 +772,28 @@ def _is_object_name(sha: str) -> bool:
     return len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
 
 
-def _already_pushed(remote_sha: str) -> list[str]:
-    """What ``rev-list --not`` leaves out: the commits the remote ref already has.
+def _already_pushed(remote_sha: str, remote: str | None) -> list[str]:
+    """What ``rev-list --not`` leaves out: the commits the remote being pushed to already has.
 
-    A new ref (all-zero remote sha) has none, and a forced push can replace a commit this
-    repository never fetched: then the commits on no remote-tracking ref are the ones sent.
+    Those of the ref the push replaces, unless it is new (all-zero remote sha) or a commit
+    this repository never fetched, and those of every remote-tracking ref of ``remote``, the
+    name git gives the hook: a commit merged from another branch of that remote is not the
+    push's to answer for. Another remote's refs say nothing about this one, so a commit only
+    ``origin`` has is checked on its way to a second remote. Nothing more is left out for a
+    push to a URL, which has no remote-tracking ref, or without a name (the hook of an
+    envdrift that gave none): every commit of the pushed ref is checked then.
     """
-    if set(remote_sha) == {"0"} or _git(["cat-file", "-e", remote_sha]).returncode != 0:
-        return ["--remotes"]
-    return [remote_sha]
+    # Never an empty pattern: `--remotes=` is every remote's refs.
+    exclude = [f"--remotes={remote}"] if remote else []
+    if set(remote_sha) != {"0"} and _git(["cat-file", "-e", remote_sha]).returncode == 0:
+        exclude.append(remote_sha)
+    return exclude
 
 
-def pushed_commits(ref_lines: str) -> list[str]:
+def pushed_commits(ref_lines: str, remote: str | None = None) -> list[str]:
     """The commits a push sends, from the ``<lref> <lsha> <rref> <rsha>`` lines git gives.
 
+    ``remote`` is the remote pushed to, as git names it to the hook (``_already_pushed``).
     A deleted ref (all-zero local sha) sends nothing. Any line or range envdrift cannot
     read raises.
     """
@@ -798,7 +807,7 @@ def pushed_commits(ref_lines: str) -> list[str]:
         local_sha, remote_sha = parts[1::2]
         if set(local_sha) == {"0"}:
             continue
-        out = _git_out(["rev-list", local_sha, "--not", *_already_pushed(remote_sha)])
+        out = _git_out(["rev-list", local_sha, "--not", *_already_pushed(remote_sha, remote)])
         commits.extend(out.split())
     return list(dict.fromkeys(commits))
 
