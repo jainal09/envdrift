@@ -6,8 +6,10 @@ Requires Kingfisher to be installed (via Homebrew: brew install kingfisher).
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -240,3 +242,137 @@ auto_install = false
 
         # Should run successfully
         assert result.returncode in (0, 1, 2, 3)
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run git in ``repo`` as a fixed author, and give its output."""
+    author = ["-c", "user.name=Test", "-c", "user.email=test@test.com"]
+    done = subprocess.run(
+        ["git", *author, *args], cwd=str(repo), check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def repo_with_a_secret_encrypted_since(tmp_path: Path) -> tuple[Path, str]:
+    """A repository whose first commit holds a token at the line that is encrypted today.
+
+    Gives the repository and the id of that first commit.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    # Built here so the literal is never whole: GitHub's push protection rejects one that is.
+    token = "ghp_" + "R8mT2vXq9LbN4cYp7WdK" + "s3HfJ6zA1eUg5t0B"
+    (repo / "app.env").write_text(f"GITHUB_TOKEN={token}\n")
+    _git(repo, "add", "app.env")
+    _git(repo, "commit", "-qm", "add the token")
+    leaked_in = _git(repo, "rev-parse", "HEAD")
+    (repo / "app.env").write_text("GITHUB_TOKEN=encrypted:BD" + "q7" * 40 + "\n")
+    _git(repo, "commit", "-qam", "encrypt it")
+    return repo, leaked_in
+
+
+@pytest.mark.usefixtures("kingfisher_2")
+class TestKingfisherHistory:
+    """A history finding names its commit, and is judged by its file in that commit (#1047)."""
+
+    def test_a_history_finding_names_its_commit(self, repo_with_a_secret_encrypted_since):
+        """The report gives each history finding's commit; the parser read none of it."""
+        repo, leaked_in = repo_with_a_secret_encrypted_since
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        result = scanner.scan([repo], include_git_history=True)
+
+        assert result.error is None
+        found = [(f.file_path, f.line_number, f.commit_sha) for f in result.findings]
+        assert (repo / "app.env", 1, leaked_in) in found, found
+
+    def test_a_finding_in_todays_files_names_no_commit(self, repo_with_a_secret_encrypted_since):
+        """Only a finding Kingfisher read from the history has a commit."""
+        repo, leaked_in = repo_with_a_secret_encrypted_since
+        token = "ghp_" + "Zk4nQ7wE2rT9yU1iO5pA" + "s8dF3gH6jK0lXcVb"
+        (repo / "notes.txt").write_text(f"token: {token}\n")
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        result = scanner.scan([repo], include_git_history=True)
+
+        assert result.error is None
+        commits = {f.file_path.name: f.commit_sha for f in result.findings}
+        assert commits == {"app.env": leaked_in, "notes.txt": None}, result.findings
+
+    def test_a_folder_below_the_root_has_its_repository_s_history_read(
+        self, repo_with_a_secret_encrypted_since
+    ):
+        """Kingfisher read no history for a folder below the root, and the scan passed.
+
+        The history is the repository's, so the scan runs on its root, as the other history
+        scanners' does.
+        """
+        repo, leaked_in = repo_with_a_secret_encrypted_since
+        (repo / "svc").mkdir()
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        result = scanner.scan([repo / "svc"], include_git_history=True)
+
+        assert result.error is None
+        assert [(f.file_path, f.commit_sha) for f in result.findings] == [
+            (repo / "app.env", leaked_in)
+        ]
+
+    def test_a_path_with_no_history_to_read_is_an_error(self, tmp_path):
+        """Outside any repository there is no history: that is no clean history scan."""
+        (tmp_path / "notes.txt").write_text("nothing\n")
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        result = scanner.scan([tmp_path], include_git_history=True)
+
+        assert result.error is not None
+        assert "not inside a Git repository" in result.error
+
+    def test_a_history_scan_leaves_the_files_of_the_git_folder_unscanned(
+        self, repo_with_a_secret_encrypted_since
+    ):
+        """Reading the history takes the .git folder; its own files are still not scanned."""
+        repo, _ = repo_with_a_secret_encrypted_since
+        token = "ghp_" + "Qw3rTy7uIoP1aSdF5gHj" + "K9lZxCvBnM2468Ab"
+        with (repo / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write(f'[remote "origin"]\n\turl = https://x:{token}@example.com/a/b.git\n')
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        result = scanner.scan([repo], include_git_history=True)
+
+        assert result.error is None
+        assert result.findings, "the history finding is missing"
+        assert not [f.file_path for f in result.findings if ".git" in f.file_path.parts]
+
+    def test_guard_history_keeps_a_secret_whose_line_is_encrypted_now(
+        self, repo_with_a_secret_encrypted_since
+    ):
+        """``guard --history`` reported this history clean: today's line is encrypted (#1047).
+
+        The finding named no commit, so the engine judged it by today's file, where the line
+        holds an encrypted value, and dropped it.
+        """
+        repo, leaked_in = repo_with_a_secret_encrypted_since
+
+        result = subprocess.run(
+            [
+                "envdrift",
+                "guard",
+                str(repo),
+                "--kingfisher",
+                "--no-gitleaks",
+                "--no-auto-install",
+                "--history",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+        assert result.returncode != 0, result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        commits = {finding.get("commit_sha") for finding in report["findings"]}
+        assert leaked_in in commits, report["findings"]

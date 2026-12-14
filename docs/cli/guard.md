@@ -212,6 +212,11 @@ Kingfisher provides:
 Kingfisher 2.x, unlike 1.x, has no rule for password hashes: the native scanner finds bcrypt
 and sha512crypt hashes.
 
+A secret Kingfisher's validation finds live is reported as verified. With `--history`,
+Kingfisher reads the history of the repository that holds each scanned path, and a finding it
+reads from an old commit names that commit, so it is judged by its file in that commit (see
+`--history` below).
+
 ```bash
 envdrift guard --kingfisher
 ```
@@ -328,9 +333,9 @@ error instead of silently skipping the history.
 envdrift guard --history
 ```
 
-gitleaks, infisical and trufflehog scan the history of the whole repository that contains each
-scanned path, a file or a subdirectory alike, once per repository, so `--pr-base --history` with many
-changed files runs one history scan. A path outside any git repository, or in a repository with no
+gitleaks, infisical, trufflehog and kingfisher scan the history of the whole repository that contains
+each scanned path, a file or a subdirectory alike, once per repository, so `--pr-base --history` with
+many changed files runs one history scan. A path outside any git repository, or in a repository with no
 commits, is a scanner error for them, never a clean history: with no blocking finding, guard exits 5
 (scan incomplete).
 

@@ -319,6 +319,124 @@ class TestKingfisherScanner:
         assert "bcrypt" in result.rule_description.lower()
         assert result.line_number == 42
 
+    def test_parse_finding_reads_the_commit_of_a_history_finding(self, tmp_path):
+        """A history finding names its commit, and keeps the path that commit held (#1047).
+
+        The item is what Kingfisher 2.22 writes for a secret of an old commit: a path below
+        the repository, and the commit under ``git_metadata``. The parser read no commit, so
+        the engine judged the finding by today's file.
+        """
+        commit = "d5b583c9e69a5946c02c48816712eb1956e92733"
+        finding_data = {
+            "rule": {"name": "github-pat", "id": "betterleaks.github-pat"},
+            "finding": {
+                "snippet": "ghp_" + "R8mT2vXq9LbN4cYp7WdK" + "s3HfJ6zA1eUg5t0B",
+                "confidence": "high",
+                "entropy": "5.22",
+                "validation": {"outcome": "not_attempted", "status": "Not Attempted"},
+                "line": 1,
+                "column_start": 16,
+                "path": "svc/app.env",
+                "git_metadata": {
+                    "commit": {"id": commit, "date": "2026-12-14"},
+                    "file": {"path": "svc/app.env"},
+                },
+            },
+        }
+
+        result = KingfisherScanner(auto_install=False)._parse_finding(finding_data, tmp_path)
+
+        assert result is not None
+        assert result.commit_sha == commit
+        assert result.file_path == tmp_path / "svc" / "app.env"
+        assert result.verified is False
+
+    @pytest.mark.parametrize(
+        "git_metadata", [None, {}, {"commit": None}, {"commit": {}}, {"commit": {"id": ""}}, "x"]
+    )
+    def test_parse_finding_names_no_commit_the_report_does_not_give(self, git_metadata):
+        """A finding in today's files has no ``git_metadata``; nothing else is taken for one."""
+        finding_data = {
+            "rule": {"name": "github-pat", "id": "betterleaks.github-pat"},
+            "finding": {"snippet": "x", "path": "/test/app.env", "line": 1},
+        }
+        if git_metadata is not None:
+            finding_data["finding"]["git_metadata"] = git_metadata
+
+        result = KingfisherScanner(auto_install=False)._parse_finding(finding_data, Path("/test"))
+
+        assert result is not None
+        assert result.commit_sha is None
+
+    @pytest.mark.parametrize(
+        ("validation", "verified"),
+        [
+            # What Kingfisher 2.22 writes for a credential its validation found live.
+            ({"outcome": "verified_active", "status": "Active Credential"}, True),
+            ({"outcome": "verified_active"}, True),
+            ({"status": "Active Credential"}, True),
+            ({"status": "valid"}, True),
+            ({"outcome": "not_attempted", "status": "Not Attempted"}, False),
+            ({"outcome": "verified_inactive", "status": "Inactive Credential"}, False),
+            ({}, False),
+        ],
+    )
+    def test_parse_finding_marks_a_credential_validated_as_live(self, validation, verified):
+        """``Active Credential`` was not among the words read as verified, so it never was."""
+        finding_data = {
+            "rule": {"name": "github-pat", "id": "betterleaks.github-pat"},
+            "finding": {"snippet": "x", "path": "/test/app.env", "validation": validation},
+        }
+
+        result = KingfisherScanner(auto_install=False)._parse_finding(finding_data, Path("/test"))
+
+        assert result is not None
+        assert result.verified is verified
+
+    @patch("shutil.which")
+    @patch("subprocess.run")
+    def test_scan_reports_the_findings_of_a_run_that_validated_one_as_live(
+        self, mock_run, mock_which, tmp_path
+    ):
+        """Exit code 205 says a finding was validated as live: it was taken for an error.
+
+        The scan then gave no finding at all, for the most serious outcome it has.
+        """
+        mock_which.return_value = "/opt/homebrew/bin/kingfisher"
+        report_file = tmp_path / "report.json"
+        report_file.write_text(
+            json.dumps(
+                {
+                    "findings": [
+                        {
+                            "rule": {"name": "github-pat", "id": "betterleaks.github-pat"},
+                            "finding": {
+                                "snippet": "x",
+                                "path": str(tmp_path / "app.env"),
+                                "line": 1,
+                                "validation": {
+                                    "outcome": "verified_active",
+                                    "status": "Active Credential",
+                                },
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+        mock_run.return_value = MagicMock(returncode=205, stdout="", stderr="")
+
+        with patch("tempfile.NamedTemporaryFile") as mock_temp:
+            mock_temp_instance = MagicMock()
+            mock_temp_instance.name = str(report_file)
+            mock_temp.return_value.__enter__ = MagicMock(return_value=mock_temp_instance)
+            mock_temp.return_value.__exit__ = MagicMock(return_value=False)
+
+            result = KingfisherScanner(auto_install=False).scan([tmp_path])
+
+        assert result.error is None
+        assert [finding.verified for finding in result.findings] == [True]
+
     @pytest.mark.parametrize(
         ("secret", "snippet", "expected"),
         [
@@ -502,6 +620,29 @@ class TestKingfisherCommandBuilding:
         assert "--git-history" in call_args
         idx = call_args.index("--git-history")
         assert call_args[idx + 1] == "full"
+
+    @pytest.mark.parametrize(("history", "excluded"), [(True, "**/.git/**"), (False, ".git")])
+    @patch("shutil.which")
+    @patch("subprocess.run")
+    def test_a_history_scan_does_not_exclude_the_git_folder_itself(
+        self, mock_run, mock_which, tmp_path, history, excluded
+    ):
+        """``--exclude .git`` keeps Kingfisher from the history it reads there (#1047).
+
+        A history scan excludes the files in the folder, not the folder. Any other scan
+        excludes the folder, as before.
+        """
+        mock_which.return_value = "/opt/homebrew/bin/kingfisher"
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        (tmp_path / "test.txt").write_text("test")
+
+        scanner = KingfisherScanner(auto_install=False, validate_secrets=False)
+        scanner.scan([tmp_path], include_git_history=history)
+
+        call_args = mock_run.call_args[0][0]
+        excludes = [call_args[at + 1] for at, arg in enumerate(call_args) if arg == "--exclude"]
+        assert excluded in excludes
+        assert {".git", "**/.git/**"} - set(excludes) == {".git", "**/.git/**"} - {excluded}
 
     @patch("shutil.which")
     @patch("subprocess.run")
