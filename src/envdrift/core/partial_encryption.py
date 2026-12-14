@@ -684,7 +684,11 @@ def has_plaintext_secret_value(file_path: Path, *, plain_keys: bool = False) -> 
     # surrounding handler, and a ciphertext marker is ASCII so replacement chars
     # cannot make a plaintext value look like ciphertext.
     content = file_path.read_text(encoding="utf-8", errors="replace")
+    return content_has_plaintext_secret_value(content, plain_keys=plain_keys)
 
+
+def content_has_plaintext_secret_value(content: str, *, plain_keys: bool = False) -> bool:
+    """``has_plaintext_secret_value`` for the text of a file, such as its content in a commit."""
     plain_keys = _dotenvx_plain_keys(content, plain_keys)
     return any(
         _line_has_plaintext_secret(raw_line, plain_keys=plain_keys)

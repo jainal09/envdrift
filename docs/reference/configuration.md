@@ -414,18 +414,38 @@ The installed pre-commit enforcement runs `envdrift guard --staged --native-only
 so custom `[vault.sync].mappings.env_file` names are checked before commit.
 
 The direct `pre-push` hook runs `envdrift lock --check` on the working tree, then checks
-every commit the push sends: a commit that adds or changes a `.env.keys` file, or an env
-file the pre-commit guard wants encrypted whose content in that commit is plaintext,
-refuses the push and is named with the file. A later commit that encrypts the file again
-does not take the plaintext out of the history, so a commit made with
-`git commit --no-verify` has to be rewritten (`git commit --amend`, `git rebase -i`)
+every commit the push sends. It refuses the push, and names the commit and the file, when
+a commit adds or changes:
+
+- a `.env.keys` file;
+- an env file the pre-commit guard wants encrypted whose content in that commit is
+  plaintext;
+- such a file with a plaintext value next to encrypted ones, by the test `lock --check`
+  applies to the working tree ("partially encrypted, plaintext values remain"). A `_PLAIN`
+  key that dotenvx leaves as it is, and the clear lines of a partial-encryption
+  `combined_file`, are not counted.
+
+A later commit that encrypts the file again does not take the plaintext out of the
+history, so such a commit has to be rewritten (`git commit --amend`, `git rebase -i`)
 before it can be pushed. The same files are let through as before commit: `.env.example`,
-`.env.sample` and `.env.template`, `.clear` files and a configured `clear_file`, the
-paths in `[guard] ignore_paths`, and the ones `[guard.ignore_rules]` lists for
-`unencrypted-env-file` (`unencrypted-secret-file` for a `.secret` file). The commits
-checked are the ones the remote ref does not have yet (for a new branch or tag, the ones
-on no remote-tracking ref). A push envdrift cannot work out the commits of is refused.
-The rest of the hook still gets git's ref lines on its standard input.
+`.env.sample` and `.env.template`, `.clear` files and, with `[partial_encryption]`
+enabled, a configured `clear_file`, the paths in `[guard] ignore_paths`, and the ones
+`[guard.ignore_rules]` lists for `unencrypted-env-file` (`unencrypted-secret-file` for
+a `.secret` file).
+
+The commits checked are the ones the remote being pushed to does not have yet: those
+that are neither on the ref the push replaces nor on a remote-tracking ref of that remote
+(`refs/remotes/<remote>/*`). So a commit merged from another branch of the same remote
+is not checked again, and one that only `origin` has is checked when it is pushed to a
+second remote. A push to a URL, or to a remote never fetched from, has no remote-tracking
+ref: every commit of the pushed branch is checked. A push envdrift cannot work out the
+commits of is refused. The rest of the hook still gets git's ref lines on its standard
+input.
+
+The hook gives `envdrift pre-push-check` the name of the remote. A `pre-push` hook an
+earlier envdrift installed does not, and is out of date: `envdrift lock --check` warns
+about it on each push, and the next `envdrift lock`, `encrypt`, `decrypt`, `pull` or
+`sync` replaces envdrift's block in it.
 
 With `method = "direct git hook"`, envdrift puts its checks in the `pre-commit` and
 `pre-push` hooks of the repository (`.git/hooks`, or the `core.hooksPath` folder). In

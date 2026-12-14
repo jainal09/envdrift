@@ -7,7 +7,7 @@ import shutil
 import subprocess  # nosec B404
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from envdrift.config import (
     ConfigLoadError,
@@ -15,6 +15,7 @@ from envdrift.config import (
     EnvdriftConfig,
     GitHookCheckConfig,
     find_config,
+    partial_encryption_enabled,
 )
 from envdrift.integrations.precommit import verify_hooks_installed
 from envdrift.utils.git import without_git_location
@@ -100,13 +101,14 @@ _PRE_PUSH_HOOK_LINES = [
     "  exit 1",
     "fi",
     # git gives the refs being pushed on stdin: check every commit they push (#1168), then
-    # give the same lines back to the rest of the hook.
+    # give the same lines back to the rest of the hook. $1 is the remote pushed to: the
+    # commits it already has are the ones not checked.
     "envdrift_push_refs=$(cat)",
     "if ! envdrift lock --check; then",
     '  echo "envdrift: lock --check failed" >&2',
     "  exit 1",
     "fi",
-    'if ! printf "%s\\n" "$envdrift_push_refs" | envdrift pre-push-check; then',
+    'if ! printf "%s\\n" "$envdrift_push_refs" | envdrift pre-push-check -- "$1"; then',
     '  echo "envdrift: pushed commits check failed" >&2',
     "  exit 1",
     "fi",
@@ -756,25 +758,48 @@ def _git_out(args: list[str]) -> str:
     return result.stdout
 
 
+def _git_bytes(args: list[str], lines: list[str]) -> bytes:
+    """``_git_out`` in bytes, for a git that reads ``lines``, object names, on its standard input.
+
+    The content of a file is in any encoding, or in none.
+    """
+    given = "".join(f"{line}\n" for line in lines).encode()
+    result = subprocess.run(  # nosec B603 B607
+        ["git", *args], input=given, capture_output=True, check=False
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise PushRangeError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
 def _is_object_name(sha: str) -> bool:
     """Whether ``sha`` is a full SHA-1 or SHA-256 object name, never an option."""
     return len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
 
 
-def _already_pushed(remote_sha: str) -> list[str]:
-    """What ``rev-list --not`` leaves out: the commits the remote ref already has.
+def _already_pushed(remote_sha: str, remote: str | None) -> list[str]:
+    """What ``rev-list --not`` leaves out: the commits the remote being pushed to already has.
 
-    A new ref (all-zero remote sha) has none, and a forced push can replace a commit this
-    repository never fetched: then the commits on no remote-tracking ref are the ones sent.
+    Those of the ref the push replaces, unless it is new (all-zero remote sha) or a commit
+    this repository never fetched, and those of every remote-tracking ref of ``remote``, the
+    name git gives the hook: a commit merged from another branch of that remote is not the
+    push's to answer for. Another remote's refs say nothing about this one, so a commit only
+    ``origin`` has is checked on its way to a second remote. Nothing more is left out for a
+    push to a URL, which has no remote-tracking ref, or without a name (the hook of an
+    envdrift that gave none): every commit of the pushed ref is checked then.
     """
-    if set(remote_sha) == {"0"} or _git(["cat-file", "-e", remote_sha]).returncode != 0:
-        return ["--remotes"]
-    return [remote_sha]
+    # Never an empty pattern: `--remotes=` is every remote's refs.
+    exclude = [f"--remotes={remote}"] if remote else []
+    if set(remote_sha) != {"0"} and _git(["cat-file", "-e", remote_sha]).returncode == 0:
+        exclude.append(remote_sha)
+    return exclude
 
 
-def pushed_commits(ref_lines: str) -> list[str]:
+def pushed_commits(ref_lines: str, remote: str | None = None) -> list[str]:
     """The commits a push sends, from the ``<lref> <lsha> <rref> <rsha>`` lines git gives.
 
+    ``remote`` is the remote pushed to, as git names it to the hook (``_already_pushed``).
     A deleted ref (all-zero local sha) sends nothing. Any line or range envdrift cannot
     read raises.
     """
@@ -788,39 +813,66 @@ def pushed_commits(ref_lines: str) -> list[str]:
         local_sha, remote_sha = parts[1::2]
         if set(local_sha) == {"0"}:
             continue
-        out = _git_out(["rev-list", local_sha, "--not", *_already_pushed(remote_sha)])
+        out = _git_out(["rev-list", local_sha, "--not", *_already_pushed(remote_sha, remote)])
         commits.extend(out.split())
     return list(dict.fromkeys(commits))
 
 
-def _env_file_rules() -> tuple[NativeScanner, dict[str, list[str]]]:
-    """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml.
+class _PushRules(NamedTuple):
+    """What the check of the pushed commits judges an env file by, from envdrift.toml."""
 
-    The native scanner that applies them, and the path patterns that waive each of its two
-    rules: ``[guard] ignore_paths``, and the rule's own in ``[guard.ignore_rules]``.
+    # The native scanner, which applies the pre-commit guard's rules to a file.
+    scanner: NativeScanner
+    # The path patterns that waive each of its two rules: ``[guard] ignore_paths``, and the
+    # rule's own in ``[guard.ignore_rules]``.
+    waived: dict[str, list[str]]
+    # The partial-encryption combined files, whose clear lines are plaintext by design.
+    combined: frozenset[Path]
+    # Whether dotenvx leaves a ``_PLAIN`` key as it is, as `lock --check` reads it.
+    plain_keys: bool
+
+
+def _partial_files(config: EnvdriftConfig) -> tuple[list[str], frozenset[Path]]:
+    """Each ``clear_file`` and ``combined_file`` of ``[partial_encryption]``, when it is enabled.
+
+    As the guard and `lock --check` read them. An ``enabled`` that is not a boolean refuses
+    the push, as it fails the guard (#945).
     """
+    try:
+        enabled = partial_encryption_enabled(config.partial_encryption)
+    except ValueError as exc:
+        raise PushRangeError(str(exc)) from exc
+    environments = config.partial_encryption.environments if enabled else []
+    clear = [env.clear_file for env in environments if env.clear_file]
+    combined = [Path(env.combined_file).resolve() for env in environments if env.combined_file]
+    return clear, frozenset(combined)
+
+
+def _env_file_rules() -> _PushRules:
+    """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml."""
+    from envdrift.integrations.dotenvx_keys import plain_keys_apply
     from envdrift.scanner.native import NativeScanner
 
     config, _ = _load_config_for_hook_check(None)
     if config is None:
-        return NativeScanner(), {}
+        return _PushRules(NativeScanner(), {}, frozenset(), plain_keys_apply())
     guard = config.guard
     waived = {
         rule: [*guard.ignore_paths, *guard.ignore_rules.get(rule, [])]
         for rule in ("unencrypted-env-file", "unencrypted-secret-file")
     }
+    clear, combined = _partial_files(config)
     scanner = NativeScanner(
         additional_ignore_patterns=guard.ignore_paths,
-        allowed_clear_files=[
-            env.clear_file for env in config.partial_encryption.environments if env.clear_file
-        ],
+        allowed_clear_files=clear,
         mapped_env_files=[
             str(Path(mapping.folder_path) / mapping.env_file)
             for mapping in config.vault.sync.mappings
             if mapping.env_file
         ],
     )
-    return scanner, waived
+    plain_keys = config.encryption.backend.lower() == "dotenvx" and plain_keys_apply()
+    return _PushRules(scanner, waived, combined, plain_keys)
 
 
 def _is_key_file(path: str) -> bool:
@@ -838,40 +890,133 @@ def _must_be_encrypted(rules: NativeScanner, waived: dict[str, list[str]], path:
         return False
     if rules._is_allowed_clear_file(file):
         return False
-    ignored = rules._ignore_patterns + rules._additional_ignore_patterns
-    if rules._matches_any(ignored, Path(path), file.name):
+    # The scanner's own patterns by file name, as for a staged file, which the guard scans as
+    # a scan path of its own: `packages/**` or `build/**` never matches one. The config's by
+    # the repository path.
+    if rules._matches_any(rules._ignore_patterns, Path(file.name), file.name):
+        return False
+    if rules._matches_any(rules._additional_ignore_patterns, Path(path), file.name):
         return False
     rule = "unencrypted-secret-file" if rules._is_secret_file(file) else "unencrypted-env-file"
     return not PathForms.of(PurePosixPath(path)).match(waived.get(rule, []))
+
+
+def _blob_text(raw: bytes) -> str | None:
+    """The text of a committed file as the guard reads a staged one: None when it scans none.
+
+    That is a binary file, such as gpg's or age's output under an env-like name, and an
+    empty one. UTF-16 text is read as text.
+    """
+    from envdrift.scanner.native import _decode_scannable_text
+
+    text = _decode_scannable_text(raw)
+    # Without the stray NULs of a text file, as the guard reads it.
+    text = text.replace("\x00", "") if text is not None else ""
+    return text if text.strip() else None
+
+
+def _plaintext_in(rules: _PushRules, path: str, content: str) -> str | None:
+    """How ``content``, the env file ``path`` in a commit, holds plaintext; None when it holds none.
+
+    With no encryption marker, it is a plaintext file. With one, a value can still be in
+    plaintext next to the encrypted ones: the file `lock --check` refuses as "partially
+    encrypted, plaintext values remain", by the same test. A commit with such a file passed
+    as encrypted, and went to the remote once a later commit had encrypted the value
+    (#1168). A partial-encryption combined file is not judged so: its clear lines are meant
+    to be plaintext, and `lock --check` skips it.
+    """
+    from envdrift.core.partial_encryption import content_has_plaintext_secret_value
+
+    if not rules.scanner._is_encrypted(content):
+        return f"holds the plaintext env file {path}"
+    if (Path.cwd() / path).resolve() in rules.combined:
+        return None
+    if content_has_plaintext_secret_value(content, plain_keys=rules.plain_keys):
+        return f"holds plaintext values in the partially encrypted env file {path}"
+    return None
+
+
+def _changed_files(commits: list[str]) -> list[tuple[str, str, str]]:
+    """Each file the ``commits`` add or change, in git's order: its commit, path and blob.
+
+    From one ``git diff-tree`` for all of them: a process for each commit made the first
+    push of a long branch take seconds, and minutes on Windows. A merge is listed by what it
+    changes itself (``-c``). git passes over a commit it cannot read with exit 0, so it
+    lists every commit (``--always``), and one it did not list raises.
+    """
+    if not commits:
+        return []
+    options = ["-r", "-z", "--root", "-c", "--raw", "--no-abbrev", "--diff-filter=ACMR"]
+    out = _git_bytes(["diff-tree", "--stdin", "--always", *options], commits)
+    listed: list[str] = []
+    changes: list[tuple[str, str, str]] = []
+    # A commit, then for each of its files a line that starts with ":" and ends with the
+    # blob and the status, and the path: each ends with a NUL.
+    fields = iter(out.decode("utf-8", errors="replace").split("\0"))
+    for field in fields:
+        if field.startswith(":") and listed:
+            changes.append((listed[-1], next(fields, ""), field.split()[-2]))
+        elif field:
+            listed.append(field)
+    if listed != commits:
+        raise PushRangeError("git diff-tree did not list every commit being pushed")
+    return changes
+
+
+def _blobs(names: list[str]) -> dict[str, bytes]:
+    """The content of each blob of ``names``, from one ``git cat-file --batch``.
+
+    git answers ``<name> missing`` for one it cannot read, with exit 0: that raises.
+    """
+    names = list(dict.fromkeys(names))
+    out = _git_bytes(["cat-file", "--batch"], names) if names else b""
+    blobs: dict[str, bytes] = {}
+    start = 0
+    for name in names:
+        end = out.find(b"\n", start)
+        header = out[start:end].split() if end >= 0 else []
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            raise PushRangeError(f"git cat-file could not read the file {name}")
+        start = end + 1 + int(header[2]) + 1
+        blobs[name] = out[end + 1 : start - 1]
+    return blobs
+
+
+def _judged_paths(rules: _PushRules, changes: list[tuple[str, str, str]]) -> set[str]:
+    """The paths of ``changes`` that are env files the pre-commit guard wants encrypted."""
+    paths = dict.fromkeys(path for _, path, _ in changes)
+    return {
+        path
+        for path in paths
+        if not _is_key_file(path) and _must_be_encrypted(rules.scanner, rules.waived, path)
+    }
+
+
+def _file_problem(rules: _PushRules, path: str, raw: bytes | None) -> str | None:
+    """Why the file ``path`` of a commit must not be pushed; None when it can be.
+
+    ``raw`` is its content there when it is an env file to judge (``_judged_paths``).
+    """
+    if _is_key_file(path):
+        return f"holds the private key file {path}"
+    text = _blob_text(raw) if raw is not None else None
+    return _plaintext_in(rules, path, text) if text is not None else None
 
 
 def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     """What each commit adds or changes that must not be pushed, one line per file.
 
     A dotenvx private key file, and an env file the pre-commit guard wants encrypted
-    whose content in that commit is not. A merge is judged by what it changes itself.
+    whose content in that commit is not, or not all of it (``_plaintext_in``). A merge is
+    judged by what it changes itself.
     """
-    rules, waived = _env_file_rules()
+    rules = _env_file_rules()
+    changes = _changed_files(list(commits))
+    judged = _judged_paths(rules, changes)
+    blobs = _blobs([blob for _, path, blob in changes if path in judged])
     found: list[str] = []
-    for commit in commits:
-        names = _git_out(
-            [
-                "diff-tree",
-                "-r",
-                "-z",
-                "--root",
-                "-c",
-                "--no-commit-id",
-                "--name-only",
-                "--diff-filter=ACMR",
-                commit,
-            ]
-        )
-        for path in dict.fromkeys(n for n in names.split("\0") if n):
-            if _is_key_file(path):
-                found.append(f"commit {commit[:12]} holds the private key file {path}")
-            elif _must_be_encrypted(rules, waived, path):
-                content = _git_out(["cat-file", "blob", f"{commit}:{path}"])
-                if content.strip() and not rules._is_encrypted(content):
-                    found.append(f"commit {commit[:12]} holds the plaintext env file {path}")
-    return found
+    for commit, path, blob in changes:
+        problem = _file_problem(rules, path, blobs[blob] if path in judged else None)
+        if problem is not None:
+            found.append(f"commit {commit[:12]} {problem}")
+    return list(dict.fromkeys(found))

@@ -80,11 +80,16 @@ def hook(
             print_success("Pre-commit hooks already installed — nothing to do")
 
 
-def pre_push_check() -> None:
+def pre_push_check(
+    remote: Annotated[
+        str | None, typer.Argument(help="The remote pushed to: the pre-push hook's $1")
+    ] = None,
+) -> None:
     """Refuse a push when a pushed commit holds a plaintext env file or a key file (#1168).
 
-    Reads git's pre-push lines on stdin. Fails closed when the pushed commits cannot be
-    worked out.
+    Reads git's pre-push lines on stdin. The commits REMOTE already has are not checked;
+    without it, every commit of each pushed ref is. Fails closed when the pushed commits
+    cannot be worked out.
     """
     import sys
 
@@ -97,7 +102,7 @@ def pre_push_check() -> None:
     # Bytes, decoded as UTF-8: a ref name is not always in the locale's encoding.
     ref_lines = sys.stdin.buffer.read().decode("utf-8", errors="replace")
     try:
-        found = plaintext_files_in_commits(pushed_commits(ref_lines))
+        found = plaintext_files_in_commits(pushed_commits(ref_lines, remote))
     except PushRangeError as exc:
         typer.echo(
             f"envdrift: cannot check the commits being pushed ({exc}); refusing push", err=True

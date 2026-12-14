@@ -571,6 +571,88 @@ def test_hook_pre_push_refuses_a_plaintext_commit_in_the_pushed_range(git_hook_e
 
 
 @pytest.mark.integration
+def test_hook_pre_push_refuses_a_commit_that_added_a_plaintext_value(git_hook_env):
+    """A variable appended to an encrypted file does not reach the remote in plaintext.
+
+    No ``--no-verify`` is needed: the pre-commit hook passes the commit, as the file holds
+    an encrypted value. lock --check refuses the push, the user encrypts the file and
+    commits, and that push went through with the plaintext value in the commit below
+    (#1168). The hook judges each pushed commit by lock --check's own test.
+    """
+    work_dir = git_hook_env["work_dir"]
+    env = git_hook_env["env"]
+    env_file, remote_dir, current_branch = _commit_a_plaintext_secret(work_dir, env)
+    _run_git(["reset", "--hard", "HEAD~1"], cwd=work_dir)  # back to the encrypted commit
+    with env_file.open("a", encoding="utf-8") as handle:
+        handle.write("NEW_DB_PASSWORD=hunter2-plaintext\n")
+    _run_git(["commit", "-am", "Add NEW_DB_PASSWORD"], cwd=work_dir)  # the hook passes it
+    added = _run_git(["rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+
+    refused = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
+
+    out = " ".join((refused.stdout + refused.stderr).split())
+    assert refused.returncode != 0, out
+    assert "partially encrypted, plaintext values remain" in out, out
+
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    assert "hunter2-plaintext" not in env_file.read_text(encoding="utf-8")
+    _run_git(["commit", "-am", "Encrypt it"], cwd=work_dir)
+    result = _run_git(["push", "origin", current_branch], cwd=work_dir, check=False)
+
+    out = " ".join((result.stdout + result.stderr).split())
+    assert result.returncode != 0, f"the plaintext value was pushed: {out}"
+    assert "All files are already encrypted" in out, out
+    assert (
+        f"commit {added[:12]} holds plaintext values in the partially encrypted env file "
+        f"{env_file.name}" in out
+    ), out
+    assert _remote_has(remote_dir, current_branch).returncode != 0, "the remote has the branch"
+
+
+@pytest.mark.integration
+def test_hook_pre_push_checks_the_commits_the_remote_pushed_to_lacks(git_hook_env):
+    """A commit the remote already has passes; one only another remote has does not.
+
+    ``origin`` holds a plaintext commit on one branch (pushed past the hook). Merged into
+    another branch ``origin`` has, it was refused on every push of that branch, though it
+    was on the remote already: only the replaced ref's commits were left out. Pushed as a
+    new branch to a second remote, it went through: every remote's refs were left out
+    (#1168). The hook now gives the remote's name, and that remote's refs decide.
+    """
+    work_dir = git_hook_env["work_dir"]
+    env = git_hook_env["env"]
+    env_file, remote_dir, main = _commit_a_plaintext_secret(work_dir, env)
+    plaintext_commit = _run_git(["rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+    _run_envdrift(["encrypt", env_file.name], cwd=work_dir, env=env)
+    _run_git(["commit", "-am", "Encrypted again"], cwd=work_dir)
+    _run_git(["push", "--no-verify", "origin", main], cwd=work_dir)
+    _run_git(["checkout", "-b", "feat", "HEAD~2"], cwd=work_dir)
+    (work_dir / "feat.txt").write_text("feature\n")
+    _run_git(["add", "feat.txt"], cwd=work_dir)
+    _run_git(["commit", "-m", "Feature"], cwd=work_dir)
+    _run_git(["push", "origin", "feat"], cwd=work_dir)
+    _run_git(["merge", "--no-edit", f"origin/{main}"], cwd=work_dir)
+
+    merged = _run_git(["push", "origin", "feat"], cwd=work_dir, check=False)
+
+    assert merged.returncode == 0, " ".join((merged.stdout + merged.stderr).split())
+    head = _run_git(["rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+    assert _remote_has(remote_dir, "feat").stdout.strip() == head
+
+    public_dir = work_dir.parent / "public.git"
+    public_dir.mkdir()
+    _run_git(["init", "--bare"], cwd=public_dir)
+    _run_git(["remote", "add", "public", str(public_dir)], cwd=work_dir)
+
+    result = _run_git(["push", "public", "feat"], cwd=work_dir, check=False)
+
+    out = " ".join((result.stdout + result.stderr).split())
+    assert result.returncode != 0, f"the plaintext commit went to the second remote: {out}"
+    assert f"commit {plaintext_commit[:12]} holds the plaintext env file {env_file.name}" in out
+    assert _remote_has(public_dir, "feat").returncode != 0, "the second remote has the branch"
+
+
+@pytest.mark.integration
 def test_hook_pre_push_gives_the_pushed_refs_to_the_rest_of_the_hook(git_hook_env):
     """What follows envdrift's checks in the hook still reads git's ref lines on stdin.
 

@@ -1774,3 +1774,45 @@ class TestPortablePatterns:
         scanner = GitSecretsScanner(auto_install=False)
 
         assert scanner._portable_patterns_env(tmp_path, dict(os.environ)) == {}
+
+    # The secret access key pattern `git secrets --register-aws` stores.
+    _AWS_SECRET_KEY = (
+        r"""("|')?(AWS|aws|Aws)?_?(SECRET|secret|Secret)?_?(ACCESS|access|Access)?_?(KEY|key|Key)"""
+        r"""("|')?\s*(:|=>|=)\s*("|')?[A-Za-z0-9/\+=]{40}("|')?"""
+    )
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    @pytest.mark.parametrize(
+        ("pattern", "line"),
+        [
+            (r"password\s*=\s*\S+", "password=region-name"),
+            (_AWS_SECRET_KEY, "aws_secret_access_key = " + "0123456789" * 4),
+            (_AWS_SECRET_KEY, "AWS_SECRET_ACCESS_KEY=>'" + "abcdEFGH+/" * 4 + "'"),
+        ],
+        ids=["the-issues-own", "aws-secret-key", "aws-hash-rocket"],
+    )
+    def test_this_platforms_git_grep_matches_the_posix_spelling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: str, line: str
+    ) -> None:
+        """The repro of #1199 with no git-secrets: its grep, on this platform's regex library.
+
+        git-secrets scans with ``git grep -nwHEI``. macOS's read no ``\\s`` in the stored
+        pattern and matched nothing; the spelling envdrift adds has to match wherever the
+        tests run. The stored spelling is not asserted: whether it matches is the
+        platform's.
+        """
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+        (tmp_path / "sample.cfg").write_text(line + "\n", encoding="utf-8")
+
+        result = subprocess.run(
+            ["git", "grep", "--no-index", "-nwHEI", _portable_pattern(pattern), "--", "."],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == f"sample.cfg:1:{line}"
