@@ -226,7 +226,8 @@ variables of a sensitive field are checked too: each `DB__…` variable of a mod
 and `CONFIG__VALUE` for a field read by `AliasPath("CONFIG", "value")` (`CONFIG__AUTH` and
 `CONFIG__AUTH__VALUE` for `AliasPath("CONFIG", "auth", "value")`). Another variable of that
 container, such as `CONFIG__REGION`, is not that field's: the schema does not make it
-sensitive.
+sensitive. A sensitive field of a complex type (a `dict` or a nested model) read by a path is
+the exception: every variable under the path's first name still counts as its own.
 
 With `--check`, a schema that cannot be imported fails the check with exit code 1 and
 `Could not load schema: …`: without it the check cannot tell which values the schema

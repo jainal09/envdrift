@@ -53,7 +53,9 @@ differently. Under `env_nested_delimiter`, the nested variables of a sensitive f
 masked too: each `DB__…` variable of a model field `db`, and `CONFIG__VALUE` for a field read
 by `AliasPath("CONFIG", "value")` (`CONFIG__AUTH` and `CONFIG__AUTH__VALUE` for
 `AliasPath("CONFIG", "auth", "value")`). Another variable of that container, such as
-`CONFIG__REGION`, is not that field's and is printed.
+`CONFIG__REGION`, is not that field's and is printed. A sensitive field of a complex type (a
+`dict` or a nested model) read by a path is the exception: every variable under the path's
+first name is still masked.
 
 A schema that cannot be imported fails the command with exit code 1 and
 `Could not load schema: …`, and no value is printed: without the schema, diff cannot

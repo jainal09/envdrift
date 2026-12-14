@@ -97,8 +97,9 @@ checkout for its "dubious ownership"), `vault-pull` exits 1 the same way, with
 `git could not say whether it ignores <keys file> (<why>)`. Make git usable there (install it,
 or, for an ownership refusal, which `git status` reports, run
 `git config --global --add safe.directory <path>`), then check that it ignores the keys file:
-`git check-ignore <keys file>` prints the file when it does, and an entry in `.gitignore` makes
-it so when it does not.
+`git check-ignore <keys file>` prints the file when it does. When it does not, an entry in
+`.gitignore` makes it so, unless git tracks the file or a `!` rule re-includes it: then untrack
+the file (`git rm --cached <keys file>`) or remove or narrow that rule, and run the check again.
 
 ## Options
 

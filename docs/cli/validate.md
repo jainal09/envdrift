@@ -469,7 +469,9 @@ sensitive. Under `env_nested_delimiter`, a plaintext nested variable counts for 
 sensitive field too: each `DB__…` variable of a model field `db`, and `CONFIG__VALUE` for a
 field read by `AliasPath("CONFIG", "value")` (`CONFIG__AUTH` and `CONFIG__AUTH__VALUE` for
 `AliasPath("CONFIG", "auth", "value")`). Another variable of that container, such as
-`CONFIG__REGION`, does not count for it.
+`CONFIG__REGION`, does not count for it. A sensitive field of a complex type (a `dict` or a
+nested model) read by a path is the exception: every variable under the path's first name
+still counts for it.
 
 ### `--fix`
 

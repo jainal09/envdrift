@@ -192,7 +192,9 @@ a PR:
    confirms a fixed thread in its reply, which is not rate-limited. Ask for another
    review only when a push goes beyond the findings (a new approach, new feature
    code). CodeRabbit is rate-limited (~1/hr) and silently skips burst-pushed commits,
-   so check the one review happened: its walkthrough names the commit range it read.
+   so check that each review you asked for happened: its walkthrough names the commit
+   range it read (`between <40hex> and <40hex>`), and the trailing SHA must be the head
+   the PR had when you asked. An earlier walkthrough does not vouch for a later push.
    A plain `@coderabbitai review` is a no-op when auto-review is active — use
    `@coderabbitai full review`.
 
