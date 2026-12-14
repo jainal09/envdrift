@@ -229,6 +229,52 @@ def test_a_name_dotenv_filtering_drops_is_no_extra(
     assert result.warnings == [f"Extra variable '{name}' not in schema" for name in dropped]
 
 
+class _AliasUnderAllSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="all", extra="ignore")
+    api_key: str = Field(alias="token")
+
+
+class _AliasUnderAllOnlyExistingSettings(_AliasUnderAllSettings):
+    model_config = SettingsConfigDict(dotenv_filtering="only_existing")
+
+
+class _AliasUnderAllMatchPrefixSettings(_AliasUnderAllSettings):
+    model_config = SettingsConfigDict(dotenv_filtering="match_prefix")
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # Without the option the source passes ``token`` on as an extra, and the alias reads it.
+        (_AliasUnderAllSettings, "token=x\n", True),
+        # Either filter drops the unprefixed name, so the required field is missing.
+        (_AliasUnderAllOnlyExistingSettings, "token=x\n", False),
+        (_AliasUnderAllMatchPrefixSettings, "token=x\n", False),
+        # The field's own prefixed name is read under both.
+        (_AliasUnderAllOnlyExistingSettings, "APP_token=x\n", True),
+        (_AliasUnderAllMatchPrefixSettings, "APP_token=x\n", True),
+    ],
+)
+def test_a_name_dotenv_filtering_drops_gives_no_field_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    """A name the source drops is not passed on as an extra an alias then reads (#1166).
+
+    Without ``dotenv_filtering`` the source passes an undeclared ``token`` on, and the
+    field's alias reads it. validate kept counting that under either filter, and passed a
+    file the app stops on for its missing field.
+    """
+    _without_env(monkeypatch, "token", "APP_token", "TOKEN", "APP_TOKEN")
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, (result.missing_required, result.type_errors)
+
+
 class _MatchPrefixIgnoreEmptyForbidSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="APP_", env_ignore_empty=True, extra="forbid", dotenv_filtering="match_prefix"

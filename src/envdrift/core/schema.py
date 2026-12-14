@@ -45,6 +45,8 @@ class _EnvBindingConfig:
     claimed_prefixes: tuple[str, ...] = ()
     # Mirrors SettingsConfigDict(validate_default=...), which ``BaseSettings`` turns on.
     validate_default: bool = False
+    # Mirrors SettingsConfigDict(dotenv_filtering=...): see ``SchemaMetadata.dotenv_filtering``.
+    dotenv_filtering: str | None = None
 
 
 def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
@@ -144,11 +146,14 @@ def _dotenv_fallback_bindings(
 
     A name a complex field reads as a nested input (``APP_DB__PORT`` for ``db``) is used,
     and passes through as nothing: ``binding_cfg.claimed_prefixes`` are those fields' names followed
-    by the nested delimiter.
+    by the nested delimiter. ``dotenv_filtering`` keeps names from passing through: every
+    one under ``"only_existing"``, and under ``"match_prefix"`` each that does not start with
+    the prefix. Counted still, a ``token`` the source drops gave a field its value by its
+    alias, and validate passed a file the app stops on for the missing field (#1166).
     """
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
-    if not env_prefix:
+    if not env_prefix or binding_cfg.dotenv_filtering == "only_existing":
         return ()
     cs = binding_cfg.case_sensitive
     norm_prefix = _read_as(env_prefix, cs)
@@ -164,10 +169,22 @@ def _dotenv_fallback_bindings(
             key, env_prefix, norm_prefix, extra_allowed, binding_cfg
         ):
             norm_cand = _read_as(cand, cs)
-            if norm_cand not in seen and not norm_cand.startswith(binding_cfg.claimed_prefixes):
-                seen.add(norm_cand)
-                pairs.append((cand, input_key))
+            if norm_cand in seen or not _passes_through(norm_cand, norm_prefix, binding_cfg):
+                continue
+            seen.add(norm_cand)
+            pairs.append((cand, input_key))
     return tuple(pairs)
+
+
+def _passes_through(norm_cand: str, norm_prefix: str, binding_cfg: _EnvBindingConfig) -> bool:
+    """Whether the dotenv source passes the undeclared name ``norm_cand`` on to the model.
+
+    Not one a complex field claims as a nested input, nor, under
+    ``dotenv_filtering="match_prefix"``, one that does not start with the prefix.
+    """
+    if norm_cand.startswith(binding_cfg.claimed_prefixes):
+        return False
+    return binding_cfg.dotenv_filtering != "match_prefix" or norm_cand.startswith(norm_prefix)
 
 
 def _effective_env_binding(
@@ -987,6 +1004,7 @@ def _extract_model_config(
         extra_policy=extra_policy,
         field_names=frozenset(settings_cls.model_fields),
         validate_default=bool(_config_value(model_config, "validate_default", False)),
+        dotenv_filtering=_non_empty_str(_config_value(model_config, "dotenv_filtering")),
     )
     schema = SchemaMetadata(
         class_name=settings_cls.__name__,
