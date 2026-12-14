@@ -13,7 +13,13 @@ not entangled with the feature tests this enables.
 Each download is checked against the SHA-256 its release publishes, from the
 ``<tool>_checksums_url`` (or per-platform ``<tool>_checksums_urls``) that
 ``constants.json`` names, before anything reaches the bin directory (#932). A
-binary that does not match is not installed.
+binary that does not match is not installed. Kingfisher publishes no checksums
+file, so its SHA-256 is read from the provenance file of its release
+(``kingfisher_provenance_url``).
+
+Tools named on the command line are installed instead of the default set:
+``install_test_binaries.py kingfisher`` is how the Integration Tests job gets
+Kingfisher, which envdrift itself installs only with Homebrew (#931).
 
 Resilient by design: each tool installs independently and a failure is logged
 and skipped (it becomes a real finding — the test that needs it then skips for an
@@ -24,6 +30,7 @@ total failure but tolerates a partial one.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -49,6 +56,10 @@ TOOLS: list[tuple[str, str, str]] = [
     ("talisman", "talisman_download_urls", "talisman_version"),
     ("trivy", "trivy_download_urls", "trivy_version"),
     ("infisical", "infisical_download_urls", "infisical_version"),
+]
+# Installed only when named on the command line.
+ON_REQUEST: list[tuple[str, str, str]] = [
+    ("kingfisher", "kingfisher_download_urls", "kingfisher_version"),
 ]
 
 
@@ -87,6 +98,29 @@ def _checksums_url(binary: str, key: str, version: str) -> str:
     return template.format(version=version)
 
 
+def _provenance_checksums(provenance: str) -> str:
+    """``sha256sum``-style lines for the assets a release's provenance file names.
+
+    Each line of the file is a Sigstore bundle, whose in-toto statement names every asset of
+    the release with its SHA-256. Only those digests are read, not the signature: this is the
+    check a checksums file gives.
+    """
+    lines = []
+    for bundle in provenance.splitlines():
+        payload = json.loads(bundle)["dsseEnvelope"]["payload"]
+        for subject in json.loads(base64.b64decode(payload))["subject"]:
+            lines.append(f"{subject['digest']['sha256']}  {subject['name']}")
+    return "\n".join(lines)
+
+
+def _published_checksums(binary: str, key: str, version: str) -> str:
+    """The ``sha256sum``-style lines the tool's release publishes for its ``key`` build."""
+    provenance_url = CONST.get(f"{binary}_provenance_url")
+    if provenance_url:
+        return _provenance_checksums(_fetch_text(provenance_url.format(version=version)))
+    return _fetch_text(_checksums_url(binary, key, version))
+
+
 def _expected_sha256(checksums: str, asset: str) -> str:
     """The SHA-256 that ``sha256sum``-style ``checksums`` lines give for ``asset``.
 
@@ -102,9 +136,9 @@ def _expected_sha256(checksums: str, asset: str) -> str:
     raise RuntimeError(f"its release publishes no checksum for {asset}")
 
 
-def _verify(path: Path, asset: str, checksums_url: str) -> None:
-    """Fail unless ``path`` has the SHA-256 that ``checksums_url`` gives for ``asset``."""
-    expected = _expected_sha256(_fetch_text(checksums_url), asset)
+def _verify(path: Path, asset: str, checksums: str) -> None:
+    """Fail unless ``path`` has the SHA-256 that ``checksums`` gives for ``asset``."""
+    expected = _expected_sha256(checksums, asset)
     actual = hashlib.sha256(path.read_bytes()).hexdigest()
     if actual != expected:
         raise RuntimeError(f"checksum mismatch for {asset}: expected {expected}, got {actual}")
@@ -169,7 +203,7 @@ def _install_tool(bindir: Path, binary: str, urls_key: str, version_key: str) ->
     # before any of it is installed: a raw binary went straight to its place on PATH.
     download = bindir / f"_{asset}.download"
     _download(url, download)
-    _verify(download, asset, _checksums_url(binary, key, CONST[version_key]))
+    _verify(download, asset, _published_checksums(binary, key, CONST[version_key]))
 
     if url.endswith((".tar.gz", ".tgz")):
         extract_dir = bindir / f"_{binary}_x"
@@ -190,14 +224,26 @@ def _install_tool(bindir: Path, binary: str, urls_key: str, version_key: str) ->
     print(f"    -> {dest}")
 
 
+def _requested_tools(names: list[str]) -> list[tuple[str, str, str]]:
+    """The tools named on the command line, or the default set when none is named."""
+    if not names:
+        return TOOLS
+    known = {tool[0]: tool for tool in (*TOOLS, *ON_REQUEST)}
+    unknown = sorted(set(names) - set(known))
+    if unknown:
+        raise SystemExit(f"unknown tool: {', '.join(unknown)}")
+    return [known[name] for name in names]
+
+
 def main() -> int:
+    tools = _requested_tools(sys.argv[1:])
     bindir = Path.home() / ".envdrift-test-bin"
     bindir.mkdir(parents=True, exist_ok=True)
     print(f"platform={sys.platform}/{platform.machine()}  bindir={bindir}\n")
 
     installed: list[str] = []
     failed: list[str] = []
-    for binary, urls_key, version_key in TOOLS:
+    for binary, urls_key, version_key in tools:
         print(f"installing {binary} {CONST[version_key]}")
         try:
             _install_tool(bindir, binary, urls_key, version_key)

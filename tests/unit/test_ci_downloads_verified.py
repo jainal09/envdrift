@@ -9,6 +9,9 @@ envdrift's own installers verify every download for users (#490). CI ran unverif
 - ``.github/scripts/install_test_binaries.py``, which the cross-platform workflow runs on Linux,
   macOS and Windows, checked nothing. It is standalone by design, so it checks each download
   itself, before anything reaches its bin directory.
+- the Integration Tests job did not install Kingfisher, whose releases publish no checksums
+  file (#931). The script installs it there, once the download has the SHA-256 that the
+  provenance file of its release gives for it.
 
 The workflow tests parse the real workflow; the script is the real script, with its network
 calls answered by the test.
@@ -16,8 +19,10 @@ calls answered by the test.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 from types import ModuleType
 
@@ -75,6 +80,24 @@ def test_the_integration_job_verifies_each_scanner_it_downloads(installer: str) 
     assert "curl" not in run, run
 
 
+def test_the_integration_job_installs_kingfisher_with_the_verifying_script() -> None:
+    """No step installed Kingfisher, so its real-binary tests skipped in every run (#931)."""
+    run = _steps("integration-tests.yml")["Install Kingfisher"]
+
+    assert "install_test_binaries.py kingfisher" in run
+    assert "curl" not in run, run
+
+
+def _provenance(asset: str, digest: str) -> str:
+    """A release's provenance file, as Kingfisher's: a bundle whose statement names ``asset``."""
+    subjects = [
+        {"name": "other.tgz", "digest": {"sha256": "1" * 64}},
+        {"name": asset, "digest": {"sha256": digest}},
+    ]
+    payload = base64.b64encode(json.dumps({"subject": subjects}).encode()).decode()
+    return json.dumps({"dsseEnvelope": {"payload": payload}}) + "\n"
+
+
 class TestCrossPlatformScript:
     """``install_test_binaries.py`` installs a download only once its checksum matches."""
 
@@ -87,7 +110,7 @@ class TestCrossPlatformScript:
         Returns the path the binary is installed at.
         """
         script = _script()
-        entry = next(tool for tool in script.TOOLS if tool[0] == binary)
+        entry = next(tool for tool in (*script.TOOLS, *script.ON_REQUEST) if tool[0] == binary)
         monkeypatch.setattr(script, "_download", lambda url, dest: dest.write_bytes(_PAYLOAD))
         monkeypatch.setattr(script, "_fetch_text", lambda url: published)
         script._install_tool(tmp_path, *entry)
@@ -96,7 +119,7 @@ class TestCrossPlatformScript:
     @staticmethod
     def _asset(binary: str) -> str:
         script = _script()
-        entry = next(tool for tool in script.TOOLS if tool[0] == binary)
+        entry = next(tool for tool in (*script.TOOLS, *script.ON_REQUEST) if tool[0] == binary)
         urls = script.CONST[entry[1]]
         return Path(urls[script._platform_key(urls)].format(version=script.CONST[entry[2]])).name
 
@@ -140,6 +163,48 @@ class TestCrossPlatformScript:
         assert _script()._expected_sha256(
             line.format(digest=digest, asset="a.tar.gz"), "a.tar.gz"
         ) == (digest)
+
+    def test_kingfisher_is_checked_against_the_provenance_file_of_its_release(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        script = _script()
+        asset, digest = self._asset("kingfisher"), "ab" * 32
+        monkeypatch.setattr(script, "_fetch_text", lambda url: _provenance(asset, digest))
+        urls = script.CONST["kingfisher_download_urls"]
+
+        published = script._published_checksums(
+            "kingfisher", script._platform_key(urls), script.CONST["kingfisher_version"]
+        )
+
+        assert script._expected_sha256(published, asset) == digest
+
+    @pytest.mark.parametrize(
+        ("named", "error"),
+        [(True, "checksum mismatch"), (False, "no checksum")],
+        ids=["another-digest", "not-named"],
+    )
+    def test_a_kingfisher_download_its_provenance_does_not_vouch_for_is_not_installed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: bool, error: str
+    ) -> None:
+        asset = self._asset("kingfisher") if named else "another.tgz"
+
+        with pytest.raises(RuntimeError, match=error):
+            self._install(tmp_path, monkeypatch, "kingfisher", _provenance(asset, "0" * 64))
+
+        assert not (tmp_path / "kingfisher").exists()
+        assert not (tmp_path / "kingfisher.exe").exists()
+
+    def test_kingfisher_is_installed_only_when_named(self) -> None:
+        """The cross-platform job, which names no tool, keeps installing its default set."""
+        script = _script()
+
+        assert script._requested_tools([]) == script.TOOLS
+        assert "kingfisher" not in [tool[0] for tool in script.TOOLS]
+        assert [tool[0] for tool in script._requested_tools(["kingfisher"])] == ["kingfisher"]
+
+    def test_a_tool_name_the_script_does_not_know_fails(self) -> None:
+        with pytest.raises(SystemExit, match="unknown tool: no-such-tool"):
+            _script()._requested_tools(["no-such-tool"])
 
     def test_each_tool_and_platform_has_a_checksums_file(self) -> None:
         script = _script()
