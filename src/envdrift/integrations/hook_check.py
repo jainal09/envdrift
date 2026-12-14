@@ -758,6 +758,15 @@ def _git_out(args: list[str]) -> str:
     return result.stdout
 
 
+def _git_bytes(args: list[str]) -> bytes:
+    """``_git_out`` in bytes: the content of a file is in any encoding, or in none."""
+    result = subprocess.run(["git", *args], capture_output=True, check=False)  # nosec B603 B607
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise PushRangeError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
 def _is_object_name(sha: str) -> bool:
     """Whether ``sha`` is a full SHA-1 or SHA-256 object name, never an option."""
     return len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
@@ -863,6 +872,20 @@ def _must_be_encrypted(rules: NativeScanner, waived: dict[str, list[str]], path:
     return not PathForms.of(PurePosixPath(path)).match(waived.get(rule, []))
 
 
+def _blob_text(raw: bytes) -> str | None:
+    """The text of a committed file as the guard reads a staged one: None when it scans none.
+
+    That is a binary file, such as gpg's or age's output under an env-like name, and an
+    empty one. UTF-16 text is read as text.
+    """
+    from envdrift.scanner.native import _decode_scannable_text
+
+    text = _decode_scannable_text(raw)
+    # Without the stray NULs of a text file, as the guard reads it.
+    text = text.replace("\x00", "") if text is not None else ""
+    return text if text.strip() else None
+
+
 def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     """What each commit adds or changes that must not be pushed, one line per file.
 
@@ -889,7 +912,7 @@ def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
             if _is_key_file(path):
                 found.append(f"commit {commit[:12]} holds the private key file {path}")
             elif _must_be_encrypted(rules, waived, path):
-                content = _git_out(["cat-file", "blob", f"{commit}:{path}"])
-                if content.strip() and not rules._is_encrypted(content):
+                content = _blob_text(_git_bytes(["cat-file", "blob", f"{commit}:{path}"]))
+                if content is not None and not rules._is_encrypted(content):
                     found.append(f"commit {commit[:12]} holds the plaintext env file {path}")
     return found

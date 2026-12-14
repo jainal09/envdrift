@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,7 @@ def _git(*args: str) -> str:
     return result.stdout.strip()
 
 
-def _commit(files: dict[str, str | None], message: str = "change") -> str:
+def _commit(files: Mapping[str, str | bytes | None], message: str = "change") -> str:
     """Commit ``files`` (None deletes one) in the current repository; return the commit."""
     for name, content in files.items():
         path = Path(name)
@@ -44,7 +45,7 @@ def _commit(files: dict[str, str | None], message: str = "change") -> str:
             path.unlink()
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
     _git("add", "--all", "--force")
     _git("commit", "-q", "--allow-empty", "-m", message)
     return _git("rev-parse", "HEAD")
@@ -219,6 +220,29 @@ def test_pre_push_check_refuses_the_push_when_enabled_is_not_a_boolean(repo: Pat
     assert result.exit_code == 1, out
     assert "cannot check the commits being pushed" in out
     assert "[partial_encryption] enabled" in out
+
+
+def test_a_binary_file_with_an_env_name_is_not_found(repo: Path) -> None:
+    """gpg, age or openssl output under an env-like name: the guard skips a binary file.
+
+    The check read every blob as UTF-8 text and took one with no encryption marker for
+    plaintext, so a commit the pre-commit hook had passed could not be pushed.
+    """
+    binary = bytes(range(256)) * 3
+    head = _commit({".env.production.gpg": binary, "backup.env": binary})
+
+    assert plaintext_files_in_commits([head]) == []
+
+
+def test_a_utf_16_env_file_is_read_as_the_guard_reads_it(repo: Path) -> None:
+    """Notepad's "Unicode": plaintext is found, and an encrypted file is not taken for it."""
+    head = _commit(
+        {".env.production": _PLAIN.encode("utf-16"), ".env.staging": _ENCRYPTED.encode("utf-16")}
+    )
+
+    assert plaintext_files_in_commits([head]) == [
+        f"commit {head[:12]} holds the plaintext env file .env.production"
+    ]
 
 
 def test_a_mapped_env_file_with_its_own_name_is_found(repo: Path) -> None:
