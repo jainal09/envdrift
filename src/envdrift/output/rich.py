@@ -497,6 +497,9 @@ def _print_decryption_status(result: ServiceSyncResult) -> None:
         console.print("    [green]Decryption: PASSED[/green]")
     elif result.decryption_result == DecryptionTestResult.FAILED:
         console.print("    [red]Decryption: FAILED[/red]")
+        if result.decryption_error:
+            # Literal: the cause names the user's file and holds dotenvx's own brackets.
+            console.print(styled_text("      [red]{}[/red]", result.decryption_error))
     else:
         console.print("    [dim]Decryption: skipped (no encrypted file)[/dim]")
 

@@ -22,7 +22,7 @@ from envdrift.core.validator import (
     _field_binding_names,
     _field_lookup_keys,
     _normalize_env_name,
-    _sensitive_nested_prefixes,
+    _sensitive_nested_names,
 )
 
 # A dotenv fallback hands the model the raw text: no JSON decoding, no env_parse_none_str.
@@ -174,7 +174,7 @@ class _SchemaFields:
         self._sensitive_env_names: set[str] = set()
         # Names whose field reads them only through a dotenv fallback, as raw text.
         self._raw_env_names: set[str] = set()
-        self._sensitive_nested_prefixes = _sensitive_nested_prefixes(schema)
+        self._sensitive_nested = _sensitive_nested_names(schema)
         for field_meta in schema.fields.values():
             primary = {
                 _normalize_env_name(name, schema.case_sensitive)
@@ -214,10 +214,7 @@ class _SchemaFields:
         sensitive = (
             var_name in self._sensitive_names
             or key in self._sensitive_env_names
-            or (
-                bool(self._sensitive_nested_prefixes)
-                and key.startswith(self._sensitive_nested_prefixes)
-            )
+            or self._sensitive_nested.holds(key)
         )
         return field_meta, others, sensitive
 

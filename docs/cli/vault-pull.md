@@ -83,6 +83,26 @@ before any backup is made. If another process changes the key after `vault-pull`
 nothing is written either: run the command again. With `--force`, the error names the backup it
 made, which is kept.
 
+### The keys file stays out of git
+
+`.env.keys` holds a private key, so `vault-pull` makes git ignore the file when it writes the
+key to it, as [`sync`](sync.md#the-keys-file-stays-out-of-git) does: it adds the file to the
+repository's `.gitignore` (saying so) and then asks git whether it ignores it. When git would
+still stage it (git tracks it, or a `!` rule re-includes it) or `.gitignore` cannot be read or
+written, `vault-pull` names the file and the fix, and exits 1 before it decrypts anything. A
+keys file it did not change (the key was already there, or the write was refused) gets no entry.
+With `--env-file`, giving the key its canonical name in the keys file is a change too, and is
+checked the same way before anything is decrypted.
+
+Where git cannot answer (the folder has a `.git` and no `git` is on `PATH`, or git refuses the
+checkout for its "dubious ownership"), `vault-pull` exits 1 the same way, with
+`git could not say whether it ignores <keys file> (<why>)`. Make git usable there (install it,
+or, for an ownership refusal, which `git status` reports, run
+`git config --global --add safe.directory <path>`), then check that it ignores the keys file:
+`git check-ignore <keys file>` prints the file when it does. When it does not, an entry in
+`.gitignore` makes it so, unless git tracks the file or a `!` rule re-includes it: then untrack
+the file (`git rm --cached <keys file>`) or remove or narrow that rule, and run the check again.
+
 ## Options
 
 ### `{folder}`

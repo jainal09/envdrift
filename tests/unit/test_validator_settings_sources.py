@@ -471,7 +471,7 @@ def test_constructor_that_builds_from_fresh_sources_fails_without_a_token(
 @pytest.mark.xfail(
     strict=False,
     raises=AssertionError,
-    reason="a constructor that builds from fresh sources passes the audit (see #1146)",
+    reason="a constructor that builds from fresh sources passes the audit (a known limit)",
 )
 def test_constructor_that_builds_from_fresh_sources_ignores_an_exported_token(
     monkeypatch: pytest.MonkeyPatch,
@@ -526,7 +526,7 @@ def test_nested_settings_class_fails_without_a_token(
 @pytest.mark.xfail(
     strict=False,
     raises=AssertionError,
-    reason="a nested settings class builds itself from the process environment (see #1145)",
+    reason="a nested settings class builds itself from the process environment (a known limit)",
 )
 @pytest.mark.parametrize("text", ["DB__PORT=0\n", 'DB={"port":0}\n'])
 def test_nested_settings_class_ignores_an_exported_token(

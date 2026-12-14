@@ -57,7 +57,12 @@ SOPS_DOWNLOAD_URLS = {
 
 
 def get_sops_path() -> Path:
-    bin_dir = get_venv_bin_dir()
+    """Where the sops binary is installed: the virtual environment's bin, else the user's.
+
+    It only looks, so it creates no folder, and cannot fail on a home it cannot write
+    (#1185): the install creates the folder it writes to.
+    """
+    bin_dir = get_venv_bin_dir(create=False)
     binary_name = "sops.exe" if platform.system() == "Windows" else "sops"
     return bin_dir / binary_name
 
@@ -91,11 +96,12 @@ class SopsInstaller:
         if target_path is None:
             target_path = get_sops_path()
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         url = self._get_download_url()
         tmp_path = target_path.with_suffix(target_path.suffix + ".download")
 
         try:
+            # In here, so a folder that cannot be made is an install error too (#1185).
+            target_path.parent.mkdir(parents=True, exist_ok=True)
             # Bounded download (mirrors the dotenvx installer fix, #311): the
             # urlopen timeout caps connect and every socket read, so a server
             # that accepts the connection and then stalls cannot hang

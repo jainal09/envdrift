@@ -35,6 +35,7 @@ from envdrift.install_integrity import (
     verification_disabled,
 )
 from envdrift.output.rich import print_command
+from envdrift.utils.shell import expansion_note, path_word
 from envdrift.utils.text import styled_text
 
 # emoji=False so a `:fire:`-like path is printed as it is.
@@ -290,6 +291,24 @@ def _download_binary(url: str, dest: Path, progress: Progress) -> bool:
                 tmp_path.unlink()
 
 
+def _print_agent_command(template: str, agent: Path | str) -> None:
+    """Print ``template``, a command that runs the agent at ``agent``, to paste into a shell.
+
+    The path is one shell word: unquoted, a folder with a space (a Windows user name, say)
+    split it, and the pasted command ran a program that does not exist (#1175). cmd.exe
+    runs a path in double quotes, but PowerShell reads one as a string and runs it only
+    after ``&``, so the next line says so. A word a Windows shell still changes in double
+    quotes is warned about there too.
+    """
+    word = path_word(agent)
+    print_command(console, template, word)
+    note = expansion_note(word)
+    if word.startswith('"'):  # only a Windows word is put in double quotes
+        note = " In PowerShell, put `& ` before the quoted path to run it." + note
+    if note:
+        console.print(styled_text("[yellow]Note:[/yellow]{}", note))
+
+
 def _run_agent_install(binary_path: Path) -> bool:
     """Run the agent's install command to set up auto-start.
 
@@ -416,7 +435,7 @@ def install_agent(
                     "[yellow]⚠ Warning:[/yellow] Agent is currently running. "
                     "Consider stopping it before reinstalling."
                 )
-                print_command(console, "  To stop: [bold]{} stop[/bold]", existing)
+                _print_agent_command("  To stop: [bold]{} stop[/bold]", existing)
         except (subprocess.TimeoutExpired, OSError):
             # Unable to check status; proceed anyway
             pass
@@ -523,7 +542,7 @@ def install_agent(
             console.print("[green]✓[/green] Auto-start configured")
         else:
             console.print("[yellow]⚠[/yellow] Could not configure auto-start")
-            print_command(console, "  Run manually: [bold]{} install[/bold]", install_path)
+            _print_agent_command("  Run manually: [bold]{} install[/bold]", install_path)
 
     # Register current project
     if not skip_register:
@@ -550,7 +569,7 @@ def install_agent(
     # Final instructions
     console.print("\n[bold green]✓ Installation complete![/bold green]")
     console.print("\nTo start the agent now:")
-    print_command(console, "  [bold]{} start[/bold]", install_path)
+    _print_agent_command("  [bold]{} start[/bold]", install_path)
     console.print("\nTo check agent status:")
     print_command(console, "  [bold]envdrift agent status[/bold]")
 

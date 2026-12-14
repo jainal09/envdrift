@@ -204,7 +204,7 @@ class _SchemaSensitiveNames:
         from envdrift.core.validator import (
             _field_lookup_keys,
             _normalize_env_name,
-            _sensitive_nested_prefixes,
+            _sensitive_nested_names,
         )
 
         case_sensitive = schema.case_sensitive if schema else False
@@ -216,7 +216,7 @@ class _SchemaSensitiveNames:
             if field_meta.sensitive
             for key in _field_lookup_keys(field_meta, case_sensitive)
         }
-        self._nested_prefixes = _sensitive_nested_prefixes(schema) if schema else ()
+        self._nested = _sensitive_nested_names(schema) if schema else None
 
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str):
@@ -225,7 +225,7 @@ class _SchemaSensitiveNames:
         return (
             name in self._field_names
             or norm in self._env_names
-            or (bool(self._nested_prefixes) and norm.startswith(self._nested_prefixes))
+            or (self._nested is not None and self._nested.holds(norm))
         )
 
 

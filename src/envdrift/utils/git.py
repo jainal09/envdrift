@@ -100,15 +100,28 @@ def _hook_env(git_root: Path) -> dict[str, str] | None:
     A relative value, ``.git/index`` during a plain ``git commit``, means what it means to a git
     run here, not to one run in ``git_root``: when the variables are kept, the environment then
     holds their absolute paths.
+
+    GIT_INTERNAL_SUPER_PREFIX is never kept: git before 2.40 refuses it in these lookups (#1169).
     """
     exported = {name: os.environ[name] for name in GIT_LOCATION_VARIABLES if name in os.environ}
     if not exported:
-        return None
+        return _without_super_prefix(None)
     env = without_git_location()
     paths = _hook_paths(exported)
     if paths is None or not _paths_of(paths, git_root, env):
         return env
-    return None if paths == exported else {**os.environ, **paths}
+    return _without_super_prefix(None if paths == exported else {**os.environ, **paths})
+
+
+def _without_super_prefix(env: dict[str, str] | None) -> dict[str, str] | None:
+    """``env`` (None: this process's environment) without GIT_INTERNAL_SUPER_PREFIX.
+
+    ``env`` itself, None included, when the variable is not set in it.
+    """
+    source = os.environ if env is None else env
+    if "GIT_INTERNAL_SUPER_PREFIX" not in source:
+        return env
+    return {key: value for key, value in source.items() if key != "GIT_INTERNAL_SUPER_PREFIX"}
 
 
 def _paths_of(paths: Mapping[str, str], git_root: Path, env: Mapping[str, str]) -> bool:
@@ -162,6 +175,7 @@ def _git_paths(names: list[str]) -> dict[str, str] | None:
         result = run_tool(
             ["git", "rev-parse", *(option for name in names for option in _LOCATION_OPTIONS[name])],
             cwd=str(cwd),
+            env=_without_super_prefix(None),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -299,11 +313,12 @@ def git_location_for(path: Path) -> tuple[Path, dict[str, str] | None]:
     file's own repository, and with them only when they name that repository (``_hook_env``):
     a hook there marks the index it is about to commit. Outside every repository, git runs in
     the file's folder without them. With none exported, it runs in the file's folder, and the
-    environment is None: this process's own.
+    environment is this process's own: None, or a copy without GIT_INTERNAL_SUPER_PREFIX,
+    which git before 2.40 refuses in ``update-index`` (#1169).
     """
     folder = path.parent
     if not any(name in os.environ for name in GIT_LOCATION_VARIABLES):
-        return folder, None
+        return folder, _without_super_prefix(None)
     root = get_git_root(folder)
     if root is None or not path.is_relative_to(root):
         return folder, without_git_location()

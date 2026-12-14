@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -20,11 +21,12 @@ import pytest
 from typer.testing import CliRunner
 
 from envdrift.cli import app
+from envdrift.core.diff import DiffEngine
 from envdrift.core.encryption import EncryptionDetector
 from envdrift.core.parser import EnvParser
 from envdrift.core.schema import SchemaLoader
 from envdrift.core.validator import Validator
-from tests.validator_helpers import _without_env
+from tests.validator_helpers import _dotenvx_ciphertext, _without_env
 
 runner = CliRunner()
 
@@ -410,3 +412,278 @@ class TestEnvPrefixTarget:
         )
         enc_result = validator.validate(EnvParser().parse(enc_env), schema, check_encryption=False)
         assert "APP_BUNDLE" in enc_result.type_errors.get("nested_only", "")
+
+
+_PATH_SETTINGS = """\
+from pydantic import AliasChoices, AliasPath, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+
+    api_key: str = Field(
+        validation_alias=AliasPath("CONFIG", "value"), json_schema_extra={"sensitive": True}
+    )
+    region: str = Field(validation_alias=AliasPath("PLACE", "region"))
+
+
+class NoDelimiter(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
+    api_key: str = Field(
+        default="unset",
+        validation_alias=AliasPath("CONFIG", "value"),
+        json_schema_extra={"sensitive": True},
+    )
+
+
+class Shared(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+
+    password: str = Field(
+        validation_alias=AliasPath("DB", "password"), json_schema_extra={"sensitive": True}
+    )
+    host: str = Field(validation_alias=AliasPath("DB", "host"))
+    port: int = Field(default=5432, validation_alias=AliasPath("DB", "port"))
+
+
+class Deep(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+
+    api_key: str = Field(
+        default="unset",
+        validation_alias=AliasPath("CONFIG", "auth", "value"),
+        json_schema_extra={"sensitive": True},
+    )
+
+
+class OneUnderscore(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="_", extra="ignore")
+
+    api_key: str = Field(
+        default="unset",
+        validation_alias=AliasPath("DB", "password"),
+        json_schema_extra={"sensitive": True},
+    )
+    db_host: str = "localhost"
+
+
+class EitherName(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+
+    api_key: str = Field(
+        default="unset",
+        validation_alias=AliasChoices("API_KEY", AliasPath("CONFIG", "value")),
+        json_schema_extra={"sensitive": True},
+    )
+"""
+
+
+class TestNestedVariablesOfAnAliasPath:
+    """A sensitive field read by a multi-part ``AliasPath`` owns its nested variables (#1180).
+
+    pydantic-settings merges ``CONFIG__VALUE`` into the value ``AliasPath("CONFIG", "value")``
+    reads, so the variable holds the field's secret. Only a complex field's nested variables
+    counted: ``diff`` printed the value, and ``encrypt --check`` and ``validate`` passed it.
+    The real CLI runs here; ``test_validator_dotenv_source_parity.py`` has the app's reading.
+    """
+
+    @pytest.fixture
+    def path_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        (tmp_path / "pathsettings_1180.py").write_text(_PATH_SETTINGS, encoding="utf-8")
+        (tmp_path / ".env.dev").write_text(
+            f"CONFIG__VALUE={_DEV_KEY}\nPLACE__REGION=eu\n", encoding="utf-8"
+        )
+        (tmp_path / ".env.prod").write_text(
+            f"CONFIG__VALUE={_PROD_KEY}\nPLACE__REGION=us\n", encoding="utf-8"
+        )
+        _without_env(monkeypatch, "CONFIG", "PLACE")
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.mark.parametrize("format_", ["table", "json"])
+    def test_diff_masks_the_nested_variable(self, path_project: Path, format_: str) -> None:
+        args = ["diff", ".env.dev", ".env.prod", "--schema", "pathsettings_1180:Settings"]
+
+        result = runner.invoke(app, [*args, "-f", format_])
+
+        assert result.exit_code == 0, result.output
+        assert _DEV_KEY not in result.output
+        assert _PROD_KEY not in result.output
+        if format_ == "json":
+            differences = json.loads(result.stdout)["differences"]
+            # A field that is not sensitive keeps its nested variable's values.
+            assert {d["name"]: (d["sensitive"], d["value_env2"]) for d in differences} == {
+                "CONFIG__VALUE": (True, "********"),
+                "PLACE__REGION": (False, "us"),
+            }
+
+    def test_encrypt_check_fails_on_the_plaintext_nested_variable(self, path_project: Path) -> None:
+        result = runner.invoke(
+            app, ["encrypt", ".env.prod", "--check", "--schema", "pathsettings_1180:Settings"]
+        )
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "'CONFIG__VALUE' is marked sensitive in schema but has plaintext value" in out
+        assert "'PLACE__REGION' is marked sensitive" not in out
+
+    def test_validate_lists_the_field_as_an_unencrypted_secret(self, path_project: Path) -> None:
+        result = runner.invoke(
+            app, ["validate", ".env.prod", "--schema", "pathsettings_1180:Settings"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "api_key (marked sensitive but not encrypted)" in _flat(result.output)
+
+    def test_without_a_nested_delimiter_the_variable_is_not_the_fields(
+        self, path_project: Path
+    ) -> None:
+        """The app reads no ``CONFIG__VALUE`` then, so the schema does not make it sensitive."""
+        schema = SchemaLoader().load_and_extract("pathsettings_1180:NoDelimiter", path_project)
+        env = EnvParser().parse(path_project / ".env.prod")
+        assert schema.model_class is not None
+        assert schema.model_class(_env_file=path_project / ".env.prod").model_dump() == {
+            "api_key": "unset"
+        }
+
+        report = EncryptionDetector().analyze(env, schema)
+        result = Validator().validate(env, schema)
+
+        assert report.plaintext_secrets == set()
+        assert result.unencrypted_secrets == set()
+
+
+class TestOtherVariablesBesideASensitivePathField:
+    """Only the variables along a sensitive field's ``AliasPath`` hold its secret (#1180).
+
+    Several fields read out of one container is what ``AliasPath`` is for. Every ``DB__…``
+    variable counted as the secret of ``AliasPath("DB", "password")``: ``diff`` masked the
+    host and port, ``encrypt --check`` failed on them beside an encrypted password, and
+    ``validate`` called that encrypted password unencrypted.
+    """
+
+    @pytest.fixture
+    def shared_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        (tmp_path / "pathsettings_1180.py").write_text(_PATH_SETTINGS, encoding="utf-8")
+        (tmp_path / ".env.dev").write_text(
+            f"DB__PASSWORD={_DEV_KEY}\nDB__HOST=db-dev\nDB__PORT=5432\n", encoding="utf-8"
+        )
+        (tmp_path / ".env.prod").write_text(
+            f"DB__PASSWORD={_PROD_KEY}\nDB__HOST=db-prod\nDB__PORT=5433\n", encoding="utf-8"
+        )
+        (tmp_path / ".env.sealed").write_text(
+            f"DB__PASSWORD={_dotenvx_ciphertext(8)}\nDB__HOST=db-prod\nDB__PORT=5433\n",
+            encoding="utf-8",
+        )
+        _without_env(monkeypatch, "DB", "CONFIG", "API_KEY")
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.mark.parametrize("format_", ["table", "json"])
+    def test_diff_masks_the_secret_and_prints_the_rest(
+        self, shared_project: Path, format_: str
+    ) -> None:
+        args = ["diff", ".env.dev", ".env.prod", "--schema", "pathsettings_1180:Shared"]
+
+        result = runner.invoke(app, [*args, "-f", format_])
+
+        assert result.exit_code == 0, result.output
+        assert _DEV_KEY not in result.output
+        assert _PROD_KEY not in result.output
+        assert "db-prod" in result.output
+        if format_ == "json":
+            differences = json.loads(result.stdout)["differences"]
+            assert {d["name"]: (d["sensitive"], d["value_env2"]) for d in differences} == {
+                "DB__PASSWORD": (True, "********"),
+                "DB__HOST": (False, "db-prod"),
+                "DB__PORT": (False, "5433"),
+            }
+
+    def test_encrypt_check_passes_plaintext_beside_the_encrypted_secret(
+        self, shared_project: Path
+    ) -> None:
+        args = ["encrypt", "--check", "--schema", "pathsettings_1180:Shared"]
+
+        sealed = runner.invoke(app, [*args, ".env.sealed"])
+        plain = runner.invoke(app, [*args, ".env.prod"])
+
+        assert sealed.exit_code == 0, sealed.output
+        assert "marked sensitive" not in _flat(sealed.output)
+        # The secret itself still fails the check, and it alone is named.
+        assert plain.exit_code == 1, plain.output
+        assert "'DB__PASSWORD' is marked sensitive in schema" in _flat(plain.output)
+        assert "'DB__HOST' is marked sensitive" not in _flat(plain.output)
+
+    def test_validate_takes_the_encrypted_secret_as_encrypted(self, shared_project: Path) -> None:
+        args = ["validate", "--schema", "pathsettings_1180:Shared"]
+
+        sealed = runner.invoke(app, [*args, ".env.sealed"])
+        plain = runner.invoke(app, [*args, ".env.prod"])
+
+        assert sealed.exit_code == 0, sealed.output
+        assert "marked sensitive but not encrypted" not in _flat(sealed.output)
+        assert plain.exit_code == 0, plain.output
+        assert "password (marked sensitive but not encrypted)" in _flat(plain.output)
+
+    @pytest.mark.parametrize(
+        ("settings", "line", "holds_the_secret"),
+        [
+            ("Deep", "CONFIG__AUTH__VALUE=x", True),
+            ("Deep", 'CONFIG__AUTH={"value": "x"}', True),  # the container the path goes into
+            ("Deep", 'CONFIG={"auth": {"value": "x"}}', True),
+            ("Deep", "CONFIG__AUTH__VALUE__MORE=x", True),  # below what the path reads
+            ("Deep", "CONFIG__AUTH__USER=x", False),
+            ("Deep", "CONFIG__AUTH__VALUE_HINT=x", False),
+            ("Deep", "CONFIG__REGION=x", False),
+            ("OneUnderscore", "DB_PASSWORD=x", True),
+            ("OneUnderscore", "DB_HOST=x", False),
+            # Merged into the value the path reads, under either of the field's names.
+            ("EitherName", "API_KEY__VALUE=x", True),
+            ("EitherName", "API_KEY__REGION=x", False),
+        ],
+    )
+    def test_which_variables_hold_the_secret(
+        self, shared_project: Path, settings: str, line: str, holds_the_secret: bool
+    ) -> None:
+        schema = SchemaLoader().load_and_extract(f"pathsettings_1180:{settings}", shared_project)
+        env = EnvParser().parse_string(f"{line}\n")
+
+        diff = DiffEngine().diff(env, EnvParser().parse_string(""), schema)
+
+        assert [d.is_sensitive for d in diff.differences] == [holds_the_secret]
+
+    def test_without_the_model_class_every_variable_under_the_name_counts(
+        self, shared_project: Path
+    ) -> None:
+        """No path is known then, so no variable is ruled out: a secret is never the one left."""
+        schema = SchemaLoader().load_and_extract("pathsettings_1180:Deep", shared_project)
+        env = EnvParser().parse_string("CONFIG__REGION=x\n")
+
+        diff = DiffEngine().diff(
+            env, EnvParser().parse_string(""), replace(schema, model_class=None)
+        )
+
+        assert [d.is_sensitive for d in diff.differences] == [True]
+
+    @pytest.mark.parametrize(
+        ("settings", "line", "read"),
+        [
+            ("Deep", "CONFIG__AUTH__VALUE=x", "x"),
+            ("Deep", "CONFIG__REGION=x", "unset"),
+            ("OneUnderscore", "DB_PASSWORD=x", "x"),
+            ("OneUnderscore", "DB_HOST=x", "unset"),
+            ("EitherName", "API_KEY__VALUE=x", "x"),
+            ("EitherName", "API_KEY__REGION=x", "unset"),
+        ],
+    )
+    def test_the_app_reads_the_secret_from_the_variables_counted(
+        self, shared_project: Path, settings: str, line: str, read: str
+    ) -> None:
+        """The control: what pydantic-settings itself reads into ``api_key`` from each line."""
+        env_file = shared_project / ".env.line"
+        env_file.write_text(f"{line}\n", encoding="utf-8")
+        settings_cls = SchemaLoader().load(f"pathsettings_1180:{settings}", shared_project)
+
+        assert settings_cls(_env_file=env_file).model_dump()["api_key"] == read

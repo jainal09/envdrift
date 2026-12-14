@@ -44,9 +44,25 @@ def _with_binary(scanner_cls: type[Any], tmp_path: Path) -> tuple[Any, Path]:
 def _scan(scanner: Any, binary: Path, paths: list[Path], run: Any) -> ScanResult:
     with (
         patch.object(scanner, "_find_binary", return_value=binary),
-        patch("subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=_but_the_pattern_listing(run)),
     ):
         return scanner.scan(paths)
+
+
+def _but_the_pattern_listing(run: Any) -> Any:
+    """``run``'s outcomes for the scanner's own runs, with git-secrets' pattern listing set apart.
+
+    Before each scan git-secrets' backend asks git for the stored patterns (#1199). The listing
+    finds none here, so the outcomes a test gives stay those of the scans themselves.
+    """
+    scans = MagicMock(side_effect=run)
+
+    def answer(args: Any, *rest: Any, **kwargs: Any) -> Any:
+        if list(args[:3]) == ["git", "config", "--get-all"]:
+            return MagicMock(returncode=1, stdout="", stderr="")
+        return scans(args, *rest, **kwargs)
+
+    return answer
 
 
 def _directories(tmp_path: Path, *names: str) -> list[Path]:

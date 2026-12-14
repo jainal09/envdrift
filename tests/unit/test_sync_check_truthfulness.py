@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import MagicMock
@@ -18,10 +19,12 @@ import pytest
 from typer.testing import CliRunner
 
 from envdrift.cli import app
+from envdrift.integrations.dotenvx import DotenvxNotFoundError, DotenvxWrapper
 from envdrift.sync.config import ServiceMapping, SyncConfig
 from envdrift.sync.engine import SyncEngine, SyncMode
-from envdrift.sync.result import ServiceSyncResult, SyncAction, SyncResult
+from envdrift.sync.result import DecryptionTestResult, ServiceSyncResult, SyncAction, SyncResult
 from envdrift.vault.base import SecretNotFoundError, SecretValue
+from tests.helpers import DotenvxStandIn, native_path
 
 runner = CliRunner()
 
@@ -403,7 +406,149 @@ def test_sync_ci_fails_a_decryption_check_that_could_not_run_dotenvx(
     assert vault.asked == ["app-key"]
     assert not binary.exists()
     assert result.exit_code == 1, result.output
-    assert "Decryption: FAILED" in out
+    assert "Decryption: FAILED dotenvx cannot be found, so no key was tried" in out  # #1192
     assert "Decryption Tests: Passed: 0 Failed: 1" in out
     assert "Sync completed with errors" in out
     assert "skipped (no encrypted file)" not in out
+
+
+# --- #1192: a failed decryption check says why ------------------------------------------
+
+
+def test_sync_says_why_dotenvx_did_not_decrypt_the_file(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row read a bare "Decryption: FAILED" whatever stopped the check (#1192).
+
+    dotenvx is a stand-in that fails as the real one does; everything around it runs for
+    real. The cause is on the row, so --ci shows it too, and it names the user's file.
+    """
+    DotenvxStandIn(returncode=1, stderr="[TAG] could not decrypt API_TOKEN").install(monkeypatch)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    env_file = native_path("svc/.env.production")
+    assert result.exit_code == 1, result.output
+    assert "Decryption: FAILED" in out
+    assert f"{env_file}: dotenvx decryption failed: [TAG] could not decrypt API_TOKEN" in out
+    assert "envdrift-check-decryption" not in out
+
+
+def test_sync_withholds_the_start_of_the_key_that_dotenvx_quotes(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dotenvx before 2.x quotes the first characters of a private key it could not use.
+
+    The row shows dotenvx's own error (#1192), so with such a dotenvx on PATH they reached
+    the terminal and the CI log. Any leading part of the key under test is taken out.
+    """
+    quoted = f"[WRONG_PRIVATE_KEY] private key '{_VAULT_KEY[:7]}' does not match the file"
+    DotenvxStandIn(returncode=1, stderr=quoted).install(monkeypatch)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    assert result.exit_code == 1, result.output
+    assert "private key '[key withheld]' does not match the file" in out
+    assert _VAULT_KEY[:6] not in result.output
+
+
+_ENCRYPTED = b'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n'
+
+
+def test_sync_says_that_a_file_that_is_not_utf8_stopped_the_check(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Latin-1 byte in a comment: the right key was never tried, and the row said nothing."""
+    dotenvx = DotenvxStandIn().install(monkeypatch)
+    (project / "svc" / ".env.production").write_bytes(b"# caf\xe9\n" + _ENCRYPTED)
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    env_file = native_path("svc/.env.production")
+    assert result.exit_code == 1, result.output
+    assert f"Decryption: FAILED {env_file} is not UTF-8 text, so no key was tried" in out
+    assert dotenvx.runs == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs a file its owner cannot read: not Windows, not root",
+)
+def test_sync_says_that_a_file_it_cannot_read_stopped_the_check(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotenvx = DotenvxStandIn().install(monkeypatch)
+    env_file = project / "svc" / ".env.production"
+    env_file.write_bytes(_ENCRYPTED)
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+    env_file.chmod(0o000)
+
+    try:
+        result, out = _sync("--ci", "--check-decryption")
+    finally:
+        env_file.chmod(0o600)
+
+    assert result.exit_code == 1, result.output
+    assert "Decryption: FAILED svc/.env.production cannot be read (Permission denied)" in out
+    assert dotenvx.runs == []
+
+
+@pytest.mark.parametrize(
+    ("raised", "keys_value", "reason"),
+    [
+        (
+            DotenvxNotFoundError("dotenvx vanished"),
+            _VAULT_KEY,
+            "dotenvx cannot be found, so no key was tried",
+        ),
+        (
+            RuntimeError(f"read {_VAULT_KEY}"),
+            _VAULT_KEY,
+            "{file}: the check could not run (RuntimeError), so no key was tried",
+        ),
+        (
+            None,
+            f"{_LOCAL_KEY},{_VAULT_KEY}",
+            f"{PRODUCTION} holds more than one key, so there is no one key to try",
+        ),
+    ],
+    ids=["dotenvx-gone-mid-check", "unexpected-error", "two-keys"],
+)
+def test_the_row_says_what_kept_the_check_from_trying_the_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raised: Exception | None,
+    keys_value: str,
+    reason: str,
+) -> None:
+    """Each way the check ends before dotenvx tries the key puts its reason on the row.
+
+    The reason holds no key, whatever the error that stopped the check says.
+    """
+    env_file = tmp_path / ".env.production"
+    env_file.write_bytes(_ENCRYPTED)
+    (tmp_path / ".env.keys").write_text(f"{PRODUCTION}={keys_value}\n", encoding="utf-8")
+    DotenvxStandIn().install(monkeypatch)
+    if raised is not None:
+
+        def stopped(_self: DotenvxWrapper, *_a: object, **_k: object) -> None:
+            raise raised
+
+        monkeypatch.setattr(DotenvxWrapper, "_run_raw", stopped)
+    mapping = ServiceMapping(secret_name="app-key", folder_path=tmp_path, environment="production")
+    engine = SyncEngine(
+        config=SyncConfig(mappings=[mapping]), vault_client=MagicMock(), mode=SyncMode()
+    )
+    row = ServiceSyncResult("app-key", tmp_path, SyncAction.SKIPPED, "")
+
+    assert engine._test_decryption(mapping, None, row) == DecryptionTestResult.FAILED
+    assert row.decryption_error == reason.format(file=env_file)

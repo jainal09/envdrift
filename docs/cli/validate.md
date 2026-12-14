@@ -45,11 +45,27 @@ Type validation mirrors what the real app does at startup:
   (or `"all"`), `port` binds `MYAPP_PORT` under `env_prefix="MYAPP_"`, so the app skips
   `PORT=5`, which sets neither `port` nor an extra. Under `"alias"`, `port` binds `PORT`
   itself.
+- `SettingsConfigDict(dotenv_filtering=...)` decides which undeclared names
+  `DotEnvSettingsSource` passes on to the model, and so which of them `extra="forbid"`
+  rejects. With `"only_existing"` it passes on none. With `"match_prefix"` it passes on
+  only those that start with `env_prefix`, matched in any case unless
+  `case_sensitive=True`: under `env_prefix="MYAPP_"`, `MYAPP_OTHER=1` still fails the file
+  and `UNKNOWN=1` does not. A name the source drops is reported as a warning, as an extra
+  variable is under `extra="ignore"`. Under `"match_prefix"` a prefixed name is passed on
+  even when its value is empty (`MYAPP_OTHER=`), unless `env_ignore_empty=True` drops it.
 - Complex fields (`list`, `dict`, nested models) are JSON-decoded first, exactly
   like the pydantic-settings env source: `TAGS=a,b,c` fails for `TAGS: list[str]`
   while `TAGS=["a","b","c"]` passes. `NoDecode`, `ForceDecode`, and
   `SettingsConfigDict(enable_decoding=False)` are respected so custom `mode="before"`
   validators receive raw strings when decoding is disabled.
+- A JSON value nested too deeply for Python's `json.loads` stops the app with a
+  `RecursionError`, so it fails its field, and the message does not print the value. The
+  depth differs by Python version (3.11 stops near 1000 levels, later versions parse far
+  deeper), and `validate` judges with the Python it runs on. A value the app loads passes at
+  any depth. The one exception is a schema with validators of its own and an encrypted value
+  in the same file: `validate` then copies the model's input, and when that copy or a decode
+  inside the model checks raises `RecursionError`, the file fails with a `Model validation`
+  error that says so. The run goes on to the next file either way.
 - `SettingsConfigDict(env_nested_delimiter="__")` (and `env_nested_max_split`) explodes
   nested variables (`DATABASE__URL`, `DATABASE__POOL_SIZE`) into complex fields, satisfying
   required nested models without flagging the exploded names as extra variables and
@@ -143,12 +159,12 @@ Type validation mirrors what the real app does at startup:
   source's values beside the file's, and one that runs the sources it is passed a second
   time may have built the model from others. When such a class has checks to run,
   validation fails and says its validators could not judge the file. One that runs them
-  once and then builds the model from fresh sources is not caught yet, so its checks can
-  follow the shell ([#1146](https://github.com/jainal09/envdrift/issues/1146)). A field
+  once and then builds the model from fresh sources is not caught, so its checks can
+  follow the shell (see [Known limits](#known-limits)). A field
   whose type is itself a settings class (a `BaseSettings` subclass, not a `BaseModel`) is
   built by that class's own `__init__`, which reads the process environment and its own
-  `env_file` too, so the checks on it can follow the shell
-  ([#1145](https://github.com/jainal09/envdrift/issues/1145)). Declare nested models as
+  `env_file` too, so the checks on it can follow the shell,
+  as they do in the app (see [Known limits](#known-limits)). Declare nested models as
   `BaseModel`s to have them judged on the file alone.
 - An encrypted value (`encrypted:...` or `ENC[...]`, also inside the backticks dotenvx keeps
   around a backtick-quoted value's ciphertext, a comment glued after them or not) is not
@@ -211,7 +227,7 @@ Type validation mirrors what the real app does at startup:
   3.11, which has no `sys.monitoring`, those `type(...)` and `typing.Optional` checks are
   undetected, as are calls that reach `type` indirectly, such as `map(type, ...)`,
   `map(functools.partial(type), ...)` and `type.__call__(type, API_KEY)`,
-  on all Python versions — both tracked in [#1138](https://github.com/jainal09/envdrift/issues/1138); if
+  on all Python versions (see [Known limits](#known-limits)); if
   all six `sys.monitoring` tool IDs are already occupied on Python 3.12+, `validate` fails
   closed). Calling `type()` on plaintext fields or unrelated classes continues to work normally.
   Fields that read one name, such as a field named `payload` and another field whose alias is
@@ -276,7 +292,7 @@ Type validation mirrors what the real app does at startup:
   container read whole above is known to take null there, which a `NamedTuple`, a
   `TypedDict`, a `Counter`, or a model at a key it keeps as an extra or reads through an
   `AliasPath` does not say. There `validate` fails such a file even where the app loads
-  the null ([#1193](https://github.com/jainal09/envdrift/issues/1193)). With no kind in
+  the null (see [Known limits](#known-limits)). With no kind in
   common, the spot holds no value, and under a container read whole its key is left out.
   Where no JSON value suits every path, the layout is one the decrypted JSON can be, and
   the paths it leaves out miss, so their factories run, as they do in the app with that
@@ -312,7 +328,7 @@ Type validation mirrors what the real app does at startup:
   mapping laid out for a longer path. Each layout suits one member at every key or item
   it lays out, as the plaintext must: `tuple[str, list[str]] | tuple[list[str], str]` read
   whole takes no `str` at both items. Another member's refusal of an item still fails a
-  layout, though ([#1194](https://github.com/jainal09/envdrift/issues/1194)). When no shape loads, the file fails with the likeliest
+  layout, though (see [Known limits](#known-limits)). When no shape loads, the file fails with the likeliest
   layout's errors, and such an error says no shape `validate` tried serves every field that
   reads the value. Past 64 shapes, none of which loads, or a path of a field with a
   `default_factory` that reads an index past 1000 from either end of a value the app
@@ -332,8 +348,8 @@ Type validation mirrors what the real app does at startup:
   decrypted text, so every `AliasPath` into the variable misses and its factory runs, in
   `validate` too. Past the kinds of JSON above, when two fields read one encrypted value
   with types no one value satisfies (an `int` and a `list[str]` without factories, or a
-  `Literal["a"]` and a `Literal["b"]`), `validate` does not yet catch it
-  ([#1188](https://github.com/jainal09/envdrift/issues/1188)).
+  `Literal["a"]` and a `Literal["b"]`), `validate` does not catch it
+  (see [Known limits](#known-limits)).
 - If building the model raises an unexpected non-validation exception (from a validator,
   `model_post_init` or a `default_factory`), and no stand-in was in place (one made for a
   name whose value is another field's plaintext never reaches the model), validation stays
@@ -465,7 +481,13 @@ envdrift validate .env.production -s config.settings:ProductionSettings --no-che
 When enabled, unencrypted sensitive fields are reported as **warnings** (not errors). Use `envdrift encrypt --check` for strict encryption enforcement.
 Sensitive fields are matched by every validation alias when present, so aliased
 fields (including all `AliasChoices` candidates) are not also reported as unmarked
-sensitive.
+sensitive. Under `env_nested_delimiter`, a plaintext nested variable counts for its
+sensitive field too: each `DB__…` variable of a model field `db`, and `CONFIG__VALUE` for a
+field read by `AliasPath("CONFIG", "value")` (`CONFIG__AUTH` and `CONFIG__AUTH__VALUE` for
+`AliasPath("CONFIG", "auth", "value")`). Another variable of that container, such as
+`CONFIG__REGION`, does not count for it. A sensitive field of a complex type (a `dict` or a
+nested model) read by a path is the exception: every variable under the path's first name
+still counts for it.
 
 ### `--fix`
 
@@ -490,6 +512,28 @@ DATABASE_URL=
 ```
 
 A missing optional variable is written commented out, with its default (`# WORKERS=4`).
+The default is written as text the app reads back as that default once the line is
+uncommented: JSON for a `list`, `dict`, `tuple`, `set` or nested model
+(`# TAGS=["a", "b"]`, not Python's `['a', 'b']`, which is not JSON and stops the app), and
+the value of an `Enum` member (`# COLOR=red`). A text python-dotenv reads otherwise when it
+is bare (one with a space before a `#`, with spaces at either end, in quotes, or on several
+lines) is written in the quotes it reads it back from: `# LABEL='changeme #1'`, not
+`# LABEL=changeme #1`, which loads as `changeme`. `validate` reads each text the way it reads
+a value of the file, and shows a default only when one reads back as it. A `SecretStr`
+default is printed by pydantic only as its mask, which is no such text. Nor has a default
+of a type `validate` does not check (`Any`) one, a complex default under
+`enable_decoding=False`, a text python-dotenv expands (`${NAME}`), or a default the field
+keeps unvalidated in another type than its own (`Field("5", validate_default=False)` on an
+`int`). The model's own configuration has to read the text back as the default too: under
+`val_json_bytes="hex"` the app reads `ab` as one byte, not as `b"ab"`, so that default is not
+shown. Nor is a default the model keeps unvalidated when it has a validator of its own, which
+can change the text it reads. The line is then written with no value, under a comment:
+
+```text
+# default: not shown (validate found no .env text the app reads back as it)
+# PASSWORD=
+```
+
 The template does not call a `default_factory` to show the default it makes: the line is
 `# TAGS=`, under a `# default: from default_factory` comment. Validation itself still
 calls the factory of a field the file leaves unset, in the model it builds, as the app's
@@ -643,6 +687,9 @@ A default that a `default_factory` makes is shown as `(default: from default_fac
 `-v` does not call the factory to show it. Validation itself still calls the factory of a
 field the file leaves unset, in the model it builds, as the app's startup does.
 
+`-v` prints a default as Python prints it (`['a', 'b']` for a list), which is not always
+the text a `.env` line takes. The `--fix` template writes the line to paste.
+
 ## Schema Requirements
 
 Your Pydantic Settings class should be importable. If you have module-level code that instantiates settings, check for `ENVDRIFT_SCHEMA_EXTRACTION`:
@@ -686,6 +733,44 @@ else:
 > `api_key`), they collapse to one field: the **last occurrence wins** (matching
 > Pydantic) and a warning reports which value was kept and which was ignored, so
 > the collision is never silent.
+
+## Known limits
+
+`validate` judges an encrypted value without its plaintext. For most schemas that is enough:
+it checks every plaintext value, and tells you when a check of the model could not run. For
+the schema shapes below it cannot follow what the app does with the decrypted file. They are
+rare, and they are limits of the check, not planned fixes. If your schema has one, run
+`validate` on the decrypted file as well, for example in the step that already decrypts it.
+
+Shapes where `validate` can **fail a file the app loads**:
+
+- Two fields read one key, one by its name and another by an alias, and the value there is
+  encrypted or one of them reads it with a type the other cannot hold.
+- An encrypted value sits behind a later `AliasChoices` entry or an `AliasPath`: in a member of
+  a union of models, in a nested model with `loc_by_alias=False`, or where an earlier choice
+  already gave the field its value.
+- A union of fixed-length tuples reads an encrypted JSON list whole, and one member refuses an
+  item another member takes.
+- A null inside an encrypted JSON value that two fields share under a `NamedTuple`, a
+  `TypedDict`, an `extra="allow"` model or an `AliasPath` reader.
+
+Shapes where `validate` can **pass a file the app rejects**:
+
+- Two fields read one encrypted value with types no single value satisfies.
+- An encrypted first `AliasChoices` entry that decrypts to `null`, so the app falls back to
+  the field's next choice, or a later `AliasPath` field's encrypted variable that writes over
+  an earlier field's key.
+- A JSON key and an encrypted nested variable that name the same mapping key in different
+  case (`DB={"HOST": ...}` beside an encrypted `DB__HOST`).
+
+Shapes where the verdict can **follow the shell** `validate` runs in:
+
+- A nested field typed as a `BaseSettings` subclass. That class reads the process environment
+  in the app too. Declare nested models as `BaseModel`s.
+- A settings class whose constructor calls pydantic-settings' private build API itself and
+  then builds from fresh sources.
+- A validator that tests `type(value) is str` on an encrypted value, on Python 3.11 or through
+  a C iterator such as `map(type, ...)`. Use `isinstance`.
 
 ## See Also
 

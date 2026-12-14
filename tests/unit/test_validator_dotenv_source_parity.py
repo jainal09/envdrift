@@ -7,7 +7,6 @@ write one input key were written in the wrong order.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -169,6 +168,152 @@ def test_a_field_name_under_an_env_prefix_is_no_extra(
     assert _app_loads(settings_cls, tmp_path, text) is expected_valid
     result = _validate(settings_cls, text)
     assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+
+
+class _OnlyExistingForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="forbid", dotenv_filtering="only_existing")
+    port: int = 1
+
+
+class _MatchPrefixForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+class _CaseSensitiveMatchPrefixForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", case_sensitive=True, extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "extra", "dropped"),
+    [
+        # only_existing: the source passes on the fields' own values and no other name.
+        (_OnlyExistingForbidSettings, "UNKNOWN=1\nPORT=5\n", set(), ["UNKNOWN"]),
+        (_OnlyExistingForbidSettings, "ZED=1\nALPHA=1\n", set(), ["ALPHA", "ZED"]),
+        # match_prefix: it passes on a name that starts with the env_prefix, and drops the rest.
+        (_MatchPrefixForbidSettings, "UNKNOWN=1\nAPP_PORT=5\n", set(), ["UNKNOWN"]),
+        (_MatchPrefixForbidSettings, "APP_OTHER=1\nAPP_PORT=5\n", {"APP_OTHER"}, []),
+        (_MatchPrefixForbidSettings, "app_other=1\nUNKNOWN=1\n", {"app_other"}, ["UNKNOWN"]),
+        # The prefix is matched in the model's case policy.
+        (_CaseSensitiveMatchPrefixForbidSettings, "app_other=1\n", set(), ["app_other"]),
+        (_CaseSensitiveMatchPrefixForbidSettings, "APP_OTHER=1\n", {"APP_OTHER"}, []),
+        # Without the option, the source passes every name on.
+        (_PrefixedForbidSettings, "UNKNOWN=1\nAPP_PORT=5\n", {"UNKNOWN"}, []),
+    ],
+)
+def test_a_name_dotenv_filtering_drops_is_no_extra(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    extra: set[str],
+    dropped: list[str],
+) -> None:
+    """``dotenv_filtering`` says which undeclared names the dotenv source passes on (#1166).
+
+    validate did not read it, counted every undeclared name as an extra, and under
+    ``extra="forbid"`` failed a file the app loads. A name the source drops is a warning, as
+    one the model ignores is under ``extra="ignore"``; one it passes on still fails the file.
+    """
+    _without_env(monkeypatch, "PORT", "APP_PORT", "APP_OTHER", "UNKNOWN", "ALPHA", "ZED")
+    expected_valid = not extra
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+    assert result.warnings == [f"Extra variable '{name}' not in schema" for name in dropped]
+
+
+class _AliasUnderAllSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", env_prefix_target="all", extra="ignore")
+    api_key: str = Field(alias="token")
+
+
+class _AliasUnderAllOnlyExistingSettings(_AliasUnderAllSettings):
+    model_config = SettingsConfigDict(dotenv_filtering="only_existing")
+
+
+class _AliasUnderAllMatchPrefixSettings(_AliasUnderAllSettings):
+    model_config = SettingsConfigDict(dotenv_filtering="match_prefix")
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "expected_valid"),
+    [
+        # Without the option the source passes ``token`` on as an extra, and the alias reads it.
+        (_AliasUnderAllSettings, "token=x\n", True),
+        # Either filter drops the unprefixed name, so the required field is missing.
+        (_AliasUnderAllOnlyExistingSettings, "token=x\n", False),
+        (_AliasUnderAllMatchPrefixSettings, "token=x\n", False),
+        # The field's own prefixed name is read under both.
+        (_AliasUnderAllOnlyExistingSettings, "APP_token=x\n", True),
+        (_AliasUnderAllMatchPrefixSettings, "APP_token=x\n", True),
+    ],
+)
+def test_a_name_dotenv_filtering_drops_gives_no_field_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    expected_valid: bool,
+) -> None:
+    """A name the source drops is not passed on as an extra an alias then reads (#1166).
+
+    Without ``dotenv_filtering`` the source passes an undeclared ``token`` on, and the
+    field's alias reads it. validate kept counting that under either filter, and passed a
+    file the app stops on for its missing field.
+    """
+    _without_env(monkeypatch, "token", "APP_token", "TOKEN", "APP_TOKEN")
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert result.valid is expected_valid, (result.missing_required, result.type_errors)
+
+
+class _MatchPrefixIgnoreEmptyForbidSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_", env_ignore_empty=True, extra="forbid", dotenv_filtering="match_prefix"
+    )
+    port: int = 1
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "text", "extra"),
+    [
+        (_MatchPrefixForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", {"APP_OTHER"}),
+        # Without the prefix the name is dropped, empty or not.
+        (_MatchPrefixForbidSettings, "UNKNOWN=\nAPP_PORT=5\n", set()),
+        # env_ignore_empty drops an empty value before the source filters the names.
+        (_MatchPrefixIgnoreEmptyForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", set()),
+        # Without the option, the source skips an empty value.
+        (_PrefixedForbidSettings, "APP_OTHER=\nAPP_PORT=5\n", set()),
+    ],
+)
+def test_match_prefix_passes_on_a_prefixed_name_with_an_empty_value(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    text: str,
+    extra: set[str],
+) -> None:
+    """Under ``dotenv_filtering="match_prefix"`` an empty prefixed name is an extra too.
+
+    The dotenv source otherwise skips an undeclared name with an empty value, and validate
+    skipped it under ``match_prefix`` as well: ``APP_OTHER=`` passed a file that
+    ``extra="forbid"`` stops the app on.
+    """
+    _without_env(monkeypatch, "PORT", "APP_PORT", "APP_OTHER", "UNKNOWN")
+    expected_valid = not extra
+
+    assert _app_loads(settings_cls, tmp_path, text) is expected_valid
+    result = _validate(settings_cls, text)
+    assert (result.valid, result.extra_vars) == (expected_valid, extra), result.type_errors
+    assert result.warnings == []
 
 
 class _Opts(BaseModel):
@@ -2285,44 +2430,25 @@ class _NullableChoiceSettings(BaseSettings):
     )
 
 
-class _DeepListSettings(BaseSettings):
-    deep: list[Any] = Field(default_factory=list)
-
-
-_DEEP_JSON = "[" * 5000 + "]" * 5000
-
-
-def _json_parses(text: str) -> bool:
-    """Whether this Python's ``json.loads`` parses ``text``, as the app must to start on it.
-
-    Python 3.11's decoder raises ``RecursionError`` at a depth 3.14's parses.
-    """
-    try:
-        json.loads(text)
-    except RecursionError:
-        return False
-    return True
-
-
 # Shapes validate still judges unlike the app, each filed: the case, and why.
 _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
     "union-member-path": (
         _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
-        "a union member's AliasPath is not judged (see #1182)",
+        "a union member's AliasPath is not judged (a known limit)",
     ),
     "loc-by-name": (
         _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
-        "loc_by_alias=False puts a missing field at its name (see #1183)",
+        "loc_by_alias=False puts a missing field at its name (a known limit)",
     ),
     "reader-cannot-raise": (
         _AppCase(_LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True),
-        "a reader whose type cannot raise an error judges it (see #1184)",
+        "a reader whose type cannot raise an error judges it (a known limit)",
     ),
     "path-writer-over-an-earlier-value": (
         _AppCase(
             _PathWriterSettings, ['APP_DB={{"a": "1"}}', "DB={secret}"], '{"token": "t"}', False
         ),
-        "an encrypted AliasPath variable written over an earlier field's key (see #1195)",
+        "an encrypted AliasPath variable written over an earlier field's key (a known limit)",
     ),
     "resolved-path-choice": (
         _AppCase(
@@ -2331,7 +2457,7 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
             "y",
             True,
         ),
-        "a later choice still reads when an earlier AliasPath resolves (see #1196)",
+        "a later choice still reads when an earlier AliasPath resolves (a known limit)",
     ),
     "first-choice-may-be-null": (
         _AppCase(
@@ -2340,11 +2466,7 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
             "null",
             False,
         ),
-        "an encrypted first choice that can decrypt to null (see #1197)",
-    ),
-    "deeply-nested-json": (
-        _AppCase(_DeepListSettings, ["DEEP=" + _DEEP_JSON], "", _json_parses(_DEEP_JSON)),
-        "a deeply nested JSON value raises RecursionError in validate (see #1201)",
+        "an encrypted first choice that can decrypt to null (a known limit)",
     ),
 }
 
@@ -2359,7 +2481,7 @@ def test_the_app_s_verdict_on_each_filed_alias_shape(
 ) -> None:
     """The app's own verdict on each filed shape, unmarked: a change in it fails here, not as
     the expected failure of the validate test below (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
 
     assert _app_loads(case.settings_cls, tmp_path, _gap_lines(case, case.plain)) is case.app_loads
 
@@ -2375,7 +2497,7 @@ def test_validate_judges_each_filed_alias_shape_as_the_app_does(
     monkeypatch: pytest.MonkeyPatch, case: _AppCase
 ) -> None:
     """validate's verdict on each filed shape, which should be the app's (#1171 review)."""
-    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD", "DEEP")
+    _without_env(monkeypatch, "DB", "APP_DB", "LEGACY_DB", "PAYLOAD")
 
     result = _validate(case.settings_cls, _gap_lines(case, _dotenvx_ciphertext(8)))
 
@@ -2400,10 +2522,6 @@ def test_the_app_reads_a_nested_variable_as_a_sensitive_path_field(
     assert _SensitivePathSettings(_env_file=env_file).api_key == "s3cr3t-one"
 
 
-_NOT_SENSITIVE_1180 = "a sensitive AliasPath field's nested variable is not sensitive (see #1180)"
-
-
-@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
 def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2416,7 +2534,6 @@ def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
     assert "api_key" in result.unencrypted_secrets
 
 
-@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
 def test_diff_masks_a_sensitive_path_field_s_nested_variable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2930,6 +3047,174 @@ def test_a_value_nested_too_deeply_to_parse_fails_its_field(
     assert result.valid is False
     assert "Expected valid JSON in PAYLOAD" in message, message
     assert "[[" not in message, message
+
+
+class _DeepListSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+
+
+class _DeepBesideSecretSettings(BaseSettings):
+    deep: list[Any] = Field(default_factory=list)
+    token: str = "none"
+
+    @model_validator(mode="after")
+    def _one_item_at_most(self) -> _DeepBesideSecretSettings:
+        if len(self.deep) > 1:
+            raise ValueError("deep takes one item at most")
+        return self
+
+
+class _DeepNestedSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    deep: dict[str, Any] = Field(default_factory=dict)
+
+
+def _nested_list(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize(
+    ("depth", "loads"),
+    [
+        # copy.deepcopy raised from about 500 levels, far below what any json.loads parses.
+        (600, True),
+        # Python 3.11's json.loads raises RecursionError here, and 3.14's parses.
+        (5000, None),
+        (200000, False),
+    ],
+)
+def test_a_deeply_nested_json_value_gets_the_app_s_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, depth: int, loads: bool | None
+) -> None:
+    """validate raised ``RecursionError`` on it, and checked no later file (#1201).
+
+    It copied the model's input, which no check reads unless a value is encrypted, and the
+    copy raised on a value the app loads. A value this Python's ``json.loads`` cannot parse
+    stops the app with the same error: validate fails its field, naming no value.
+    """
+    _without_env(monkeypatch, "DEEP")
+    text = f"DEEP={_nested_list(depth)}\n"
+    app_loads = _app_loads(_DeepListSettings, tmp_path, text)
+    assert loads in (None, app_loads)
+
+    result = _validate(_DeepListSettings, text)
+
+    assert result.valid is app_loads, sorted(result.type_errors)
+    assert sorted(result.type_errors) == ([] if app_loads else ["deep"])
+    assert "[[" not in " ".join(result.type_errors.values())
+
+
+class _NamedLikeAScalar(BaseModel):
+    """A model the field's own message is kept for: only its name is a scalar's."""
+
+    items: list[Any] = Field(default_factory=list)
+
+
+_NamedLikeAScalar.__name__ = "int"
+
+
+class _ScalarNamedModelSettings(BaseSettings):
+    deep: _NamedLikeAScalar = Field(default_factory=_NamedLikeAScalar)
+
+
+def test_a_model_named_like_a_scalar_keeps_the_message_that_names_no_value(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The friendly scalar message went by the type's name, and quotes the value (#1201).
+
+    A model class named ``int`` got ``Expected integer, got '[[[[...'`` for a value nested
+    too deeply to parse, in place of the message that names no value. The scalar messages
+    are for the built-in types themselves.
+    """
+    _without_env(monkeypatch, "DEEP")
+    text = f"DEEP={_nested_list(200000)}\n"
+    assert _app_loads(_ScalarNamedModelSettings, tmp_path, text) is False
+
+    result = _validate(_ScalarNamedModelSettings, text)
+
+    message = " ".join(result.type_errors["deep"].split())
+    assert result.valid is False
+    assert "nested too deeply to parse" in message, message[:200]
+    assert "[[" not in message, message[:200]
+
+
+@pytest.mark.parametrize(
+    ("settings_cls", "lines", "app_loads"),
+    [
+        # A model with a check of its own gets a stand-in for the encrypted TOKEN, and
+        # validate copies its input to run that check again with the value None. The app
+        # loads the file: validate cannot make the copy, so it cannot say so.
+        (_DeepBesideSecretSettings, f"DEEP={_nested_list(600)}\nTOKEN={{secret}}\n", True),
+        # The nested variable leaves the value's JSON to the model pass to decode.
+        (
+            _DeepNestedSettings,
+            "DEEP=" + '{{"a":' * 200000 + "1" + "}}" * 200000 + "\nDEEP__B=1\n",
+            False,
+        ),
+    ],
+    ids=["copied-beside-a-stand-in", "decoded-in-the-model-pass"],
+)
+def test_a_deep_value_the_model_pass_cannot_handle_fails_the_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings_cls: type[BaseSettings],
+    lines: str,
+    app_loads: bool,
+) -> None:
+    """A ``RecursionError`` in the model pass fails the file, unjudged, and names no value (#1201).
+
+    validate cannot copy or decode the value there, so the model's validators do not run:
+    that is no PASS, even for a file the app loads, and it must not end the run for the
+    files after this one.
+    """
+    _without_env(monkeypatch, "DEEP", "TOKEN")
+    assert _app_loads(settings_cls, tmp_path, lines.format(secret="t")) is app_loads
+
+    result = _validate(settings_cls, lines.format(secret=_dotenvx_ciphertext(8)))
+
+    message = " ".join(result.type_errors[MODEL_ERROR_KEY].split())
+    assert result.valid is False
+    assert "RecursionError" in message, message
+    assert "could not judge this file" in message, message
+    assert "[[" not in message and '{"a"' not in message, message
+
+
+_DEEP_SCHEMA = """\
+from typing import Any
+
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    deep: list[Any] = []
+"""
+
+
+def test_a_deep_value_in_one_file_does_not_end_the_run_for_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The command ended on the ``RecursionError``, with no result for any file (#1201)."""
+    from typer.testing import CliRunner
+
+    from envdrift.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "200")
+    _without_env(monkeypatch, "DEEP")
+    (tmp_path / "deep_1201.py").write_text(_DEEP_SCHEMA, encoding="utf-8")
+    (tmp_path / "deep.env").write_text(f"DEEP={_nested_list(200000)}\n", encoding="utf-8")
+    (tmp_path / "flat.env").write_text("DEEP=[1]\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["validate", "deep.env", "flat.env", "--schema", "deep_1201:Settings", "--ci"]
+    )
+
+    output = " ".join(result.output.split())
+    assert result.exit_code == 1, output[:2000]
+    assert "deep: Expected valid JSON for complex type" in output, output[:2000]
+    assert "nested too deeply to parse" in output, output[:2000]
+    assert (output.count("Validation FAILED"), output.count("Validation PASSED")) == (1, 1)
+    assert "[[" not in output
 
 
 class _RawFallbackSettings(BaseSettings):

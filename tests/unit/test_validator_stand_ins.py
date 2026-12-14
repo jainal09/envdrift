@@ -456,7 +456,7 @@ _PY311_TYPE_GAP = pytest.mark.xfail(
     sys.version_info < (3, 12),
     strict=False,
     raises=AssertionError,
-    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (see #1138)",
+    reason="Python 3.11 lacks sys.monitoring for exact type() / typing.Union checks (a known limit)",
 )
 
 
@@ -642,7 +642,7 @@ class TestStandInTypeChecks:
         ids=["map-type", "map-partial-type", "type-dunder-call"],
     )
     def test_indirect_type_call_probe_fails_closed(self, tmp_path, monkeypatch, probe):
-        """Calls that reach ``type`` indirectly are not seen by the guard (tracked in #1138).
+        """Calls that reach ``type`` indirectly are not seen by the guard (a known limit).
 
         ``map`` calls ``type`` from C, and ``type.__call__(type, value)`` passes ``type`` as
         the first argument, so ``sys.monitoring`` never sees the stand-in. Only that known
@@ -675,7 +675,9 @@ class TestStandInTypeChecks:
         result = _validate(env_file, Settings)
 
         if result.valid:
-            pytest.xfail("an indirect call reaches type without a CALL event on the value (#1138)")
+            pytest.xfail(
+                "an indirect call reaches type without a CALL event on the value (a known limit)"
+            )
         assert "read the encrypted API_KEY" in result.type_errors[MODEL_ERROR_KEY]
 
     def test_guard_cleans_up_state_when_monitoring_setup_raises(self, monkeypatch):
