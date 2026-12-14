@@ -580,7 +580,9 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
     ``Color.RED`` for an Enum member, which stopped the app once the line was uncommented,
     and a ``SecretStr`` as its mask, which the app took as the secret (#1165). The text is
     read as validate reads a value of the file (``coerce_env_value``) and compared with the
-    default as the model holds it, since ``BaseSettings`` validates a default. A type of
+    default as the model holds it: validated, as ``BaseSettings`` does, or as it is written
+    where the field turns that off (``count: int = Field("5", validate_default=False)`` is
+    the text, and ``count=5`` would load as the integer). A type of
     the app's own can raise anything there: its default is not shown. The text is written
     as python-dotenv reads it back (``_dotenv_spelling``).
     """
@@ -591,7 +593,7 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
         enable_decoding=schema.enable_decoding, parse_none_str=schema.env_parse_none_str
     )
     try:
-        held = adapter.validate_python(fm.default)
+        held = adapter.validate_python(fm.default) if fm.default_validated else fm.default
         for text in _default_spellings(adapter, fm.default, held):
             read = coerce_env_value(fm.field_type, text, fm.type_metadata, options)
             if read.status == "ok" and read.value == held:

@@ -516,8 +516,9 @@ lines) is written in the quotes it reads it back from: `# LABEL='changeme #1'`, 
 a value of the file, and shows a default only when one reads back as it. A `SecretStr`
 default is printed by pydantic only as its mask, which is no such text. Nor has a default
 of a type `validate` does not check (`Any`) one, a complex default under
-`enable_decoding=False`, or a text python-dotenv expands (`${NAME}`). The line is then
-written with no value, under a comment:
+`enable_decoding=False`, a text python-dotenv expands (`${NAME}`), or a default the field
+keeps unvalidated in another type than its own (`Field("5", validate_default=False)` on an
+`int`). The line is then written with no value, under a comment:
 
 ```text
 # default: not shown (validate found no .env text the app reads back as it)

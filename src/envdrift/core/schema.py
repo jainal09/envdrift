@@ -293,6 +293,9 @@ class FieldMetadata:
     # and the ``--fix`` template showed as the default (#1099). Last, so the fields
     # before it keep their positions.
     default_factory: Callable[..., Any] | None = None
+    # Whether the model validates the default: ``validate_default``, which ``BaseSettings``
+    # turns on and a field can turn off. If not, the app holds the default as it is written.
+    default_validated: bool = True
 
     @property
     def is_optional(self) -> bool:
@@ -353,10 +356,15 @@ def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_defaul
         return True
     if field_info.is_required():
         return False
+    return _validates_default(field_info, validate_default) and (
+        type(field_info.default) is not annotation
+    )
+
+
+def _validates_default(field_info: FieldInfo, validate_default: bool) -> bool:
+    """Whether the model validates the field's default: the field's own setting, else the model's."""
     validates = field_info.validate_default
-    if validates is None:
-        validates = validate_default
-    return validates and type(field_info.default) is not annotation
+    return validate_default if validates is None else validates
 
 
 def _extract_field_metadata(
@@ -389,6 +397,7 @@ def _extract_field_metadata(
             field_type=annotation or type(None),
             annotation=_annotation_display_name(annotation),
             default_factory=default_factory,
+            default_validated=_validates_default(field_info, binding_cfg.validate_default),
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,

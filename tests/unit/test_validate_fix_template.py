@@ -492,6 +492,7 @@ class _UnshownDefaults(BaseSettings):
 
     password: SecretStr = SecretStr("dev-password")
     port: int = Field(default="eighty", validate_default=False)  # pyrefly: ignore[bad-assignment]
+    count: int = Field(default="5", validate_default=False)  # pyrefly: ignore[bad-assignment]
     anything: Any = "abc"
     hosts: list[str] = ["a"]
 
@@ -503,6 +504,9 @@ class _UnshownDefaults(BaseSettings):
         ("password", "**********", True),
         # A default its own type rejects: the app holds it unvalidated.
         ("port", "eighty", False),
+        # A default its type would coerce, held unvalidated too: ``count=5`` loads as the
+        # integer, where the app held the text.
+        ("count", "5", True),
         # With decoding off the app gives the list field the text, which is no list.
         ("hosts", "['a']", False),
     ],
