@@ -436,6 +436,15 @@ class KingfisherScanner(ScannerBackend):
         # scanners do, and a path with no history to read is an error (#1047).
         targets, unscanned = _scan_targets(paths, include_git_history=include_git_history)
 
+        def stopped(error: str) -> ScanResult:
+            """The result of a scan that ends early: what it found, and every error it has."""
+            return ScanResult(
+                scanner_name=self.name,
+                findings=all_findings,
+                error=_and(error, unscanned),
+                duration_ms=int((time.time() - start_time) * 1000),
+            )
+
         for path in targets:
             if not path.exists():
                 continue
@@ -448,12 +457,7 @@ class KingfisherScanner(ScannerBackend):
                 ) as report_file:
                     report_path = Path(report_file.name)
             except OSError as e:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    error=_and(f"Failed to create temp file: {e}", unscanned),
-                    duration_ms=int((time.time() - start_time) * 1000),
-                )
+                return stopped(f"Failed to create temp file: {e}")
 
             try:
                 # Build command with maximum detection options
@@ -560,23 +564,12 @@ class KingfisherScanner(ScannerBackend):
                     error_msg = (
                         result.stderr.strip() if result.stderr else f"Exit code {result.returncode}"
                     )
-                    return ScanResult(
-                        scanner_name=self.name,
-                        findings=all_findings,
-                        error=_and(f"Kingfisher error: {error_msg}", unscanned),
-                        duration_ms=int((time.time() - start_time) * 1000),
-                    )
+                    return stopped(f"Kingfisher error: {error_msg}")
 
                 findings_list = _load_findings(report_path)
                 if findings_list is None:
-                    return ScanResult(
-                        scanner_name=self.name,
-                        findings=all_findings,
-                        error=_and(
-                            f"Kingfisher wrote a report for {path} that envdrift cannot parse",
-                            unscanned,
-                        ),
-                        duration_ms=int((time.time() - start_time) * 1000),
+                    return stopped(
+                        f"Kingfisher wrote a report for {path} that envdrift cannot parse"
                     )
                 # Count unique files with findings
                 files_with_findings = {
@@ -595,24 +588,10 @@ class KingfisherScanner(ScannerBackend):
                     )
 
             except subprocess.TimeoutExpired:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    error=_and(f"Scan timed out for {path}", unscanned),
-                    duration_ms=int((time.time() - start_time) * 1000),
-                )
+                return stopped(f"Scan timed out for {path}")
             except Exception as e:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    # A report envdrift cannot parse is named as such, not as an exception.
-                    error=_and(
-                        str(e)
-                        if isinstance(e, UnparsableReportError)
-                        else f"{type(e).__name__}: {e}",
-                        unscanned,
-                    ),
-                    duration_ms=int((time.time() - start_time) * 1000),
+                return stopped(
+                    str(e) if isinstance(e, UnparsableReportError) else f"{type(e).__name__}: {e}"
                 )
             finally:
                 # Clean up temp report file
