@@ -7,6 +7,7 @@ Every test drives real git in a temporary repository.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -336,6 +337,50 @@ def test_a_plain_key_is_found_where_dotenvx_does_not_leave_it_plain(repo: Path) 
     assert plaintext_files_in_commits([head]) == [
         f"commit {head[:12]} holds plaintext values in the partially encrypted env file .env.staging"
     ]
+
+
+def test_the_commits_are_read_by_one_diff_tree_and_one_cat_file(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A git process for each commit, and each file, made a long first push take seconds.
+
+    Minutes on Windows, where starting a process is slow. git's own trace names what ran.
+    """
+    commits = [
+        _commit({f"svc{n}/.env.production": _PLAIN if n in (3, 7) else _ENCRYPTED})
+        for n in range(10)
+    ]
+    trace = repo / ".git" / "trace2.json"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    found = plaintext_files_in_commits(reversed(commits))
+
+    assert found == [
+        f"commit {commits[n][:12]} holds the plaintext env file svc{n}/.env.production"
+        for n in (7, 3)
+    ]
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [e["argv"][1] for e in events if e["event"] == "start"] == ["diff-tree", "cat-file"]
+
+
+def test_a_commit_or_a_file_git_cannot_read_refuses_the_push(repo: Path) -> None:
+    """``diff-tree --stdin`` passes over a commit it does not have, and ``cat-file --batch``
+    answers ``missing`` for a blob, both with exit 0: neither is taken for nothing to check."""
+    head = _commit({".env.production": _PLAIN})
+    blob = _git("rev-parse", f"{head}:.env.production")
+
+    with pytest.raises(PushRangeError, match="did not list"):
+        plaintext_files_in_commits([head, "f" * 40])
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    with pytest.raises(PushRangeError, match=blob):
+        plaintext_files_in_commits([head])
+
+
+def test_no_commit_runs_no_git(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A push that only deletes refs sends no commit."""
+    monkeypatch.setenv("PATH", "")
+
+    assert plaintext_files_in_commits([]) == []
 
 
 def test_a_mapped_env_file_with_its_own_name_is_found(repo: Path) -> None:

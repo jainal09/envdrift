@@ -758,9 +758,15 @@ def _git_out(args: list[str]) -> str:
     return result.stdout
 
 
-def _git_bytes(args: list[str]) -> bytes:
-    """``_git_out`` in bytes: the content of a file is in any encoding, or in none."""
-    result = subprocess.run(["git", *args], capture_output=True, check=False)  # nosec B603 B607
+def _git_bytes(args: list[str], lines: list[str]) -> bytes:
+    """``_git_out`` in bytes, for a git that reads ``lines``, object names, on its standard input.
+
+    The content of a file is in any encoding, or in none.
+    """
+    given = "".join(f"{line}\n" for line in lines).encode()
+    result = subprocess.run(  # nosec B603 B607
+        ["git", *args], input=given, capture_output=True, check=False
+    )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise PushRangeError(f"git {' '.join(args)} failed: {detail}")
@@ -930,6 +936,73 @@ def _plaintext_in(rules: _PushRules, path: str, content: str) -> str | None:
     return None
 
 
+def _changed_files(commits: list[str]) -> list[tuple[str, str, str]]:
+    """Each file the ``commits`` add or change, in git's order: its commit, path and blob.
+
+    From one ``git diff-tree`` for all of them: a process for each commit made the first
+    push of a long branch take seconds, and minutes on Windows. A merge is listed by what it
+    changes itself (``-c``). git passes over a commit it cannot read with exit 0, so it
+    lists every commit (``--always``), and one it did not list raises.
+    """
+    if not commits:
+        return []
+    options = ["-r", "-z", "--root", "-c", "--raw", "--no-abbrev", "--diff-filter=ACMR"]
+    out = _git_bytes(["diff-tree", "--stdin", "--always", *options], commits)
+    listed: list[str] = []
+    changes: list[tuple[str, str, str]] = []
+    # A commit, then for each of its files a line that starts with ":" and ends with the
+    # blob and the status, and the path: each ends with a NUL.
+    fields = iter(out.decode("utf-8", errors="replace").split("\0"))
+    for field in fields:
+        if field.startswith(":") and listed:
+            changes.append((listed[-1], next(fields, ""), field.split()[-2]))
+        elif field:
+            listed.append(field)
+    if listed != commits:
+        raise PushRangeError("git diff-tree did not list every commit being pushed")
+    return changes
+
+
+def _blobs(names: list[str]) -> dict[str, bytes]:
+    """The content of each blob of ``names``, from one ``git cat-file --batch``.
+
+    git answers ``<name> missing`` for one it cannot read, with exit 0: that raises.
+    """
+    names = list(dict.fromkeys(names))
+    out = _git_bytes(["cat-file", "--batch"], names) if names else b""
+    blobs: dict[str, bytes] = {}
+    start = 0
+    for name in names:
+        end = out.find(b"\n", start)
+        header = out[start:end].split() if end >= 0 else []
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            raise PushRangeError(f"git cat-file could not read the file {name}")
+        start = end + 1 + int(header[2]) + 1
+        blobs[name] = out[end + 1 : start - 1]
+    return blobs
+
+
+def _judged_paths(rules: _PushRules, changes: list[tuple[str, str, str]]) -> set[str]:
+    """The paths of ``changes`` that are env files the pre-commit guard wants encrypted."""
+    paths = dict.fromkeys(path for _, path, _ in changes)
+    return {
+        path
+        for path in paths
+        if not _is_key_file(path) and _must_be_encrypted(rules.scanner, rules.waived, path)
+    }
+
+
+def _file_problem(rules: _PushRules, path: str, raw: bytes | None) -> str | None:
+    """Why the file ``path`` of a commit must not be pushed; None when it can be.
+
+    ``raw`` is its content there when it is an env file to judge (``_judged_paths``).
+    """
+    if _is_key_file(path):
+        return f"holds the private key file {path}"
+    text = _blob_text(raw) if raw is not None else None
+    return _plaintext_in(rules, path, text) if text is not None else None
+
+
 def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     """What each commit adds or changes that must not be pushed, one line per file.
 
@@ -938,27 +1011,12 @@ def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     judged by what it changes itself.
     """
     rules = _env_file_rules()
+    changes = _changed_files(list(commits))
+    judged = _judged_paths(rules, changes)
+    blobs = _blobs([blob for _, path, blob in changes if path in judged])
     found: list[str] = []
-    for commit in commits:
-        names = _git_out(
-            [
-                "diff-tree",
-                "-r",
-                "-z",
-                "--root",
-                "-c",
-                "--no-commit-id",
-                "--name-only",
-                "--diff-filter=ACMR",
-                commit,
-            ]
-        )
-        for path in dict.fromkeys(n for n in names.split("\0") if n):
-            if _is_key_file(path):
-                found.append(f"commit {commit[:12]} holds the private key file {path}")
-            elif _must_be_encrypted(rules.scanner, rules.waived, path):
-                content = _blob_text(_git_bytes(["cat-file", "blob", f"{commit}:{path}"]))
-                problem = _plaintext_in(rules, path, content) if content is not None else None
-                if problem is not None:
-                    found.append(f"commit {commit[:12]} {problem}")
-    return found
+    for commit, path, blob in changes:
+        problem = _file_problem(rules, path, blobs[blob] if path in judged else None)
+        if problem is not None:
+            found.append(f"commit {commit[:12]} {problem}")
+    return list(dict.fromkeys(found))
