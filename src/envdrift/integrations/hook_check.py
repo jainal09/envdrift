@@ -984,6 +984,10 @@ def _changed_files(commits: list[str]) -> list[tuple[str, str, str]]:
     return changes
 
 
+# What ``git cat-file --batch`` writes before a blob's content: its name, type and size.
+_BLOB_HEADER = re.compile(rb"\S+ blob (\d+)")
+
+
 def _blobs(names: list[str]) -> dict[str, bytes]:
     """The content of each blob of ``names``, from one ``git cat-file --batch``.
 
@@ -995,10 +999,10 @@ def _blobs(names: list[str]) -> dict[str, bytes]:
     start = 0
     for name in names:
         end = out.find(b"\n", start)
-        header = out[start:end].split() if end >= 0 else []
-        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+        header = _BLOB_HEADER.fullmatch(out, start, max(end, start))
+        if header is None:
             raise PushRangeError(f"git cat-file could not read the file {name}")
-        start = end + 1 + int(header[2]) + 1
+        start = end + 1 + int(header[1]) + 1
         blobs[name] = out[end + 1 : start - 1]
     return blobs
 

@@ -656,11 +656,18 @@ def _secret_nested_names_for_field(fm: FieldMetadata, schema: SchemaMetadata) ->
     delim = schema.env_nested_delimiter
     if prefixes or not (delim and fm.nested_binding_names):
         return _NestedNames(prefixes=prefixes)
-    paths = [
-        (head, *tail)
-        for head in _primary_lookup_keys(fm, schema.case_sensitive)
-        for tail in _path_tails(fm, schema)
-    ]
+    return _names_along(
+        [
+            (head, *tail)
+            for head in _primary_lookup_keys(fm, schema.case_sensitive)
+            for tail in _path_tails(fm, schema)
+        ],
+        delim,
+    )
+
+
+def _names_along(paths: list[tuple[str, ...]], delim: str) -> _NestedNames:
+    """The variables along ``paths``: each container a path goes into, its end, and any below."""
     return _NestedNames(
         frozenset(delim.join(keys[:depth]) for keys in paths for depth in range(2, len(keys) + 1)),
         tuple(delim.join((*keys, "")) for keys in paths),
