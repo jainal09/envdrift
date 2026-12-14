@@ -113,6 +113,31 @@ def test_a_new_ref_sends_the_commits_on_no_tracking_ref_of_its_remote(repo: Path
     assert pushed_commits(line) == [head, on_origin]
 
 
+def test_a_remote_that_pushes_elsewhere_than_it_fetches_leaves_no_ref_out(repo: Path) -> None:
+    """``remote.origin.pushurl`` sends a push to another repository than the refs are of.
+
+    ``refs/remotes/origin/*`` say what the repository fetched from holds. With a ``pushurl``
+    that names another one (a private repository mirrored to a public one), a plaintext
+    commit the first already had went to the second unchecked. A ``pushurl`` that is one of
+    the fetch URLs changes nothing.
+    """
+    on_origin = _commit({"README": "one\n"})
+    _git("update-ref", "refs/remotes/origin/main", on_origin)
+    head = _commit({"README": "two\n"})
+    line = f"refs/heads/topic {head} refs/heads/topic {_ZERO}\n"
+    _git("remote", "add", "origin", "../private.git")
+    assert pushed_commits(line, "origin") == [head]
+
+    _git("remote", "set-url", "--push", "origin", "../public.git")
+    assert pushed_commits(line, "origin") == [head, on_origin]
+    # The ref the push replaces is the destination's own: its commits are still left out.
+    replaced = f"refs/heads/topic {head} refs/heads/topic {on_origin}\n"
+    assert pushed_commits(replaced, "origin") == [head]
+
+    _git("remote", "set-url", "--push", "origin", "../private.git")
+    assert pushed_commits(line, "origin") == [head]
+
+
 def test_a_commit_on_another_ref_of_the_remote_is_not_checked_again(repo: Path) -> None:
     """A teammate's commit on ``origin/main``, merged into a branch ``origin`` already has.
 
@@ -371,7 +396,9 @@ def test_a_commit_or_a_file_git_cannot_read_refuses_the_push(repo: Path) -> None
 
     with pytest.raises(PushRangeError, match="did not list"):
         plaintext_files_in_commits([head, "f" * 40])
-    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    blob_file = repo / ".git" / "objects" / blob[:2] / blob[2:]
+    blob_file.chmod(0o600)  # git writes an object read-only, and Windows deletes no such file
+    blob_file.unlink()
     with pytest.raises(PushRangeError, match=blob):
         plaintext_files_in_commits([head])
 

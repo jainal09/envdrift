@@ -438,7 +438,9 @@ that are neither on the ref the push replaces nor on a remote-tracking ref of th
 (`refs/remotes/<remote>/*`). So a commit merged from another branch of the same remote
 is not checked again, and one that only `origin` has is checked when it is pushed to a
 second remote. A push to a URL, or to a remote never fetched from, has no remote-tracking
-ref: every commit of the pushed branch is checked. A push envdrift cannot work out the
+ref: every commit of the pushed branch is checked. So is every commit pushed to a remote
+whose `pushurl` is not one of its fetch URLs: its remote-tracking refs are of the repository
+it fetches from, not the one the push goes to. A push envdrift cannot work out the
 commits of is refused. The rest of the hook still gets git's ref lines on its standard
 input.
 

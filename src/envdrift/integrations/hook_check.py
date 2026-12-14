@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess  # nosec B404
 from collections.abc import Iterable
@@ -778,6 +779,25 @@ def _is_object_name(sha: str) -> bool:
     return len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
 
 
+def _config_values(key: str) -> set[str]:
+    """Every value git's configuration holds for ``key``; none when it is not set."""
+    result = _git(["config", "--get-all", key])
+    if result.returncode not in (0, 1):  # 1: the key is not set
+        raise PushRangeError(f"git config --get-all {key} failed: {result.stderr.strip()}")
+    return set(result.stdout.splitlines())
+
+
+def _pushes_where_it_fetches(remote: str) -> bool:
+    """Whether a push to ``remote`` goes to the repository its remote-tracking refs are of.
+
+    ``remote.<name>.pushurl`` sends a push elsewhere than the fetches come from. The refs
+    then say what the repository fetched from holds, not the one pushed to: with a private
+    repository mirrored to a public one, a plaintext commit the first had went to the second
+    unchecked. Only a ``pushurl`` that is one of the fetch URLs leaves the two the same.
+    """
+    return _config_values(f"remote.{remote}.pushurl") <= _config_values(f"remote.{remote}.url")
+
+
 def _already_pushed(remote_sha: str, remote: str | None) -> list[str]:
     """What ``rev-list --not`` leaves out: the commits the remote being pushed to already has.
 
@@ -786,11 +806,12 @@ def _already_pushed(remote_sha: str, remote: str | None) -> list[str]:
     name git gives the hook: a commit merged from another branch of that remote is not the
     push's to answer for. Another remote's refs say nothing about this one, so a commit only
     ``origin`` has is checked on its way to a second remote. Nothing more is left out for a
-    push to a URL, which has no remote-tracking ref, or without a name (the hook of an
-    envdrift that gave none): every commit of the pushed ref is checked then.
+    push to a URL, which has no remote-tracking ref, for a remote that pushes elsewhere than
+    it fetches (``_pushes_where_it_fetches``), or without a name (the hook of an envdrift
+    that gave none): every commit of the pushed ref is checked then.
     """
     # Never an empty pattern: `--remotes=` is every remote's refs.
-    exclude = [f"--remotes={remote}"] if remote else []
+    exclude = [f"--remotes={remote}"] if remote and _pushes_where_it_fetches(remote) else []
     if set(remote_sha) != {"0"} and _git(["cat-file", "-e", remote_sha]).returncode == 0:
         exclude.append(remote_sha)
     return exclude
