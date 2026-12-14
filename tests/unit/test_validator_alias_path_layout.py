@@ -951,7 +951,9 @@ def test_a_union_of_tuples_read_whole_passes_where_one_member_takes_the_item(
     result = _encrypted_payload_result(_TupleUnionBesideAnIndexSettings)
 
     if _fails_only_with(result, "pair", "tuple[str, list[str]].0: Input should be a valid string"):
-        pytest.xfail("one member's refusal of an item another member takes fails it (see #1194)")
+        pytest.xfail(
+            "one member's refusal of an item another member takes fails it (a known limit)"
+        )
     assert (result.type_errors, result.valid) == ({}, True)
 
 

@@ -2388,21 +2388,21 @@ class _NullableChoiceSettings(BaseSettings):
 _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
     "union-member-path": (
         _AppCase(_UnionPathMemberSettings, ["DB__CONN__PORT={secret}"], "5433", True),
-        "a union member's AliasPath is not judged (see #1182)",
+        "a union member's AliasPath is not judged (a known limit)",
     ),
     "loc-by-name": (
         _AppCase(_LocByNameSettings, ["DB__CONN={secret}"], '{"port": 5433}', True),
-        "loc_by_alias=False puts a missing field at its name (see #1183)",
+        "loc_by_alias=False puts a missing field at its name (a known limit)",
     ),
     "reader-cannot-raise": (
         _AppCase(_LimitOnNamedReaderSettings, ["APP_DB__1=x", "APP_DB__+1={secret}"], "y", True),
-        "a reader whose type cannot raise an error judges it (see #1184)",
+        "a reader whose type cannot raise an error judges it (a known limit)",
     ),
     "path-writer-over-an-earlier-value": (
         _AppCase(
             _PathWriterSettings, ['APP_DB={{"a": "1"}}', "DB={secret}"], '{"token": "t"}', False
         ),
-        "an encrypted AliasPath variable written over an earlier field's key (see #1195)",
+        "an encrypted AliasPath variable written over an earlier field's key (a known limit)",
     ),
     "resolved-path-choice": (
         _AppCase(
@@ -2411,7 +2411,7 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
             "y",
             True,
         ),
-        "a later choice still reads when an earlier AliasPath resolves (see #1196)",
+        "a later choice still reads when an earlier AliasPath resolves (a known limit)",
     ),
     "first-choice-may-be-null": (
         _AppCase(
@@ -2420,7 +2420,7 @@ _FILED_GAPS: dict[str, tuple[_AppCase, str]] = {
             "null",
             False,
         ),
-        "an encrypted first choice that can decrypt to null (see #1197)",
+        "an encrypted first choice that can decrypt to null (a known limit)",
     ),
 }
 

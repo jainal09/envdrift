@@ -229,7 +229,9 @@ def test_two_fields_no_one_value_serves_fail_the_file(
     result = _encrypted_payload_result(_TwoTypesOneSpotSettings)
 
     if result.valid:
-        pytest.xfail("the fields that read one encrypted value are judged one by one (see #1188)")
+        pytest.xfail(
+            "the fields that read one encrypted value are judged one by one (a known limit)"
+        )
     assert result.valid is False
 
 
@@ -350,7 +352,7 @@ def test_a_key_is_decoded_as_the_choice_that_reads_it_says(
     result = Validator().validate(env, schema, False)
 
     if not other and _fails_only_with(result, "other", "Input should be a valid string"):
-        pytest.xfail("a later choice that reads PAYLOAD counts as keeping it text (see #1191)")
+        pytest.xfail("a later choice that reads PAYLOAD counts as keeping it text (a known limit)")
     assert (result.type_errors, result.valid) == ({}, True)
 
 
@@ -618,5 +620,5 @@ def test_a_null_two_fields_share_passes_under_a_reader_that_takes_it(
     result = _encrypted_payload_result(case.settings_cls)
 
     if _fails_only_with(result, *case.failure):
-        pytest.xfail(f"validate vouches for no null under {case.reader} (see #1193)")
+        pytest.xfail(f"validate vouches for no null under {case.reader} (a known limit)")
     assert (result.type_errors, result.valid) == ({}, True)
