@@ -864,7 +864,8 @@ class _PushRules(NamedTuple):
     waived: dict[str, list[str]]
     # The partial-encryption combined files, whose clear lines are plaintext by design.
     combined: frozenset[Path]
-    # Whether dotenvx leaves a ``_PLAIN`` key as it is, as `lock --check` reads it.
+    # Whether a ``_PLAIN`` key is left as it is: with dotenvx, in a commit that holds no
+    # ``Envfile`` (``_judged_in``). As `lock --check` reads it for the checkout.
     plain_keys: bool
 
 
@@ -886,12 +887,11 @@ def _partial_files(config: EnvdriftConfig) -> tuple[list[str], frozenset[Path]]:
 
 def _env_file_rules() -> _PushRules:
     """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml."""
-    from envdrift.integrations.dotenvx_keys import plain_keys_apply
     from envdrift.scanner.native import NativeScanner
 
     config, _ = _load_config_for_hook_check(None)
     if config is None:
-        return _PushRules(NativeScanner(), {}, frozenset(), plain_keys_apply())
+        return _PushRules(NativeScanner(), {}, frozenset(), True)
     guard = config.guard
     waived = {
         rule: [*guard.ignore_paths, *guard.ignore_rules.get(rule, [])]
@@ -907,8 +907,7 @@ def _env_file_rules() -> _PushRules:
             if mapping.env_file
         ],
     )
-    plain_keys = config.encryption.backend.lower() == "dotenvx" and plain_keys_apply()
-    return _PushRules(scanner, waived, combined, plain_keys)
+    return _PushRules(scanner, waived, combined, config.encryption.backend.lower() == "dotenvx")
 
 
 def _is_key_file(path: str) -> bool:
@@ -1043,6 +1042,34 @@ def _file_problem(rules: _PushRules, path: str, raw: bytes | None) -> str | None
     return _plaintext_in(rules, path, text) if text is not None else None
 
 
+def _commits_with_an_envfile(commits: list[str]) -> set[str]:
+    """The ``commits`` that hold dotenvx's ``Envfile``, from one ``git cat-file``.
+
+    In a project with one, dotenvx encrypts the ``_PLAIN`` keys too (``plain_keys_apply``).
+    Today's checkout decided for every commit: a ``_PLAIN`` value left plain under an
+    Envfile was let through once a later commit removed the file, and one that is plain by
+    design was refused once a later commit added it. Any entry under the name counts.
+    """
+    from envdrift.integrations.dotenvx_keys import ENVFILE_NAME
+
+    commits = list(dict.fromkeys(commits))
+    if not commits:
+        return set()
+    names = [f"{commit}:{ENVFILE_NAME}" for commit in commits]
+    answers = _git_bytes(["cat-file", "--batch-check"], names).decode("utf-8", "replace")
+    lines = answers.splitlines()
+    if len(lines) != len(commits):
+        raise PushRangeError("git cat-file could not say which commits hold an Envfile")
+    return {
+        commit for commit, line in zip(commits, lines, strict=True) if not line.endswith(" missing")
+    }
+
+
+def _judged_in(rules: _PushRules, commit: str, with_envfile: set[str]) -> _PushRules:
+    """``rules`` for the files of ``commit``: its own ``Envfile`` decides its ``_PLAIN`` keys."""
+    return rules._replace(plain_keys=rules.plain_keys and commit not in with_envfile)
+
+
 def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     """What each commit adds or changes that must not be pushed, one line per file.
 
@@ -1054,9 +1081,12 @@ def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     changes = _changed_files(list(commits))
     judged = _judged_paths(rules, changes)
     blobs = _blobs([blob for _, path, blob in changes if path in judged])
+    read = [commit for commit, path, _ in changes if path in judged] if rules.plain_keys else []
+    with_envfile = _commits_with_an_envfile(read)
     found: list[str] = []
     for commit, path, blob in changes:
-        problem = _file_problem(rules, path, blobs[blob] if path in judged else None)
+        in_commit = _judged_in(rules, commit, with_envfile)
+        problem = _file_problem(in_commit, path, blobs[blob] if path in judged else None)
         if problem is not None:
             found.append(f"commit {commit[:12]} {problem}")
     return list(dict.fromkeys(found))

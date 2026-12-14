@@ -379,6 +379,25 @@ def test_a_plain_key_is_found_where_dotenvx_does_not_leave_it_plain(repo: Path) 
     ]
 
 
+def test_a_plain_key_is_judged_by_the_envfile_of_its_own_commit(repo: Path) -> None:
+    """dotenvx encrypts a ``_PLAIN`` key too in a project that holds an ``Envfile``.
+
+    Today's checkout decided for every pushed commit. A ``_PLAIN`` value left plain under an
+    Envfile was let through once a later commit removed the Envfile, and one that is plain
+    by design was refused once a later commit added one. Each commit answers for itself.
+    """
+    plain = _ENCRYPTED + "TOKEN_PLAIN=hunter2\n"
+    under_an_envfile = _commit({"Envfile": "*\n", ".env.staging": plain})
+    envfile_removed = _commit({"Envfile": None, ".env.staging": plain + "REGION_PLAIN=eu\n"})
+    envfile_added = _commit({"Envfile": "*\n", "README": "docs\n"})
+
+    assert not (repo / "README").is_dir() and (repo / "Envfile").exists()
+    assert plaintext_files_in_commits([under_an_envfile, envfile_removed, envfile_added]) == [
+        f"commit {under_an_envfile[:12]} holds plaintext values in the partially encrypted "
+        "env file .env.staging"
+    ]
+
+
 def test_the_commits_are_read_by_one_diff_tree_and_one_cat_file(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -400,7 +419,13 @@ def test_the_commits_are_read_by_one_diff_tree_and_one_cat_file(
         for n in (7, 3)
     ]
     events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
-    assert [e["argv"][1] for e in events if e["event"] == "start"] == ["diff-tree", "cat-file"]
+    # One cat-file reads the files, and one says which of the commits hold an Envfile.
+    started = [e["argv"][1:3] for e in events if e["event"] == "start"]
+    assert started == [
+        ["diff-tree", "--stdin"],
+        ["cat-file", "--batch"],
+        ["cat-file", "--batch-check"],
+    ]
 
 
 def test_a_commit_or_a_file_git_cannot_read_refuses_the_push(repo: Path) -> None:
