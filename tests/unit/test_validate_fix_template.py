@@ -571,6 +571,48 @@ def test_a_default_of_a_type_validate_does_not_check_is_not_shown() -> None:
     assert template[template.index("# anything=") - 1] == _NOT_SHOWN
 
 
+class _ExpandedDefault(BaseSettings):
+    data_dir: str = "${ENVDRIFT_NO_SUCH_VARIABLE}/data"
+
+
+def test_a_default_python_dotenv_expands_in_every_spelling_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-dotenv expands ``${NAME}`` bare and in either quotes, so no line holds the text.
+
+    Written as it is, the line loads as another value: the name is not set, and the app
+    reads ``/data``.
+    """
+    _without_env(monkeypatch, "data_dir", "ENVDRIFT_NO_SUCH_VARIABLE")
+    env_file = tmp_path / ".env"
+    env_file.write_text("data_dir=${ENVDRIFT_NO_SUCH_VARIABLE}/data\n", encoding="utf-8")
+    assert _ExpandedDefault(_env_file=env_file).data_dir == "/data"
+
+    template = template_for(_ExpandedDefault).splitlines()
+
+    assert template[template.index("# data_dir=") - 1] == _NOT_SHOWN
+    assert "ENVDRIFT_NO_SUCH_VARIABLE" not in "\n".join(template)
+
+
+class _RejectedDefault(BaseSettings):
+    retries: int = "many"  # pyrefly: ignore[bad-assignment]
+
+
+def test_a_default_its_own_type_rejects_is_not_shown() -> None:
+    """``retries: int = "many"`` stops the app that reads no ``retries``: there is no default.
+
+    ``BaseSettings`` validates a default, and this one raises there. The template gives
+    the name with no value, and validate does not stop on the error.
+    """
+    with pytest.raises(ValidationError):
+        _RejectedDefault(_env_file=None)
+
+    template = template_for(_RejectedDefault).splitlines()
+
+    assert template[template.index("# retries=") - 1] == _NOT_SHOWN
+    assert "many" not in "\n".join(template)
+
+
 TYPED_SETTINGS = """\
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
