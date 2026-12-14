@@ -7,14 +7,13 @@ import shutil
 import subprocess  # nosec B404
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from envdrift.config import (
     ConfigLoadError,
     ConfigNotFoundError,
     EnvdriftConfig,
     GitHookCheckConfig,
-    PartialEncryptionEnvironmentConfig,
     find_config,
     partial_encryption_enabled,
 )
@@ -804,46 +803,61 @@ def pushed_commits(ref_lines: str) -> list[str]:
     return list(dict.fromkeys(commits))
 
 
-def _partial_environments(config: EnvdriftConfig) -> list[PartialEncryptionEnvironmentConfig]:
-    """The ``[partial_encryption]`` environments, when it is enabled: as the guard reads them.
+class _PushRules(NamedTuple):
+    """What the check of the pushed commits judges an env file by, from envdrift.toml."""
 
-    An ``enabled`` that is not a boolean refuses the push, as it fails the guard (#945).
+    # The native scanner, which applies the pre-commit guard's rules to a file.
+    scanner: NativeScanner
+    # The path patterns that waive each of its two rules: ``[guard] ignore_paths``, and the
+    # rule's own in ``[guard.ignore_rules]``.
+    waived: dict[str, list[str]]
+    # The partial-encryption combined files, whose clear lines are plaintext by design.
+    combined: frozenset[Path]
+    # Whether dotenvx leaves a ``_PLAIN`` key as it is, as `lock --check` reads it.
+    plain_keys: bool
+
+
+def _partial_files(config: EnvdriftConfig) -> tuple[list[str], frozenset[Path]]:
+    """Each ``clear_file`` and ``combined_file`` of ``[partial_encryption]``, when it is enabled.
+
+    As the guard and `lock --check` read them. An ``enabled`` that is not a boolean refuses
+    the push, as it fails the guard (#945).
     """
     try:
         enabled = partial_encryption_enabled(config.partial_encryption)
     except ValueError as exc:
         raise PushRangeError(str(exc)) from exc
-    return list(config.partial_encryption.environments) if enabled else []
+    environments = config.partial_encryption.environments if enabled else []
+    clear = [env.clear_file for env in environments if env.clear_file]
+    combined = [Path(env.combined_file).resolve() for env in environments if env.combined_file]
+    return clear, frozenset(combined)
 
 
-def _env_file_rules() -> tuple[NativeScanner, dict[str, list[str]]]:
-    """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml.
-
-    The native scanner that applies them, and the path patterns that waive each of its two
-    rules: ``[guard] ignore_paths``, and the rule's own in ``[guard.ignore_rules]``.
-    """
+def _env_file_rules() -> _PushRules:
+    """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml."""
+    from envdrift.integrations.dotenvx_keys import plain_keys_apply
     from envdrift.scanner.native import NativeScanner
 
     config, _ = _load_config_for_hook_check(None)
     if config is None:
-        return NativeScanner(), {}
+        return _PushRules(NativeScanner(), {}, frozenset(), plain_keys_apply())
     guard = config.guard
     waived = {
         rule: [*guard.ignore_paths, *guard.ignore_rules.get(rule, [])]
         for rule in ("unencrypted-env-file", "unencrypted-secret-file")
     }
+    clear, combined = _partial_files(config)
     scanner = NativeScanner(
         additional_ignore_patterns=guard.ignore_paths,
-        allowed_clear_files=[
-            env.clear_file for env in _partial_environments(config) if env.clear_file
-        ],
+        allowed_clear_files=clear,
         mapped_env_files=[
             str(Path(mapping.folder_path) / mapping.env_file)
             for mapping in config.vault.sync.mappings
             if mapping.env_file
         ],
     )
-    return scanner, waived
+    plain_keys = config.encryption.backend.lower() == "dotenvx" and plain_keys_apply()
+    return _PushRules(scanner, waived, combined, plain_keys)
 
 
 def _is_key_file(path: str) -> bool:
@@ -886,13 +900,35 @@ def _blob_text(raw: bytes) -> str | None:
     return text if text.strip() else None
 
 
+def _plaintext_in(rules: _PushRules, path: str, content: str) -> str | None:
+    """How ``content``, the env file ``path`` in a commit, holds plaintext; None when it holds none.
+
+    With no encryption marker, it is a plaintext file. With one, a value can still be in
+    plaintext next to the encrypted ones: the file `lock --check` refuses as "partially
+    encrypted, plaintext values remain", by the same test. A commit with such a file passed
+    as encrypted, and went to the remote once a later commit had encrypted the value
+    (#1168). A partial-encryption combined file is not judged so: its clear lines are meant
+    to be plaintext, and `lock --check` skips it.
+    """
+    from envdrift.core.partial_encryption import content_has_plaintext_secret_value
+
+    if not rules.scanner._is_encrypted(content):
+        return f"holds the plaintext env file {path}"
+    if (Path.cwd() / path).resolve() in rules.combined:
+        return None
+    if content_has_plaintext_secret_value(content, plain_keys=rules.plain_keys):
+        return f"holds plaintext values in the partially encrypted env file {path}"
+    return None
+
+
 def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
     """What each commit adds or changes that must not be pushed, one line per file.
 
     A dotenvx private key file, and an env file the pre-commit guard wants encrypted
-    whose content in that commit is not. A merge is judged by what it changes itself.
+    whose content in that commit is not, or not all of it (``_plaintext_in``). A merge is
+    judged by what it changes itself.
     """
-    rules, waived = _env_file_rules()
+    rules = _env_file_rules()
     found: list[str] = []
     for commit in commits:
         names = _git_out(
@@ -911,8 +947,9 @@ def plaintext_files_in_commits(commits: Iterable[str]) -> list[str]:
         for path in dict.fromkeys(n for n in names.split("\0") if n):
             if _is_key_file(path):
                 found.append(f"commit {commit[:12]} holds the private key file {path}")
-            elif _must_be_encrypted(rules, waived, path):
+            elif _must_be_encrypted(rules.scanner, rules.waived, path):
                 content = _blob_text(_git_bytes(["cat-file", "blob", f"{commit}:{path}"]))
-                if content is not None and not rules._is_encrypted(content):
-                    found.append(f"commit {commit[:12]} holds the plaintext env file {path}")
+                problem = _plaintext_in(rules, path, content) if content is not None else None
+                if problem is not None:
+                    found.append(f"commit {commit[:12]} {problem}")
     return found

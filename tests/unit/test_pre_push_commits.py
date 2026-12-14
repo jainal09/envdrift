@@ -28,6 +28,9 @@ _ZERO = "0" * 40
 _PLAIN = "API_KEY=supersecret123\n"
 _ENCRYPTED = 'DOTENV_PUBLIC_KEY="02ab"\nAPI_KEY="encrypted:BDqk3x8m"\n'
 _SOPS = "API_KEY=ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]\nsops_version=3.9.0\n"
+# An encrypted file a new variable was appended to: `lock --check` refuses it as "partially
+# encrypted, plaintext values remain".
+_PARTLY = _ENCRYPTED + "NEW_DB_PASSWORD=hunter2-plaintext\n"
 
 
 def _git(*args: str) -> str:
@@ -242,6 +245,56 @@ def test_a_utf_16_env_file_is_read_as_the_guard_reads_it(repo: Path) -> None:
 
     assert plaintext_files_in_commits([head]) == [
         f"commit {head[:12]} holds the plaintext env file .env.production"
+    ]
+
+
+def test_a_plaintext_value_added_to_an_encrypted_file_is_found(repo: Path) -> None:
+    """One encrypted value does not make the file encrypted: `lock --check`'s test, per commit.
+
+    A variable appended to an encrypted file passed the pre-commit hook; `lock --check`
+    refused the push until the file was locked again, and then the commit that held the
+    plaintext value went to the remote under the encrypted one.
+    """
+    first = _commit({".env.production": _ENCRYPTED})
+    partly = _commit({".env.production": _PARTLY})
+    head = _commit({".env.production": _ENCRYPTED + 'NEW_DB_PASSWORD="encrypted:BFx9"\n'})
+
+    assert plaintext_files_in_commits([head, partly, first]) == [
+        f"commit {partly[:12]} holds plaintext values in the partially encrypted env file "
+        ".env.production"
+    ]
+
+
+def test_what_lock_check_accepts_in_an_encrypted_file_is_not_found(repo: Path) -> None:
+    """A combined file's clear lines, a ``_PLAIN`` key, an empty value and SOPS's metadata."""
+    head = _commit(
+        {
+            "envdrift.toml": _partial_config("true"),
+            ".env.production": _PARTLY,
+            ".env.staging": _ENCRYPTED + "REGION_PLAIN=us-east-1\nEMPTY=\n",
+            ".env.development": "\ufeff" + _ENCRYPTED.replace("\n", "\r\n"),
+            "svc/.env.production": _SOPS,
+        }
+    )
+
+    assert plaintext_files_in_commits([head]) == []
+
+
+def test_a_combined_file_counts_only_with_partial_encryption_on(repo: Path) -> None:
+    head = _commit({"envdrift.toml": _partial_config("false"), ".env.production": _PARTLY})
+
+    assert len(plaintext_files_in_commits([head])) == 1
+
+
+def test_a_plain_key_is_found_where_dotenvx_does_not_leave_it_plain(repo: Path) -> None:
+    """SOPS has no ``_PLAIN`` rule, and `lock --check` gives the key none with that backend."""
+    config = '[encryption]\nbackend = "sops"\n'
+    head = _commit(
+        {"envdrift.toml": config, ".env.staging": _ENCRYPTED + "REGION_PLAIN=us-east-1\n"}
+    )
+
+    assert plaintext_files_in_commits([head]) == [
+        f"commit {head[:12]} holds plaintext values in the partially encrypted env file .env.staging"
     ]
 
 
