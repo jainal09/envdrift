@@ -94,10 +94,31 @@ def _dotenvx_failure(
     that does not decrypt the file, and the cause went to the debug log alone (#1192).
     The cause names ``target_file``, the user's file: the copy is the check's own.
     """
+    cause = str(exc).replace(str(temp_copy), str(target_file))
+    return _failed(row, cause if str(target_file) in cause else f"{target_file}: {cause}")
+
+
+_NO_DOTENVX = "dotenvx cannot be found, so no key was tried"
+
+
+def _failed(row: ServiceSyncResult | None, reason: str) -> DecryptionTestResult:
+    """Put ``reason`` on ``row``, why its check failed, and give the failed result (#1192).
+
+    A check that ends before dotenvx tries the key words its reason itself, from nothing
+    the file or an error's text holds: no key and no value can be in it.
+    """
     if row is not None:
-        cause = str(exc).replace(str(temp_copy), str(target_file))
-        row.decryption_error = cause if str(target_file) in cause else f"{target_file}: {cause}"
+        row.decryption_error = reason
     return DecryptionTestResult.FAILED
+
+
+def _unreadable(target_file: Path, exc: OSError | UnicodeDecodeError) -> str:
+    """Why the check could not read ``target_file``, with nothing of what the file holds."""
+    if isinstance(exc, UnicodeDecodeError):
+        return f"{target_file} is not UTF-8 text, so no key was tried"
+    return (
+        f"{target_file} cannot be read ({exc.strerror or type(exc).__name__}), so no key was tried"
+    )
 
 
 def _write_after_backup(
@@ -646,8 +667,8 @@ class SyncEngine:
         # whole sync run (see #413).
         try:
             content = target_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return DecryptionTestResult.FAILED
+        except (OSError, UnicodeDecodeError) as exc:
+            return _failed(row, _unreadable(target_file, exc))
 
         # Only a value dotenvx decrypts counts, found by dotenvx's own scanner. The
         # whole-file substring test took a comment such as "# not encrypted: dev
@@ -662,7 +683,7 @@ class SyncEngine:
         dotenvx = DotenvxWrapper()
         if not dotenvx.is_installed():
             logger.warning("Decryption check for %s failed: dotenvx cannot be found", target_file)
-            return DecryptionTestResult.FAILED
+            return _failed(row, _NO_DOTENVX)
 
         environment = detection.environment or mapping.effective_environment
         return self._verify_decryption_on_copy(
@@ -723,7 +744,9 @@ class SyncEngine:
                 temp_copy = temp_dir_path / target_file.name
                 shutil.copy2(target_file, temp_copy)
                 if not self._provide_key(mapping, vault_key, key_name, temp_dir_path, child_env):
-                    return DecryptionTestResult.FAILED
+                    return _failed(
+                        row, f"{key_name} holds more than one key, so there is no one key to try"
+                    )
 
                 try:
                     decrypted = dotenvx.check_decryption(
@@ -736,13 +759,13 @@ class SyncEngine:
                     # dotenvx vanished since it was found. Nothing was verified, so
                     # the check failed (#1089); nothing in the working tree was touched.
                     logger.warning("Decryption check for %s failed: %s", target_file, exc)
-                    return DecryptionTestResult.FAILED
+                    return _failed(row, _NO_DOTENVX)
                 except DotenvxError as exc:
                     logger.debug("Decryption test failed for %s: %s", target_file, exc)
                     return _dotenvx_failure(row, exc, temp_copy, target_file)
                 # A copy with no ciphertext tested no key (#1024).
                 return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
-        except Exception:
+        except Exception as exc:
             # Timeout, copy failure, vanished temp dir, … — the check could not
             # prove the key works, so it is a failed test; the live file was
             # never modified, so there is nothing to restore. Log the cause so
@@ -750,7 +773,10 @@ class SyncEngine:
             logger.warning(
                 "Decryption check for %s failed unexpectedly", target_file, exc_info=True
             )
-            return DecryptionTestResult.FAILED
+            kind = type(exc).__name__
+            return _failed(
+                row, f"{target_file}: the check could not run ({kind}), so no key was tried"
+            )
 
     def _provide_key(
         self,
