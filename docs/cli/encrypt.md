@@ -223,8 +223,10 @@ A variable named exactly like a sensitive field (`DB_PASSWORD` there) is checked
 even though the app does not read it under that prefix: by its name it holds that secret,
 so `--check` does not let it stay in plaintext. Under `env_nested_delimiter`, the nested
 variables of a sensitive field are checked too: each `DB__…` variable of a model field `db`,
-and each `CONFIG__…` variable of a field read by `AliasPath("CONFIG", "value")`,
-`CONFIG__VALUE` and any other under that name.
+and `CONFIG__VALUE` for a field read by `AliasPath("CONFIG", "value")` (`CONFIG__AUTH` and
+`CONFIG__AUTH__VALUE` for `AliasPath("CONFIG", "auth", "value")`). Another variable of that
+container, such as `CONFIG__REGION`, is not that field's: the schema does not make it
+sensitive.
 
 With `--check`, a schema that cannot be imported fails the check with exit code 1 and
 `Could not load schema: …`: without it the check cannot tell which values the schema
