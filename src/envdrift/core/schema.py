@@ -153,7 +153,7 @@ def _dotenv_fallback_bindings(
     """
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
-    if not env_prefix or binding_cfg.dotenv_filtering == "only_existing":
+    if not env_prefix:
         return ()
     cs = binding_cfg.case_sensitive
     norm_prefix = _read_as(env_prefix, cs)
@@ -179,12 +179,13 @@ def _dotenv_fallback_bindings(
 def _passes_through(norm_cand: str, norm_prefix: str, binding_cfg: _EnvBindingConfig) -> bool:
     """Whether the dotenv source passes the undeclared name ``norm_cand`` on to the model.
 
-    Not one a complex field claims as a nested input, nor, under
-    ``dotenv_filtering="match_prefix"``, one that does not start with the prefix.
+    Not one a complex field claims as a nested input. Under ``dotenv_filtering`` none does
+    with ``"only_existing"``, and with ``"match_prefix"`` only one that starts with the prefix.
     """
-    if norm_cand.startswith(binding_cfg.claimed_prefixes):
+    filtering = binding_cfg.dotenv_filtering
+    if filtering == "only_existing" or norm_cand.startswith(binding_cfg.claimed_prefixes):
         return False
-    return binding_cfg.dotenv_filtering != "match_prefix" or norm_cand.startswith(norm_prefix)
+    return filtering != "match_prefix" or norm_cand.startswith(norm_prefix)
 
 
 def _effective_env_binding(
