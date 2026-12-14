@@ -438,6 +438,28 @@ def test_sync_says_why_dotenvx_did_not_decrypt_the_file(
     assert "envdrift-check-decryption" not in out
 
 
+def test_sync_withholds_the_start_of_the_key_that_dotenvx_quotes(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dotenvx before 2.x quotes the first characters of a private key it could not use.
+
+    The row shows dotenvx's own error (#1192), so with such a dotenvx on PATH they reached
+    the terminal and the CI log. Any leading part of the key under test is taken out.
+    """
+    quoted = f"[WRONG_PRIVATE_KEY] private key '{_VAULT_KEY[:7]}' does not match the file"
+    DotenvxStandIn(returncode=1, stderr=quoted).install(monkeypatch)
+    (project / "svc" / ".env.production").write_text(
+        'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n', encoding="utf-8"
+    )
+    (project / "svc" / ".env.keys").write_text(f"{PRODUCTION}={_VAULT_KEY}\n", encoding="utf-8")
+
+    result, out = _sync("--ci", "--check-decryption")
+
+    assert result.exit_code == 1, result.output
+    assert "private key '[key withheld]' does not match the file" in out
+    assert _VAULT_KEY[:6] not in result.output
+
+
 _ENCRYPTED = b'DOTENV_PUBLIC_KEY_PRODUCTION="03abc"\nAPI_TOKEN=encrypted:QUJD\n'
 
 

@@ -85,16 +85,34 @@ def _stage_first_key(env_keys_path: Path, key_name: str, temp_dir: Path) -> bool
     return single
 
 
+# The shortest leading part of a key taken out of dotenvx's error: dotenvx 1.x quotes seven.
+_KEY_PART = 6
+
+
+def _without_key(cause: str, key: str | None) -> str:
+    """``cause`` with every leading part of the private key under test taken out.
+
+    The cause is dotenvx's own error, and dotenvx before 2.x quotes the first characters of
+    a private key it could not use. Shown on the row, they reached the terminal and the CI
+    log.
+    """
+    for length in range(len(key or ""), _KEY_PART - 1, -1):
+        cause = cause.replace((key or "")[:length], "[key withheld]")
+    return cause
+
+
 def _dotenvx_failure(
-    row: ServiceSyncResult | None, exc: Exception, temp_copy: Path, target_file: Path
+    row: ServiceSyncResult | None, exc: Exception, files: tuple[Path, Path], key: str | None
 ) -> DecryptionTestResult:
-    """Put on ``row`` why dotenvx did not decrypt ``temp_copy``: the check failed.
+    """Put on ``row`` why dotenvx did not decrypt the copy of the file: the check failed.
 
     The row said only "Decryption: FAILED", for a path dotenvx cannot open as for a key
     that does not decrypt the file, and the cause went to the debug log alone (#1192).
-    The cause names ``target_file``, the user's file: the copy is the check's own.
+    ``files`` are the check's own copy and the user's file, which the cause names instead.
+    ``key`` is the private key that was tried: no part of it is shown (``_without_key``).
     """
-    cause = str(exc).replace(str(temp_copy), str(target_file))
+    temp_copy, target_file = files
+    cause = _without_key(str(exc), key).replace(str(temp_copy), str(target_file))
     return _failed(row, cause if str(target_file) in cause else f"{target_file}: {cause}")
 
 
@@ -762,7 +780,10 @@ class SyncEngine:
                     return _failed(row, _NO_DOTENVX)
                 except DotenvxError as exc:
                     logger.debug("Decryption test failed for %s: %s", target_file, exc)
-                    return _dotenvx_failure(row, exc, temp_copy, target_file)
+                    tried = child_env.get(key_name) or EnvKeysFile(
+                        temp_dir_path / ".env.keys"
+                    ).read_key(key_name)
+                    return _dotenvx_failure(row, exc, (temp_copy, target_file), tried)
                 # A copy with no ciphertext tested no key (#1024).
                 return DecryptionTestResult.PASSED if decrypted else DecryptionTestResult.SKIPPED
         except Exception as exc:
