@@ -19,6 +19,7 @@ from envdrift.env_files import EnvFileDetection, resolve_custom_env_file, resolv
 from envdrift.output.rich import console, print_error, print_success, print_warning
 from envdrift.utils.text import styled_text
 
+from .keys_gitignore import KeysFilesOutOfGit
 from .sync_config_helpers import require_profile_mappings
 from .vault_keys import push_key_problem, read_push_key, write_pull_key
 
@@ -817,12 +818,12 @@ def execute_vault_pull(request: VaultPullRequest) -> None:
     client = build_authenticated_client(settings)
     secret = _fetch_pull_secret(request, settings, client)
     key_name, key_value = _extract_pull_key(request, secret)
-    written = write_pull_key(request, key_name, key_value)
     env_keys_path = request.folder / ".env.keys"
-    if written is None:
-        print_success(f"Pulled '{request.secret_name}' -> {key_name} already in {env_keys_path}")
-    else:
-        print_success(f"Pulled '{request.secret_name}' -> {key_name} written to {env_keys_path}")
+    # A keys file the pull writes holds a private key: git must not stage it (#1176).
+    with KeysFilesOutOfGit([env_keys_path]):
+        written = write_pull_key(request, key_name, key_value)
+        where = "already in" if written is None else "written to"
+        print_success(f"Pulled '{request.secret_name}' -> {key_name} {where} {env_keys_path}")
     if request.no_decrypt:
         return
     target = _resolve_pull_target(request)

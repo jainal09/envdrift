@@ -4,7 +4,7 @@
 write. ``sync`` and ``pull`` write the private key they fetch from the vault to the
 mapping's ``.env.keys`` too, and nothing made git ignore it: in a repository whose
 ``.gitignore`` did not cover it, the command said it succeeded and the next
-``git add -A`` staged the private key.
+``git add -A`` staged the private key. So did the config-free ``vault-pull`` (#1176).
 
 Each test runs the real ``envdrift`` CLI as a subprocess in a fresh git repository, which
 fetches the key with the real ``hvac`` client, and asks git itself what ``git add -A``
@@ -261,3 +261,51 @@ def test_sync_verify_changes_nothing(cli: Cli, repo: Path, vault: _Vault) -> Non
     assert code == 1, out  # the local keys file is missing
     assert not (repo / "svc" / ".env.keys").exists()
     assert not (repo / ".gitignore").exists()
+
+
+def _vault_pull(cli: Cli, vault: _Vault, secret: str, *options: str) -> tuple[int, str]:
+    """``vault-pull`` of ``secret`` into ``svc`` for production, with no config file."""
+    where = ("-p", "hashicorp", "--vault-url", vault.url)
+    return cli.run("vault-pull", "svc", secret, "-e", "production", *where, *options)
+
+
+@pytest.mark.parametrize(
+    "decrypt", [pytest.param(True, marks=needs_dotenvx), False], ids=["decrypt", "no-decrypt"]
+)
+def test_vault_pull_keeps_the_keys_file_it_writes_out_of_git(
+    cli: Cli, repo: Path, vault: _Vault, decrypt: bool
+) -> None:
+    """#1176's check: in a fresh repository, ``git add -A`` staged the pulled key."""
+    if decrypt:
+        env_file, key = _encrypted_service(cli, repo, repo.parent / "scratch")
+    else:
+        env_file, key = _service(repo), _new_key()
+    secret = vault.secret(f"{KEY_NAME}={key}")
+
+    code, out = _vault_pull(cli, vault, secret, *(() if decrypt else ("--no-decrypt",)))
+
+    assert code == 0, out
+    assert key in (repo / "svc" / ".env.keys").read_text(encoding="utf-8")
+    assert ADDED in out
+    staged = _would_stage(repo)
+    assert "svc/.env.production" in staged  # the dry run lists what it would stage
+    assert ".env.keys" not in staged, staged
+    if decrypt:
+        assert "API_TOKEN=onboarded" in env_file.read_text(encoding="utf-8")
+
+
+def test_vault_pull_fails_on_a_keys_file_git_tracks(cli: Cli, repo: Path, vault: _Vault) -> None:
+    """``--no-decrypt`` needs no dotenvx: only the tracked keys file fails the command."""
+    _service(repo)
+    (repo / "svc" / ".env.keys").write_text(f"{KEY_NAME}={_new_key()}\n", encoding="utf-8")
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "-q", "-m", "keys")
+    vault_key = _new_key()
+    secret = vault.secret(f"{KEY_NAME}={vault_key}")
+
+    code, out = _vault_pull(cli, vault, secret, "--force", "--no-decrypt")
+
+    assert code == 1, out
+    assert vault_key in (repo / "svc" / ".env.keys").read_text(encoding="utf-8")
+    assert f"git tracks {KEYS}, which holds the private key" in out
+    assert "rm --cached" in out and "rotate those keys" in out

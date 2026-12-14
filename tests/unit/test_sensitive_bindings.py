@@ -410,3 +410,103 @@ class TestEnvPrefixTarget:
         )
         enc_result = validator.validate(EnvParser().parse(enc_env), schema, check_encryption=False)
         assert "APP_BUNDLE" in enc_result.type_errors.get("nested_only", "")
+
+
+_PATH_SETTINGS = """\
+from pydantic import AliasPath, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
+
+    api_key: str = Field(
+        validation_alias=AliasPath("CONFIG", "value"), json_schema_extra={"sensitive": True}
+    )
+    region: str = Field(validation_alias=AliasPath("PLACE", "region"))
+
+
+class NoDelimiter(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
+    api_key: str = Field(
+        default="unset",
+        validation_alias=AliasPath("CONFIG", "value"),
+        json_schema_extra={"sensitive": True},
+    )
+"""
+
+
+class TestNestedVariablesOfAnAliasPath:
+    """A sensitive field read by a multi-part ``AliasPath`` owns its nested variables (#1180).
+
+    pydantic-settings merges ``CONFIG__VALUE`` into the value ``AliasPath("CONFIG", "value")``
+    reads, so the variable holds the field's secret. Only a complex field's nested variables
+    counted: ``diff`` printed the value, and ``encrypt --check`` and ``validate`` passed it.
+    The real CLI runs here; ``test_validator_dotenv_source_parity.py`` has the app's reading.
+    """
+
+    @pytest.fixture
+    def path_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        (tmp_path / "pathsettings_1180.py").write_text(_PATH_SETTINGS, encoding="utf-8")
+        (tmp_path / ".env.dev").write_text(
+            f"CONFIG__VALUE={_DEV_KEY}\nPLACE__REGION=eu\n", encoding="utf-8"
+        )
+        (tmp_path / ".env.prod").write_text(
+            f"CONFIG__VALUE={_PROD_KEY}\nPLACE__REGION=us\n", encoding="utf-8"
+        )
+        _without_env(monkeypatch, "CONFIG", "PLACE")
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.mark.parametrize("format_", ["table", "json"])
+    def test_diff_masks_the_nested_variable(self, path_project: Path, format_: str) -> None:
+        args = ["diff", ".env.dev", ".env.prod", "--schema", "pathsettings_1180:Settings"]
+
+        result = runner.invoke(app, [*args, "-f", format_])
+
+        assert result.exit_code == 0, result.output
+        assert _DEV_KEY not in result.output
+        assert _PROD_KEY not in result.output
+        if format_ == "json":
+            differences = json.loads(result.stdout)["differences"]
+            # A field that is not sensitive keeps its nested variable's values.
+            assert {d["name"]: (d["sensitive"], d["value_env2"]) for d in differences} == {
+                "CONFIG__VALUE": (True, "********"),
+                "PLACE__REGION": (False, "us"),
+            }
+
+    def test_encrypt_check_fails_on_the_plaintext_nested_variable(self, path_project: Path) -> None:
+        result = runner.invoke(
+            app, ["encrypt", ".env.prod", "--check", "--schema", "pathsettings_1180:Settings"]
+        )
+
+        out = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "'CONFIG__VALUE' is marked sensitive in schema but has plaintext value" in out
+        assert "'PLACE__REGION' is marked sensitive" not in out
+
+    def test_validate_lists_the_field_as_an_unencrypted_secret(self, path_project: Path) -> None:
+        result = runner.invoke(
+            app, ["validate", ".env.prod", "--schema", "pathsettings_1180:Settings"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "api_key (marked sensitive but not encrypted)" in _flat(result.output)
+
+    def test_without_a_nested_delimiter_the_variable_is_not_the_fields(
+        self, path_project: Path
+    ) -> None:
+        """The app reads no ``CONFIG__VALUE`` then, so the schema does not make it sensitive."""
+        schema = SchemaLoader().load_and_extract("pathsettings_1180:NoDelimiter", path_project)
+        env = EnvParser().parse(path_project / ".env.prod")
+        assert schema.model_class is not None
+        assert schema.model_class(_env_file=path_project / ".env.prod").model_dump() == {
+            "api_key": "unset"
+        }
+
+        report = EncryptionDetector().analyze(env, schema)
+        result = Validator().validate(env, schema)
+
+        assert report.plaintext_secrets == set()
+        assert result.unencrypted_secrets == set()

@@ -83,6 +83,15 @@ before any backup is made. If another process changes the key after `vault-pull`
 nothing is written either: run the command again. With `--force`, the error names the backup it
 made, which is kept.
 
+### The keys file stays out of git
+
+`.env.keys` holds a private key, so `vault-pull` makes git ignore the file when it writes the
+key to it, as [`sync`](sync.md#the-keys-file-stays-out-of-git) does: it adds the file to the
+repository's `.gitignore` (saying so) and then asks git whether it ignores it. When git would
+still stage it (git tracks it, or a `!` rule re-includes it) or `.gitignore` cannot be read or
+written, `vault-pull` names the file and the fix, and exits 1 before it decrypts anything. A
+keys file it did not change (the key was already there, or the write was refused) gets no entry.
+
 ## Options
 
 ### `{folder}`

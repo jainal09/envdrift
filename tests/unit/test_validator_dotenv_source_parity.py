@@ -2400,10 +2400,6 @@ def test_the_app_reads_a_nested_variable_as_a_sensitive_path_field(
     assert _SensitivePathSettings(_env_file=env_file).api_key == "s3cr3t-one"
 
 
-_NOT_SENSITIVE_1180 = "a sensitive AliasPath field's nested variable is not sensitive (see #1180)"
-
-
-@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
 def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2416,7 +2412,6 @@ def test_validate_takes_a_sensitive_path_field_s_nested_variable_as_a_secret(
     assert "api_key" in result.unencrypted_secrets
 
 
-@pytest.mark.xfail(strict=False, reason=_NOT_SENSITIVE_1180)
 def test_diff_masks_a_sensitive_path_field_s_nested_variable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

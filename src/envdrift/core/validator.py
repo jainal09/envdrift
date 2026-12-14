@@ -619,14 +619,32 @@ def _all_nested_prefixes(schema: SchemaMetadata) -> tuple[str, ...]:
 
 
 def _sensitive_nested_prefixes(schema: SchemaMetadata) -> tuple[str, ...]:
-    """``<binding><delimiter>`` prefixes across sensitive complex fields, or ``()``."""
+    """``<binding><delimiter>`` prefixes across sensitive fields, or ``()``."""
     if not schema.env_nested_delimiter:
         return ()
     return tuple(
         prefix
         for fm in schema.fields.values()
         if fm.sensitive
-        for prefix in _nested_prefixes_for_field(fm, schema)
+        for prefix in _secret_nested_prefixes_for_field(fm, schema)
+    )
+
+
+def _secret_nested_prefixes_for_field(fm: FieldMetadata, schema: SchemaMetadata) -> tuple[str, ...]:
+    """The ``<binding><delimiter>`` prefixes of the nested variables that may hold ``fm``'s value.
+
+    A complex field's (``_nested_prefixes_for_field``), and those of each name of a field
+    read by a multi-part ``AliasPath``: the env source merges ``CONFIG__VALUE`` into the
+    value ``AliasPath("CONFIG", "value")`` reads. Which of them it merges depends on the
+    file (``_merged_nested_prefixes``); a secret is looked for under all of them, since
+    counting one too many masks a value, and one too few printed the secret (#1180).
+    """
+    prefixes = _nested_prefixes_for_field(fm, schema)
+    delim = schema.env_nested_delimiter
+    if prefixes or not (delim and fm.nested_binding_names):
+        return prefixes
+    return tuple(
+        f"{lookup_key}{delim}" for lookup_key in _primary_lookup_keys(fm, schema.case_sensitive)
     )
 
 
@@ -4952,7 +4970,7 @@ class Validator:
             for lookup_key in _field_lookup_keys(field_meta, schema.case_sensitive)
         ):
             return True
-        prefixes = _nested_prefixes_for_field(field_meta, schema)
+        prefixes = _secret_nested_prefixes_for_field(field_meta, schema)
         if not prefixes:
             return False
         return any(
