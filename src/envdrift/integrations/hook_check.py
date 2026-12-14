@@ -838,8 +838,12 @@ def _must_be_encrypted(rules: NativeScanner, waived: dict[str, list[str]], path:
         return False
     if rules._is_allowed_clear_file(file):
         return False
-    ignored = rules._ignore_patterns + rules._additional_ignore_patterns
-    if rules._matches_any(ignored, Path(path), file.name):
+    # The scanner's own patterns by file name, as for a staged file, which the guard scans as
+    # a scan path of its own: `packages/**` or `build/**` never matches one. The config's by
+    # the repository path.
+    if rules._matches_any(rules._ignore_patterns, Path(file.name), file.name):
+        return False
+    if rules._matches_any(rules._additional_ignore_patterns, Path(path), file.name):
         return False
     rule = "unencrypted-secret-file" if rules._is_secret_file(file) else "unencrypted-env-file"
     return not PathForms.of(PurePosixPath(path)).match(waived.get(rule, []))

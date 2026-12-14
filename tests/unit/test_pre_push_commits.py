@@ -168,6 +168,29 @@ def test_files_the_pre_commit_guard_lets_through_are_not_found(repo: Path) -> No
     assert plaintext_files_in_commits([head]) == []
 
 
+@pytest.mark.parametrize("folder", ["packages/api", "vendor/app", "build", "env", "tmp/x"])
+def test_an_env_file_in_a_folder_a_whole_tree_scan_skips_is_found(repo: Path, folder: str) -> None:
+    """The scanner's own ignore patterns apply by file name, as they do to a staged file.
+
+    ``guard --staged`` scans each staged file as its own scan path, so a path-shaped default
+    such as ``packages/**`` or ``build/**`` never matches it, and the guard refuses the
+    file. The pre-push check matched those against the repository path and let it through.
+    """
+    plaintext = _commit({f"{folder}/.env.production": _PLAIN, f"{folder}/.env.example": _PLAIN})
+
+    assert plaintext_files_in_commits([plaintext]) == [
+        f"commit {plaintext[:12]} holds the plaintext env file {folder}/.env.production"
+    ]
+
+
+def test_a_folder_the_config_ignores_is_still_let_through(repo: Path) -> None:
+    """``[guard] ignore_paths`` matches the repository path, whatever the built-in ones do."""
+    config = '[guard]\nignore_paths = ["vendor/**"]\n'
+    head = _commit({"envdrift.toml": config, "vendor/app/.env.production": _PLAIN})
+
+    assert plaintext_files_in_commits([head]) == []
+
+
 def test_a_mapped_env_file_with_its_own_name_is_found(repo: Path) -> None:
     config = (
         '[vault]\nprovider = "aws"\n\n[vault.aws]\nregion = "us-east-1"\n\n'
