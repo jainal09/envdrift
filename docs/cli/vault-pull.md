@@ -92,6 +92,14 @@ still stage it (git tracks it, or a `!` rule re-includes it) or `.gitignore` can
 written, `vault-pull` names the file and the fix, and exits 1 before it decrypts anything. A
 keys file it did not change (the key was already there, or the write was refused) gets no entry.
 
+Where git cannot answer (the folder has a `.git` and no `git` is on `PATH`, or git refuses the
+checkout for its "dubious ownership"), `vault-pull` exits 1 the same way, with
+`git could not say whether it ignores <keys file> (<why>)`. Make git usable there (install it,
+or, for an ownership refusal, which `git status` reports, run
+`git config --global --add safe.directory <path>`), then check that it ignores the keys file:
+`git check-ignore <keys file>` prints the file when it does, and an entry in `.gitignore` makes
+it so when it does not.
+
 ## Options
 
 ### `{folder}`
