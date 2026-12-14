@@ -128,6 +128,11 @@ _POSIX_CLASSES = {
 _BRACKET_OR_ESCAPE_RE = re.compile(r"(\[\^?\]?(?:\[[:.=].*?[:.=]\]|[^\]])*\])|\\(.)")
 
 
+# A backreference. git-secrets joins its patterns with ``|``, and one in a second copy of a
+# pattern fails the whole grep ("Invalid back reference"): such a pattern gets no copy.
+_BACKREFERENCE_RE = re.compile(r"\\[1-9]")
+
+
 def _portable_pattern(pattern: str) -> str:
     """``pattern`` with each GNU class escape outside a bracket expression spelled in POSIX."""
     return _BRACKET_OR_ESCAPE_RE.sub(
@@ -630,7 +635,8 @@ class GitSecretsScanner(ScannerBackend):
             env=env,
         )
         stored = listed.stdout.splitlines()
-        added = [p for p in dict.fromkeys(map(_portable_pattern, stored)) if p not in stored]
+        copied = [p for p in stored if not _BACKREFERENCE_RE.search(p)]
+        added = [p for p in dict.fromkeys(map(_portable_pattern, copied)) if p not in stored]
         first = int(env.get("GIT_CONFIG_COUNT") or 0)
         extra = {"GIT_CONFIG_COUNT": str(first + len(added))} if added else {}
         for number, pattern in enumerate(added, start=first):

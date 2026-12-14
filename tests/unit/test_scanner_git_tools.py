@@ -1775,6 +1775,43 @@ class TestPortablePatterns:
 
         assert scanner._portable_patterns_env(tmp_path, dict(os.environ)) == {}
 
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    def test_a_pattern_with_a_backreference_gets_no_second_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""git-secrets joins its patterns with ``|``, and a ``\1`` in a second copy fails the grep.
+
+        ``(token)\s*=\s*\1`` matched on its own. With its POSIX spelling added, git grep
+        ended with "Invalid back reference" and the scan was an error, not a finding. Such a
+        pattern stays as it is stored; the test runs the joined patterns through git grep.
+        """
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+        stored = [r"(token)\s*=\s*\1", r"password\s*=\s*\S+"]
+        for pattern in stored:
+            subprocess.run(
+                ["git", "config", "--add", "secrets.patterns", pattern],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+            )
+        (tmp_path / "app.cfg").write_text("token = token\n")
+        scanner = GitSecretsScanner(auto_install=False)
+
+        extra = scanner._portable_patterns_env(tmp_path, dict(os.environ))
+
+        added = [value for name, value in extra.items() if name.startswith("GIT_CONFIG_VALUE_")]
+        assert added == ["password[[:space:]]*=[[:space:]]*[^[:space:]]+"]
+        grep = subprocess.run(
+            ["git", "grep", "--no-index", "-nwHEI", "-e", "|".join([*stored, *added]), "app.cfg"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (grep.returncode, grep.stdout.strip()) == (0, "app.cfg:1:token = token"), grep.stderr
+
     # The secret access key pattern `git secrets --register-aws` stores.
     _AWS_SECRET_KEY = (
         r"""("|')?(AWS|aws|Aws)?_?(SECRET|secret|Secret)?_?(ACCESS|access|Access)?_?(KEY|key|Key)"""
