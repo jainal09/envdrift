@@ -7,6 +7,7 @@ import contextvars
 import copy
 import functools
 import inspect
+import io
 import itertools
 import json
 import re
@@ -71,7 +72,9 @@ from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_v
 from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
+    _adapter_type,
     _peel_annotation_step,
+    _resolve_adapter,
     _root_model_field,
     _unwrap_annotation,
     coerce_env_value,
@@ -539,6 +542,147 @@ def _factory_note(fm: FieldMetadata | None) -> list[str]:
     return ["# default: from default_factory"] if fm and fm.default_factory is not None else []
 
 
+_DEFAULT_NOT_SHOWN = "# default: not shown (validate found no .env text the app reads back as it)"
+
+
+def _default_spellings(
+    adapter: pydantic.TypeAdapter[Any], default: Any, held: Any
+) -> Iterator[str]:
+    """The texts to try for a default: ``str()`` of it, then pydantic's JSON form of it."""
+    yield str(default)
+    as_json = adapter.dump_python(held, mode="json", warnings=False)
+    yield as_json if isinstance(as_json, str) else json.dumps(as_json)
+
+
+def _dotenv_spelling(text: str) -> str | None:
+    """``text`` as a .env value python-dotenv reads back as ``text``, or None when none does.
+
+    Bare where that holds, else in single quotes, else in double quotes with ``\\``,
+    ``"`` and a carriage return escaped. Bare, ``label=changeme #1`` loaded as ``changeme``
+    and ``sep=, `` as ``,``: a `` #`` starts a comment there, the spaces around a bare value
+    are dropped and quotes around it are taken off. Each spelling is read by python-dotenv
+    itself, as the app reads the file, so one it reads otherwise (``${NAME}``, which it
+    expands) is not shown.
+    """
+    from dotenv import dotenv_values
+
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r")
+    spellings = (text, f"'{text}'", f'"{escaped}"')
+    # The template's own lines end in "\n": a carriage return is kept only as its escape.
+    for spelled in spellings[2:] if "\r" in text else spellings:
+        if dotenv_values(stream=io.StringIO(f"K={spelled}\n")).get("K") == text:
+            return spelled
+    return None
+
+
+_SCALAR_NOUNS = ((bool, "boolean"), (int, "integer"), (float, "float"))
+
+
+def _scalar_noun(tp: Any) -> str | None:
+    """What a value of ``tp`` is called, when ``tp`` is one of the built-in scalar types.
+
+    By identity, not by name: a model class named ``int`` is no integer, and the message
+    for a scalar quotes the value where the model's own may name none (#1201).
+    """
+    inner, _ = _unwrap_annotation(tp)
+    return next((noun for scalar, noun in _SCALAR_NOUNS if inner is scalar), None)
+
+
+def _model_config_adapter(
+    fm: FieldMetadata, schema: SchemaMetadata
+) -> pydantic.TypeAdapter[Any] | None:
+    """An adapter for ``fm``'s type under the settings model's own configuration, if any.
+
+    A model validates a field of a plain type under its configuration (``val_json_bytes``,
+    ``str_to_upper``, ...), which an adapter of the type alone does not carry. None with
+    no model class, and for a type that brings its own configuration (a model, a dataclass
+    or a ``TypedDict``): pydantic gives those no other.
+    """
+    if schema.model_class is None:
+        return None
+    try:
+        return pydantic.TypeAdapter(
+            _adapter_type(fm.field_type, fm.type_metadata), config=schema.model_class.model_config
+        )
+    except Exception:  # pydantic refuses a configuration for a type that has its own
+        return None
+
+
+def _model_reads_back(
+    fm: FieldMetadata, schema: SchemaMetadata, text: str, options: EnvDecodeOptions
+) -> bool:
+    """Whether ``text`` is still ``fm``'s default once the model's own configuration reads it.
+
+    The type alone took ``ab`` for ``blob: bytes = b"ab"``. Under ``val_json_bytes="hex"``
+    the app read that text as ``b"\\xab"``, and under ``str_to_upper`` it read ``abc`` as
+    ``ABC``, which is not a default the model holds unvalidated. A check of the model's own
+    (a field or model validator) can change what is read too, and is not run here: a default
+    the model holds unvalidated is not shown beside one.
+    """
+    if not fm.default_validated and schema.has_own_checks:
+        return False
+    adapter = _model_config_adapter(fm, schema)
+    if adapter is None:
+        return True
+    given = coerce_env_value(
+        fm.field_type, text, fm.type_metadata, replace(options, skip_post_decode=True)
+    )
+    if given.status != "skip":
+        return False
+    held = adapter.validate_python(fm.default) if fm.default_validated else fm.default
+    return adapter.validate_python(given.value) == held
+
+
+def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
+    """The .env text the app reads back as ``fm``'s default, or None when validate finds none.
+
+    ``str()`` of the default where that reads back as it, as for a plain scalar, else
+    pydantic's JSON form of it. ``str()`` alone wrote ``['a', 'b']`` for a list and
+    ``Color.RED`` for an Enum member, which stopped the app once the line was uncommented,
+    and a ``SecretStr`` as its mask, which the app took as the secret (#1165). The text is
+    read as validate reads a value of the file (``coerce_env_value``) and compared with the
+    default as the model holds it: validated, as ``BaseSettings`` does, or as it is written
+    where the field turns that off (``count: int = Field("5", validate_default=False)`` is
+    the text, and ``count=5`` would load as the integer). A type of
+    the app's own can raise anything there: its default is not shown. The model's own
+    configuration must read the text back as the default too (``_model_reads_back``). The
+    text is written as python-dotenv reads it back (``_dotenv_spelling``).
+    """
+    adapter = _resolve_adapter(fm.field_type, fm.type_metadata)
+    if adapter is None:
+        return None
+    options = EnvDecodeOptions(
+        enable_decoding=schema.enable_decoding, parse_none_str=schema.env_parse_none_str
+    )
+    try:
+        held = adapter.validate_python(fm.default) if fm.default_validated else fm.default
+        for text in _default_spellings(adapter, fm.default, held):
+            read = coerce_env_value(fm.field_type, text, fm.type_metadata, options)
+            if read.status != "ok" or read.value != held:
+                continue
+            if _model_reads_back(fm, schema, text, options):
+                return _dotenv_spelling(text)
+    except Exception:  # validating, serializing or comparing a value of the app's own type
+        return None
+    return None
+
+
+def _default_lines(env_key: str, fm: FieldMetadata | None, schema: SchemaMetadata) -> list[str]:
+    """The comment lines the --fix template writes for a missing optional variable.
+
+    Its default as the text ``_default_text`` finds, else a line with no value, under a
+    comment saying why none is shown.
+    """
+    if fm is None or fm.default is None:
+        note = _factory_note(fm)
+    elif (text := _default_text(fm, schema)) is not None:
+        return _comment_lines(f"{env_key}={text}")
+    else:
+        note = [_DEFAULT_NOT_SHOWN]
+    # A quoted key can span lines: each of them stays a comment.
+    return [*note, *_comment_lines(f"{env_key}=")]
+
+
 def _warn_leading_bom(env_file: EnvFile, result: ValidationResult) -> None:
     """Warn that the app may not see the first key of a BOM-saved file.
 
@@ -708,7 +852,7 @@ def _is_declared_or_exempt_var(
     norm_name = _normalize_env_name(name, schema.case_sensitive)
     if norm_name in schema_names:
         return True
-    if env_var.value == "" or is_dotenvx_public_key_var(name):
+    if is_dotenvx_public_key_var(name) or _skipped_as_empty(name, env_var, schema):
         return True
     if schema.env_prefix and norm_name in schema.fields:
         return True
@@ -737,6 +881,49 @@ def _unconsumed_field_entries(
     ]
 
 
+def _skipped_as_empty(name: str, env_var: EnvVar, schema: SchemaMetadata) -> bool:
+    """Whether the dotenv source skips the undeclared ``name`` because its value is empty.
+
+    It passes on no empty value as an extra, but for ``dotenv_filtering="match_prefix"``:
+    there a name that starts with ``env_prefix`` goes on whatever it holds, unless
+    ``env_ignore_empty`` dropped the value first. ``APP_OTHER=`` was skipped there too, and
+    validate passed a file that ``extra="forbid"`` stops the app on.
+    """
+    if env_var.value != "":
+        return False
+    if schema.dotenv_filtering != "match_prefix" or schema.env_ignore_empty:
+        return True
+    return _dropped_by_filtering(name, schema)
+
+
+def _dropped_by_filtering(name: str, schema: SchemaMetadata) -> bool:
+    """Whether ``dotenv_filtering`` keeps the undeclared ``name`` from the model.
+
+    ``DotEnvSettingsSource`` passes on no undeclared name under ``"only_existing"``, and
+    under ``"match_prefix"`` only one that starts with ``env_prefix``, read in the model's
+    case policy. So ``extra="forbid"`` never sees the others: validate counted each as an
+    extra and failed a file the app loads (#1166).
+    """
+    if schema.dotenv_filtering == "only_existing":
+        return True
+    if schema.dotenv_filtering != "match_prefix":
+        return False
+    prefix = _normalize_env_name(schema.env_prefix, schema.case_sensitive)
+    return not _normalize_env_name(name, schema.case_sensitive).startswith(prefix)
+
+
+def _warn_of_filtered(
+    extra: set[str], schema: SchemaMetadata, result: ValidationResult
+) -> set[str]:
+    """Warn of each name of ``extra`` that ``dotenv_filtering`` keeps from the model.
+
+    Gives those names: the model never sees them, so they are not its extras.
+    """
+    dropped = sorted(name for name in extra if _dropped_by_filtering(name, schema))
+    result.warnings.extend(f"Extra variable '{name}' not in schema" for name in dropped)
+    return set(dropped)
+
+
 def _check_extra_vars(
     env_file: EnvFile,
     schema: SchemaMetadata,
@@ -751,7 +938,9 @@ def _check_extra_vars(
     init -> encrypt -> validate loop on an extra="forbid" schema (#472).
     Empty-valued unassigned variables are also skipped, matching
     ``DotEnvSettingsSource`` (#953), as are exploded ``env_nested_delimiter``
-    variables consumed by complex fields.
+    variables consumed by complex fields. Under ``extra="forbid"``, a name
+    ``dotenv_filtering`` keeps from the model is a warning, as an extra the model
+    ignores is (``_dropped_by_filtering``).
     """
     nested_prefixes = _all_nested_prefixes(schema)
     extra = {
@@ -761,6 +950,7 @@ def _check_extra_vars(
     }
     if schema.extra_policy == "forbid":
         extra.update(entry.env_var.name for entry in _unconsumed_field_entries(schema, env_by_name))
+        extra -= _warn_of_filtered(extra, schema, result)
     if not extra:
         return
     if schema.extra_policy == "forbid":
@@ -4882,6 +5072,16 @@ def _moved_entry(entries: Mapping[str, Any], writer: str, reader: str) -> dict[s
     return moved
 
 
+# Why the file fails when the model pass raised ``RecursionError`` outside the model's build:
+# decoding or copying a JSON value nested too deeply did, which ended validate with no result
+# for the file, or for the files after it (#1201). The value is not named: it may be a secret.
+_MODEL_CHECK_RECURSED = (
+    "checking this file against the model raised RecursionError, as a value nested too "
+    "deeply for envdrift to decode or copy does, so the model's own validators could not "
+    "judge this file"
+)
+
+
 class Validator:
     """Validate .env files against Pydantic schemas."""
 
@@ -4957,7 +5157,10 @@ class Validator:
             self._check_sensitive_encryption(env_file, schema, env_by_name, result)
         deferred_fields = self._check_base_types(schema, env_by_name, result)
         with service_dir_on_path(schema.service_dir, schema.service_modules):
-            self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
+            try:
+                self._check_constraints(schema, env_by_name, result, deferred_fields, check_extra)
+            except RecursionError:
+                result.type_errors.setdefault(MODEL_ERROR_KEY, _MODEL_CHECK_RECURSED)
 
         # Determine overall validity
         # Note: unencrypted_secrets are warnings, not errors
@@ -5176,7 +5379,9 @@ class Validator:
         )
         values, outcome = _with_factory_ciphertexts(trial, values, ciphertext_fields, result)
         nested_state.model_input = values
-        given = _fresh_input(values)  # a mode="before" validator may change what it gets
+        # A mode="before" validator may change what it gets. Only the checks of an encrypted
+        # value as None read the copy, and copying a deeply nested value raises (#1201).
+        given = _fresh_input(values) if placed else values
         try:
             built = _built(outcome, model, values, bool(placed))
             _report_lost_stand_ins(built, placed, result)
@@ -5257,13 +5462,9 @@ class Validator:
 
         # Keep envdrift's friendly messages for the plain scalar types; fall
         # back to pydantic's own message everywhere else.
-        type_name = getattr(expected_type, "__name__", str(expected_type))
-        if type_name == "int":
-            return f"Expected integer, got '{value}'"
-        if type_name == "float":
-            return f"Expected float, got '{value}'"
-        if type_name == "bool":
-            return f"Expected boolean, got '{value}'"
+        noun = _scalar_noun(expected_type)
+        if noun is not None:
+            return f"Expected {noun}, got '{value}'"
         return coerced.error or "invalid value"
 
     def generate_fix_template(self, result: ValidationResult, schema: SchemaMetadata) -> str:
@@ -5285,7 +5486,8 @@ class Validator:
             comment saying so instead of a line that binds nothing (#951 review). Each line of
             a description or a default is a comment: a default spanning lines left its later
             lines live (#1010). A default a `default_factory` makes is named in a comment of
-            its own: the factory is not called to show it (#1099).
+            its own: the factory is not called to show it (#1099). A default is written as
+            text the app reads back as it, or not shown (``_default_text``, #1165).
         """
         lines = []
 
@@ -5311,15 +5513,10 @@ class Validator:
                 env_key, no_key_note = _template_key(var_name, field_meta)
                 if field_meta and field_meta.description:
                     lines.extend(_comment_lines(field_meta.description))
-                default = field_meta.default if field_meta else None
                 if env_key is None:
                     lines.extend(no_key_note)
-                elif default is not None:
-                    lines.extend(_comment_lines(f"{env_key}={default}"))
                 else:
-                    lines.extend(_factory_note(field_meta))
-                    # A quoted key can span lines: each of them stays a comment.
-                    lines.extend(_comment_lines(f"{env_key}="))
+                    lines.extend(_default_lines(env_key, field_meta, schema))
                 lines.append("")
 
         return "\n".join(lines)

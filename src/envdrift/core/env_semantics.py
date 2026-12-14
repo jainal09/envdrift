@@ -326,6 +326,11 @@ def _resolve_none_str(
     return _validate_or_skip(adapter, None, skip_post_decode=options.skip_post_decode)
 
 
+_NESTED_TOO_DEEPLY = (
+    "Expected valid JSON for complex type: the value is nested too deeply to parse (RecursionError)"
+)
+
+
 def _coerce_complex(
     adapter: TypeAdapter[Any],
     raw: str,
@@ -338,9 +343,13 @@ def _coerce_complex(
     The env source JSON-decodes complex values (``decode_complex_value``);
     non-JSON garbage raises ``SettingsError`` at startup unless the field is a
     union whose complex member tolerates parse failure (raw string fallback).
+    A value nested too deeply for ``json.loads`` raises ``RecursionError`` there,
+    which no union tolerates: it fails here too, with no value in the message (#1201).
     """
     try:
         parsed: Any = json.loads(raw)
+    except RecursionError:
+        return CoercionResult("fail", error=_NESTED_TOO_DEEPLY)
     except ValueError:
         if not allow_parse_failure:
             return CoercionResult(

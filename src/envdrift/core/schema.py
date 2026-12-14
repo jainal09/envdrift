@@ -45,6 +45,8 @@ class _EnvBindingConfig:
     claimed_prefixes: tuple[str, ...] = ()
     # Mirrors SettingsConfigDict(validate_default=...), which ``BaseSettings`` turns on.
     validate_default: bool = False
+    # Mirrors SettingsConfigDict(dotenv_filtering=...): see ``SchemaMetadata.dotenv_filtering``.
+    dotenv_filtering: str | None = None
 
 
 def _config_value(model_config: Any, key: str, default: Any = None) -> Any:
@@ -144,7 +146,10 @@ def _dotenv_fallback_bindings(
 
     A name a complex field reads as a nested input (``APP_DB__PORT`` for ``db``) is used,
     and passes through as nothing: ``binding_cfg.claimed_prefixes`` are those fields' names followed
-    by the nested delimiter.
+    by the nested delimiter. ``dotenv_filtering`` keeps names from passing through: every
+    one under ``"only_existing"``, and under ``"match_prefix"`` each that does not start with
+    the prefix. Counted still, a ``token`` the source drops gave a field its value by its
+    alias, and validate passed a file the app stops on for the missing field (#1166).
     """
     raw_prefix = binding_cfg.raw_env_prefix
     env_prefix = raw_prefix if isinstance(raw_prefix, str) else ""
@@ -164,10 +169,23 @@ def _dotenv_fallback_bindings(
             key, env_prefix, norm_prefix, extra_allowed, binding_cfg
         ):
             norm_cand = _read_as(cand, cs)
-            if norm_cand not in seen and not norm_cand.startswith(binding_cfg.claimed_prefixes):
-                seen.add(norm_cand)
-                pairs.append((cand, input_key))
+            if norm_cand in seen or not _passes_through(norm_cand, norm_prefix, binding_cfg):
+                continue
+            seen.add(norm_cand)
+            pairs.append((cand, input_key))
     return tuple(pairs)
+
+
+def _passes_through(norm_cand: str, norm_prefix: str, binding_cfg: _EnvBindingConfig) -> bool:
+    """Whether the dotenv source passes the undeclared name ``norm_cand`` on to the model.
+
+    Not one a complex field claims as a nested input. Under ``dotenv_filtering`` none does
+    with ``"only_existing"``, and with ``"match_prefix"`` only one that starts with the prefix.
+    """
+    filtering = binding_cfg.dotenv_filtering
+    if filtering == "only_existing" or norm_cand.startswith(binding_cfg.claimed_prefixes):
+        return False
+    return filtering != "match_prefix" or norm_cand.startswith(norm_prefix)
 
 
 def _effective_env_binding(
@@ -293,6 +311,9 @@ class FieldMetadata:
     # and the ``--fix`` template showed as the default (#1099). Last, so the fields
     # before it keep their positions.
     default_factory: Callable[..., Any] | None = None
+    # Whether the model validates the default: ``validate_default``, which ``BaseSettings``
+    # turns on and a field can turn off. If not, the app holds the default as it is written.
+    default_validated: bool = True
 
     @property
     def is_optional(self) -> bool:
@@ -353,10 +374,15 @@ def _default_needs_build(field_info: FieldInfo, annotation: Any, validate_defaul
         return True
     if field_info.is_required():
         return False
+    return _validates_default(field_info, validate_default) and (
+        type(field_info.default) is not annotation
+    )
+
+
+def _validates_default(field_info: FieldInfo, validate_default: bool) -> bool:
+    """Whether the model validates the field's default: the field's own setting, else the model's."""
     validates = field_info.validate_default
-    if validates is None:
-        validates = validate_default
-    return validates and type(field_info.default) is not annotation
+    return validate_default if validates is None else validates
 
 
 def _extract_field_metadata(
@@ -389,6 +415,7 @@ def _extract_field_metadata(
             field_type=annotation or type(None),
             annotation=_annotation_display_name(annotation),
             default_factory=default_factory,
+            default_validated=_validates_default(field_info, binding_cfg.validate_default),
             alias=field_alias,
             env_name=binding_names[0],
             binding_names=binding_names,
@@ -574,6 +601,10 @@ class SchemaMetadata:
     # and the modules of that dir the import ran, as it left them, by name.
     service_dir: str | None = None
     service_modules: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Mirrors SettingsConfigDict(dotenv_filtering=...): which undeclared .env names the dotenv
+    # source passes on to the model. "only_existing" passes none, and "match_prefix" only
+    # those that start with ``env_prefix`` (#1166).
+    dotenv_filtering: str | None = None
     _pre_type_validators: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -974,6 +1005,7 @@ def _extract_model_config(
         extra_policy=extra_policy,
         field_names=frozenset(settings_cls.model_fields),
         validate_default=bool(_config_value(model_config, "validate_default", False)),
+        dotenv_filtering=_non_empty_str(_config_value(model_config, "dotenv_filtering")),
     )
     schema = SchemaMetadata(
         class_name=settings_cls.__name__,
@@ -987,6 +1019,7 @@ def _extract_model_config(
         env_nested_max_split=_optional_int(_config_value(model_config, "env_nested_max_split")),
         env_parse_none_str=parse_none_str,
         enable_decoding=enable_decoding,
+        dotenv_filtering=_non_empty_str(_config_value(model_config, "dotenv_filtering")),
     )
     schema.has_constraints = _config_has_constraints(model_config, schema)
     return schema, binding_cfg
