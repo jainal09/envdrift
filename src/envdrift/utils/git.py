@@ -313,11 +313,12 @@ def git_location_for(path: Path) -> tuple[Path, dict[str, str] | None]:
     file's own repository, and with them only when they name that repository (``_hook_env``):
     a hook there marks the index it is about to commit. Outside every repository, git runs in
     the file's folder without them. With none exported, it runs in the file's folder, and the
-    environment is None: this process's own.
+    environment is this process's own: None, or a copy without GIT_INTERNAL_SUPER_PREFIX,
+    which git before 2.40 refuses in ``update-index`` (#1169).
     """
     folder = path.parent
     if not any(name in os.environ for name in GIT_LOCATION_VARIABLES):
-        return folder, None
+        return folder, _without_super_prefix(None)
     root = get_git_root(folder)
     if root is None or not path.is_relative_to(root):
         return folder, without_git_location()

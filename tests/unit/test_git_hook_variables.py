@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from envdrift.integrations.hook_check import plaintext_files_in_commits, pushed_commits
+from envdrift.utils import git as git_utils
 from envdrift.utils.git import (
     _hook_env,
     get_file_from_git,
@@ -167,6 +168,25 @@ class TestHookGitVariables:
         assert lookup(repo)
 
         assert _super_prefixes_git_received(events) == []
+
+    def test_git_location_for_drops_the_super_prefix_when_no_location_variable_is_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With no location variable exported, the environment was None: this process's own.
+
+        That hands GIT_INTERNAL_SUPER_PREFIX to the git the partial-encryption commands run
+        in the file's folder, and git < 2.40 refuses it in ``update-index`` (#1169).
+        """
+        for name in git_utils.GIT_LOCATION_VARIABLES:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("GIT_INTERNAL_SUPER_PREFIX", "sub/")
+
+        folder, env = git_utils.git_location_for(tmp_path / "app.txt")
+
+        assert folder == tmp_path
+        assert env is not None and "GIT_INTERNAL_SUPER_PREFIX" not in env
+        monkeypatch.delenv("GIT_INTERNAL_SUPER_PREFIX")
+        assert git_utils.git_location_for(tmp_path / "app.txt") == (tmp_path, None)
 
     @_needs_git
     def test_git_internal_super_prefix_does_not_reach_the_pre_push_checks_git(
