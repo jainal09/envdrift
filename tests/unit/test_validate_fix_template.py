@@ -487,6 +487,34 @@ def test_an_uncommented_default_loads_as_the_field_s_default(
     assert line == _DEFAULT_LINES[name]
 
 
+class _LineEndDefaults(BaseSettings):
+    eol: str = "\r\n"
+    banner: str = "a\r\nb"
+    lines: str = "a\nb"
+
+
+def test_a_default_with_a_carriage_return_loads_back_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The template's own lines end in ``\\n``, so a literal carriage return did not survive.
+
+    ``eol: str = "\\r\\n"`` was written in single quotes over two comment lines, and loaded
+    as ``"\\n"`` once they were uncommented. It is written as its escape in double quotes,
+    which python-dotenv reads back. The whole template is uncommented and loaded.
+    """
+    _without_env(monkeypatch, *_LineEndDefaults.model_fields)
+    env_file = tmp_path / ".env"
+    template = template_for(_LineEndDefaults)
+
+    assert "\r" not in template
+    lines = [line for line in template.splitlines() if not line.startswith("# Missing")]
+    env_file.write_bytes("\n".join(line.removeprefix("# ") for line in lines).encode())
+    loaded = _LineEndDefaults(_env_file=env_file)
+
+    assert loaded.model_fields_set == set(_LineEndDefaults.model_fields)
+    assert loaded.model_dump() == _LineEndDefaults(_env_file=None).model_dump()
+
+
 class _UnshownDefaults(BaseSettings):
     model_config = SettingsConfigDict(enable_decoding=False)
 

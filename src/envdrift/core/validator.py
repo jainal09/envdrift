@@ -556,17 +556,19 @@ def _default_spellings(
 def _dotenv_spelling(text: str) -> str | None:
     """``text`` as a .env value python-dotenv reads back as ``text``, or None when none does.
 
-    Bare where that holds, else in single quotes, else in double quotes with ``\\`` and
-    ``"`` escaped. Bare, ``label=changeme #1`` loaded as ``changeme`` and ``sep=, `` as
-    ``,``: a `` #`` starts a comment there, the spaces around a bare value are dropped and
-    quotes around it are taken off. Each spelling is read by python-dotenv itself, as the
-    app reads the file, so one it reads otherwise (``${NAME}``, which it expands) is not
-    shown.
+    Bare where that holds, else in single quotes, else in double quotes with ``\\``,
+    ``"`` and a carriage return escaped. Bare, ``label=changeme #1`` loaded as ``changeme``
+    and ``sep=, `` as ``,``: a `` #`` starts a comment there, the spaces around a bare value
+    are dropped and quotes around it are taken off. Each spelling is read by python-dotenv
+    itself, as the app reads the file, so one it reads otherwise (``${NAME}``, which it
+    expands) is not shown.
     """
     from dotenv import dotenv_values
 
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-    for spelled in (text, f"'{text}'", f'"{escaped}"'):
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r")
+    spellings = (text, f"'{text}'", f'"{escaped}"')
+    # The template's own lines end in "\n": a carriage return is kept only as its escape.
+    for spelled in spellings[2:] if "\r" in text else spellings:
         if dotenv_values(stream=io.StringIO(f"K={spelled}\n")).get("K") == text:
             return spelled
     return None
