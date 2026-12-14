@@ -785,6 +785,18 @@ def _dropped_by_filtering(name: str, schema: SchemaMetadata) -> bool:
     return not _normalize_env_name(name, schema.case_sensitive).startswith(prefix)
 
 
+def _warn_of_filtered(
+    extra: set[str], schema: SchemaMetadata, result: ValidationResult
+) -> set[str]:
+    """Warn of each name of ``extra`` that ``dotenv_filtering`` keeps from the model.
+
+    Gives those names: the model never sees them, so they are not its extras.
+    """
+    dropped = sorted(name for name in extra if _dropped_by_filtering(name, schema))
+    result.warnings.extend(f"Extra variable '{name}' not in schema" for name in dropped)
+    return set(dropped)
+
+
 def _check_extra_vars(
     env_file: EnvFile,
     schema: SchemaMetadata,
@@ -811,9 +823,7 @@ def _check_extra_vars(
     }
     if schema.extra_policy == "forbid":
         extra.update(entry.env_var.name for entry in _unconsumed_field_entries(schema, env_by_name))
-        dropped = sorted(name for name in extra if _dropped_by_filtering(name, schema))
-        extra.difference_update(dropped)
-        result.warnings.extend(f"Extra variable '{name}' not in schema" for name in dropped)
+        extra -= _warn_of_filtered(extra, schema, result)
     if not extra:
         return
     if schema.extra_policy == "forbid":
