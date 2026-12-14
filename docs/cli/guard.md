@@ -249,6 +249,11 @@ means the same on every platform. It passes them as git command-line configurati
 repository stores are not changed. A pattern that a `secrets.providers` command prints is passed on as
 it is.
 
+A stored pattern with a backreference (`\1` to `\9`) gets no second spelling: git-secrets joins its
+patterns into one expression, and a backreference in a second copy fails the whole scan. On macOS such a
+pattern still matches nothing where it uses `\s`, `\S`, `\w` or `\W`. Store it with the POSIX
+classes above for it to match on every platform.
+
 ### `--talisman` / `--no-talisman`
 
 Enable or disable Talisman scanner. Disabled by default.

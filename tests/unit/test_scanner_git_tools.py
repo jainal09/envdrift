@@ -1784,6 +1784,9 @@ class TestPortablePatterns:
         ``(token)\s*=\s*\1`` matched on its own. With its POSIX spelling added, git grep
         ended with "Invalid back reference" and the scan was an error, not a finding. Such a
         pattern stays as it is stored; the test runs the joined patterns through git grep.
+
+        Whether the stored spelling matches is the platform's: macOS's git grep reads no
+        ``\s``, so the line is asserted found only where GNU's regex library reads it.
         """
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
         monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
@@ -1810,7 +1813,10 @@ class TestPortablePatterns:
             text=True,
             check=False,
         )
-        assert (grep.returncode, grep.stdout.strip()) == (0, "app.cfg:1:token = token"), grep.stderr
+        assert grep.returncode in (0, 1), grep.stderr
+        assert grep.stderr == ""
+        if sys.platform.startswith("linux"):
+            assert grep.stdout.strip() == "app.cfg:1:token = token"
 
     # The secret access key pattern `git secrets --register-aws` stores.
     _AWS_SECRET_KEY = (
