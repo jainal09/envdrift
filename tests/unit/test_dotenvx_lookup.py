@@ -67,15 +67,19 @@ def test_looking_for_dotenvx_does_not_fail_on_a_home_it_cannot_write(no_dotenvx:
     assert DotenvxWrapper().is_installed() is False
 
 
-@pytest.mark.parametrize("blocked", [False, True], ids=["fresh-home", "home-it-cannot-write"])
+@pytest.mark.parametrize(
+    ("blocked", "auto_install"),
+    [(False, False), (True, False), (True, True)],
+    ids=["fresh-home", "home-it-cannot-write", "auto-install-to-a-home-it-cannot-write"],
+)
 def test_looking_for_sops_creates_nothing_and_fails_on_no_home(
-    no_dotenvx: Path, monkeypatch, blocked: bool
+    no_dotenvx: Path, monkeypatch, blocked: bool, auto_install: bool
 ):
     """The sops lookup made the user bin folder too, and crashed where it could not (#1185).
 
     ``encrypt`` with the sops backend asks whether sops is installed: it reports the missing
     binary, with the home as it was, and with no ``NotADirectoryError`` from a home that is
-    a file.
+    a file. Nor from the auto-install, which made its folder outside the errors it reports.
     """
     from typer.testing import CliRunner
 
@@ -86,12 +90,18 @@ def test_looking_for_sops_creates_nothing_and_fails_on_no_home(
         home.write_text("not a folder\n", encoding="utf-8")
         for name in ("HOME", "USERPROFILE", "APPDATA"):
             monkeypatch.setenv(name, str(home))
+    if auto_install:
+        Path("envdrift.toml").write_text(
+            "[encryption.sops]\nauto_install = true\n", encoding="utf-8"
+        )
     Path(".env").write_text("API_TOKEN=value\n", encoding="utf-8")
     before = sorted(no_dotenvx.iterdir())
 
     result = CliRunner().invoke(app, ["encrypt", ".env", "--backend", "sops"])
 
+    out = " ".join(result.output.split()).lower()
     assert result.exit_code == 1, result.output
     assert not isinstance(result.exception, OSError), repr(result.exception)
-    assert "sops is not installed" in " ".join(result.output.split()).lower()
+    assert "sops is not installed" in out
+    assert ("auto-install failed" in out) is auto_install
     assert sorted(no_dotenvx.iterdir()) == before

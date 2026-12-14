@@ -96,11 +96,12 @@ class SopsInstaller:
         if target_path is None:
             target_path = get_sops_path()
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         url = self._get_download_url()
         tmp_path = target_path.with_suffix(target_path.suffix + ".download")
 
         try:
+            # In here, so a folder that cannot be made is an install error too (#1185).
+            target_path.parent.mkdir(parents=True, exist_ok=True)
             # Bounded download (mirrors the dotenvx installer fix, #311): the
             # urlopen timeout caps connect and every socket read, so a server
             # that accepts the connection and then stalls cannot hang
