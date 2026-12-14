@@ -1,5 +1,38 @@
 # Changelog
 
+## [11.1.14](https://github.com/jainal09/envdrift/compare/v11.1.13...v11.1.14) (2026-12-14)
+
+
+### Bug Fixes
+
+* **diff:** mask a sensitive AliasPath field's nested variable, and flag it in the checks ([#1180](https://github.com/jainal09/envdrift/issues/1180)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **git:** keep GIT_INTERNAL_SUPER_PREFIX from the git that hook lookups run ([#1169](https://github.com/jainal09/envdrift/issues/1169)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **guard:** give git-secrets its patterns in a spelling macOS's git grep reads ([#1199](https://github.com/jainal09/envdrift/issues/1199)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **guard:** judge a Kingfisher history finding by its file in the commit it names ([#1047](https://github.com/jainal09/envdrift/issues/1047)) ([7626813](https://github.com/jainal09/envdrift/commit/7626813002db1f3a9138bab7aa827e10aa9e4740))
+* **guard:** read the git history in a Kingfisher history scan, from the repository's root ([7626813](https://github.com/jainal09/envdrift/commit/7626813002db1f3a9138bab7aa827e10aa9e4740))
+* **guard:** report the findings of a Kingfisher scan that validated a secret as live ([7626813](https://github.com/jainal09/envdrift/commit/7626813002db1f3a9138bab7aa827e10aa9e4740))
+* **hooks:** check every pushed commit for plaintext env files in pre-push ([#1168](https://github.com/jainal09/envdrift/issues/1168)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **install:** quote the agent's path in the commands install agent prints ([#1175](https://github.com/jainal09/envdrift/issues/1175)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **sops:** look for the sops binary without creating ~/.local/bin or failing on the home ([#1185](https://github.com/jainal09/envdrift/issues/1185)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **sync:** say why a --check-decryption test failed, not a bare "Decryption: FAILED" ([#1192](https://github.com/jainal09/envdrift/issues/1192)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **validate:** do not show a --fix default the app holds unvalidated in another type ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** fail a deeply nested JSON value instead of crashing ([#1201](https://github.com/jainal09/envdrift/issues/1201)) ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** fail an empty prefixed extra under dotenv_filtering="match_prefix" ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** give no field the value of a name dotenv_filtering drops ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** honor dotenv_filtering in the extra-variable check ([#1166](https://github.com/jainal09/envdrift/issues/1166)) ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** keep a carriage return in a --fix default, as its escape ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** keep the friendly scalar messages for the built-in scalar types ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** quote a --fix default that python-dotenv reads otherwise when bare ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** show a --fix default only as the model's own configuration reads it back ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **validate:** write --fix defaults as text the app reads back ([#1165](https://github.com/jainal09/envdrift/issues/1165)) ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+* **vault-pull:** make git ignore the keys file it writes the private key to ([#1176](https://github.com/jainal09/envdrift/issues/1176)) ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+
+
+### Documentation
+
+* **agents:** fix bugs found along the way in the same PR, and settle on one bot review ([bbead32](https://github.com/jainal09/envdrift/commit/bbead32dc43901f2229ac8d13d1017783d0b428e))
+* **validate:** list the schema shapes validate cannot judge, as known limits ([03eff52](https://github.com/jainal09/envdrift/commit/03eff52e38e2c9e15f95a06285ffb5fcdd0f65e2))
+
 ## [11.1.13](https://github.com/jainal09/envdrift/compare/v11.1.12...v11.1.13) (2026-12-09)
 
 
