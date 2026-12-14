@@ -191,6 +191,36 @@ def test_a_folder_the_config_ignores_is_still_let_through(repo: Path) -> None:
     assert plaintext_files_in_commits([head]) == []
 
 
+def _partial_config(enabled: str) -> str:
+    return (
+        f"[partial_encryption]\nenabled = {enabled}\n\n"
+        "[[partial_encryption.environments]]\n"
+        'name = "production"\nclear_file = ".env.public"\n'
+        'secret_file = ".env.production.secret"\ncombined_file = ".env.production"\n'
+    )
+
+
+def test_a_clear_file_is_found_when_partial_encryption_is_off(repo: Path) -> None:
+    """A ``clear_file`` counts only with ``[partial_encryption] enabled``, as for the guard."""
+    head = _commit({"envdrift.toml": _partial_config("false"), ".env.public": _PLAIN})
+
+    assert plaintext_files_in_commits([head]) == [
+        f"commit {head[:12]} holds the plaintext env file .env.public"
+    ]
+
+
+def test_pre_push_check_refuses_the_push_when_enabled_is_not_a_boolean(repo: Path) -> None:
+    """The guard refuses ``enabled = "false"`` (#945): the push is refused, not let through."""
+    head = _commit({"envdrift.toml": _partial_config('"false"'), ".env.public": _PLAIN})
+
+    result = CliRunner().invoke(app, ["pre-push-check"], input=_push_line(head))
+
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1, out
+    assert "cannot check the commits being pushed" in out
+    assert "[partial_encryption] enabled" in out
+
+
 def test_a_mapped_env_file_with_its_own_name_is_found(repo: Path) -> None:
     config = (
         '[vault]\nprovider = "aws"\n\n[vault.aws]\nregion = "us-east-1"\n\n'

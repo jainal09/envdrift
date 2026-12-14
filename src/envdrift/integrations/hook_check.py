@@ -14,7 +14,9 @@ from envdrift.config import (
     ConfigNotFoundError,
     EnvdriftConfig,
     GitHookCheckConfig,
+    PartialEncryptionEnvironmentConfig,
     find_config,
+    partial_encryption_enabled,
 )
 from envdrift.integrations.precommit import verify_hooks_installed
 from envdrift.utils.git import without_git_location
@@ -793,6 +795,18 @@ def pushed_commits(ref_lines: str) -> list[str]:
     return list(dict.fromkeys(commits))
 
 
+def _partial_environments(config: EnvdriftConfig) -> list[PartialEncryptionEnvironmentConfig]:
+    """The ``[partial_encryption]`` environments, when it is enabled: as the guard reads them.
+
+    An ``enabled`` that is not a boolean refuses the push, as it fails the guard (#945).
+    """
+    try:
+        enabled = partial_encryption_enabled(config.partial_encryption)
+    except ValueError as exc:
+        raise PushRangeError(str(exc)) from exc
+    return list(config.partial_encryption.environments) if enabled else []
+
+
 def _env_file_rules() -> tuple[NativeScanner, dict[str, list[str]]]:
     """The pre-commit guard's rules for which files must be encrypted, from envdrift.toml.
 
@@ -812,7 +826,7 @@ def _env_file_rules() -> tuple[NativeScanner, dict[str, list[str]]]:
     scanner = NativeScanner(
         additional_ignore_patterns=guard.ignore_paths,
         allowed_clear_files=[
-            env.clear_file for env in config.partial_encryption.environments if env.clear_file
+            env.clear_file for env in _partial_environments(config) if env.clear_file
         ],
         mapped_env_files=[
             str(Path(mapping.folder_path) / mapping.env_file)

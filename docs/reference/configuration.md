@@ -420,9 +420,10 @@ refuses the push and is named with the file. A later commit that encrypts the fi
 does not take the plaintext out of the history, so a commit made with
 `git commit --no-verify` has to be rewritten (`git commit --amend`, `git rebase -i`)
 before it can be pushed. The same files are let through as before commit: `.env.example`,
-`.env.sample` and `.env.template`, `.clear` files and a configured `clear_file`, the
-paths in `[guard] ignore_paths`, and the ones `[guard.ignore_rules]` lists for
-`unencrypted-env-file` (`unencrypted-secret-file` for a `.secret` file). The commits
+`.env.sample` and `.env.template`, `.clear` files and, with `[partial_encryption]`
+enabled, a configured `clear_file`, the paths in `[guard] ignore_paths`, and the ones
+`[guard.ignore_rules]` lists for `unencrypted-env-file` (`unencrypted-secret-file` for
+a `.secret` file). The commits
 checked are the ones the remote ref does not have yet (for a new branch or tag, the ones
 on no remote-tracking ref). A push envdrift cannot work out the commits of is refused.
 The rest of the hook still gets git's ref lines on its standard input.
