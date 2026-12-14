@@ -45,7 +45,9 @@ jobs:
   integration-tests:
     name: Integration Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The job takes 15 to 25 minutes since it runs every `integration` test (#1220). At a
+    # limit of 25, a job that had passed every step was cancelled as it finished.
+    timeout-minutes: 40
 
     strategy:
       fail-fast: false

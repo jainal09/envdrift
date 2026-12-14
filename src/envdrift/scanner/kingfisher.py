@@ -19,6 +19,7 @@ This module provides:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess  # nosec B404
@@ -38,6 +39,7 @@ from envdrift.scanner.base import (
 )
 from envdrift.scanner.patterns import hash_secret, redact_secret
 from envdrift.scanner.rule_severity import rule_severity
+from envdrift.scanner.trufflehog import _scan_targets
 from envdrift.utils.deadline import run_tool
 from envdrift.utils.git import without_git_location
 
@@ -134,13 +136,56 @@ def _map_severity(rule_id: str, rule_name: str, matched: str = "") -> FindingSev
     return FindingSeverity.HIGH
 
 
-def _finding_path(finding: dict[str, Any], base_path: Path) -> Path:
-    """The file a finding is in; a relative path in the report is resolved against ``base_path``."""
+def _finding_path(finding: dict[str, Any], base_path: Path, *, in_history: bool = False) -> Path:
+    """The file a finding is in; a relative path in the report is resolved against ``base_path``.
+
+    A history finding keeps the path its commit held: a link made since is not followed, so
+    the engine reads that path of the commit (#1014).
+    """
     path_str = finding.get("path", "")
     if not path_str:
         return base_path
     file_path = Path(path_str)
-    return file_path if file_path.is_absolute() else (base_path / path_str).resolve()
+    if file_path.is_absolute():
+        return file_path
+    if in_history:
+        return Path(os.path.normpath((base_path / path_str).absolute()))
+    return (base_path / path_str).resolve()
+
+
+def _and(error: str, unscanned: list[str]) -> str:
+    """``error`` with why each path of ``unscanned`` could not be scanned.
+
+    A scan that ends early on one path still names the others it could not take, so one run
+    says everything there is to fix.
+    """
+    return "; ".join([error, *unscanned])
+
+
+def _commit_of(finding: dict[str, Any]) -> str | None:
+    """The commit Kingfisher read a history finding from; None for a finding in today's files.
+
+    The report names it at ``git_metadata.commit.id``. The parser read none of it, so the
+    engine judged a secret of an old commit by today's file (#1047).
+    """
+    metadata = finding.get("git_metadata")
+    commit = metadata.get("commit") if isinstance(metadata, dict) else None
+    commit_id = commit.get("id") if isinstance(commit, dict) else None
+    return commit_id if isinstance(commit_id, str) and commit_id else None
+
+
+# What a report says of a credential that Kingfisher's validation found live: the ``outcome``
+# of 2.x, and the ``status`` words of 2.x ("Active Credential") and of earlier reports.
+_LIVE_OUTCOMES = frozenset({"verified_active"})
+_LIVE_STATUSES = frozenset(
+    {"active credential", "valid", "validated", "verified", "active", "successful", "passed"}
+)
+
+
+def _is_live(validation: dict[str, Any]) -> bool:
+    """Whether the report's ``validation`` says the credential was checked and is live."""
+    outcome = str(validation.get("outcome", "")).lower()
+    return outcome in _LIVE_OUTCOMES or str(validation.get("status", "")).lower() in _LIVE_STATUSES
 
 
 def _load_findings(report_path: Path) -> list[Any] | None:
@@ -385,8 +430,22 @@ class KingfisherScanner(ScannerBackend):
 
         all_findings: list[ScanFinding] = []
         total_files = 0
+        # Kingfisher reads the history only of a repository whose root it is given: for a
+        # folder below the root it read none, and the scan passed for a clean history. So a
+        # history scan runs on the repository of each path, once, as the other history
+        # scanners do, and a path with no history to read is an error (#1047).
+        targets, unscanned = _scan_targets(paths, include_git_history=include_git_history)
 
-        for path in paths:
+        def stopped(error: str) -> ScanResult:
+            """The result of a scan that ends early: what it found, and every error it has."""
+            return ScanResult(
+                scanner_name=self.name,
+                findings=all_findings,
+                error=_and(error, unscanned),
+                duration_ms=int((time.time() - start_time) * 1000),
+            )
+
+        for path in targets:
             if not path.exists():
                 continue
 
@@ -398,12 +457,7 @@ class KingfisherScanner(ScannerBackend):
                 ) as report_file:
                     report_path = Path(report_file.name)
             except OSError as e:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    error=f"Failed to create temp file: {e}",
-                    duration_ms=int((time.time() - start_time) * 1000),
-                )
+                return stopped(f"Failed to create temp file: {e}")
 
             try:
                 # Build command with maximum detection options
@@ -444,8 +498,6 @@ class KingfisherScanner(ScannerBackend):
                     "--exclude",
                     "node_modules",
                     "--exclude",
-                    ".git",
-                    "--exclude",
                     "__pycache__",
                     "--exclude",
                     ".pytest_cache",
@@ -467,11 +519,13 @@ class KingfisherScanner(ScannerBackend):
                     ".ruff_cache",
                 ]
 
-                # Git history scanning
+                # Git history scanning. Kingfisher reads the history from the repository's
+                # .git folder: with the folder itself excluded it read none, and a history
+                # scan reported no history finding (#1047). The files in it stay unscanned.
                 if include_git_history:
-                    args.extend(["--git-history", "full"])
+                    args.extend(["--git-history", "full", "--exclude", "**/.git/**"])
                 else:
-                    args.extend(["--git-history", "none"])
+                    args.extend(["--git-history", "none", "--exclude", ".git"])
 
                 # Secret validation
                 if not self._validate_secrets:
@@ -490,7 +544,8 @@ class KingfisherScanner(ScannerBackend):
                     args.extend(["--min-entropy", str(self._min_entropy)])
 
                 # Run scan
-                # Note: Kingfisher uses exit code 200 for "findings detected"
+                # Note: Kingfisher uses exit code 200 for "findings detected", and 205 when
+                # its validation found one of them live
                 result = run_tool(
                     args,
                     capture_output=True,
@@ -502,25 +557,19 @@ class KingfisherScanner(ScannerBackend):
                     env=without_git_location(),
                 )
 
-                # Exit codes: 0 = no findings, 200 = findings detected, others = error
-                if result.returncode not in (0, 200):
+                # Exit codes: 0 = no findings, 200 = findings detected, 205 = findings of
+                # which validation found at least one live, others = error. 205 was taken
+                # for an error, so a scan that found a live credential reported no finding.
+                if result.returncode not in (0, 200, 205):
                     error_msg = (
                         result.stderr.strip() if result.stderr else f"Exit code {result.returncode}"
                     )
-                    return ScanResult(
-                        scanner_name=self.name,
-                        findings=all_findings,
-                        error=f"Kingfisher error: {error_msg}",
-                        duration_ms=int((time.time() - start_time) * 1000),
-                    )
+                    return stopped(f"Kingfisher error: {error_msg}")
 
                 findings_list = _load_findings(report_path)
                 if findings_list is None:
-                    return ScanResult(
-                        scanner_name=self.name,
-                        findings=all_findings,
-                        error=f"Kingfisher wrote a report for {path} that envdrift cannot parse",
-                        duration_ms=int((time.time() - start_time) * 1000),
+                    return stopped(
+                        f"Kingfisher wrote a report for {path} that envdrift cannot parse"
                     )
                 # Count unique files with findings
                 files_with_findings = {
@@ -539,21 +588,10 @@ class KingfisherScanner(ScannerBackend):
                     )
 
             except subprocess.TimeoutExpired:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    error=f"Scan timed out for {path}",
-                    duration_ms=int((time.time() - start_time) * 1000),
-                )
+                return stopped(f"Scan timed out for {path}")
             except Exception as e:
-                return ScanResult(
-                    scanner_name=self.name,
-                    findings=all_findings,
-                    # A report envdrift cannot parse is named as such, not as an exception.
-                    error=str(e)
-                    if isinstance(e, UnparsableReportError)
-                    else f"{type(e).__name__}: {e}",
-                    duration_ms=int((time.time() - start_time) * 1000),
+                return stopped(
+                    str(e) if isinstance(e, UnparsableReportError) else f"{type(e).__name__}: {e}"
                 )
             finally:
                 # Clean up temp report file
@@ -564,6 +602,7 @@ class KingfisherScanner(ScannerBackend):
             scanner_name=self.name,
             findings=all_findings,
             files_scanned=total_files,
+            error="; ".join(unscanned) if unscanned else None,
             duration_ms=int((time.time() - start_time) * 1000),
         )
 
@@ -581,7 +620,8 @@ class KingfisherScanner(ScannerBackend):
             rule = item.get("rule", {})
             finding = item.get("finding", {})
 
-            file_path = _finding_path(finding, base_path)
+            commit_sha = _commit_of(finding)
+            file_path = _finding_path(finding, base_path, in_history=commit_sha is not None)
 
             # Get the secret snippet and redact it
             snippet = finding.get("snippet", "")
@@ -599,16 +639,7 @@ class KingfisherScanner(ScannerBackend):
             severity = _map_severity(rule_id, rule_name, str(raw_secret or snippet))
 
             # Get validation status - use allowlist for verified status
-            validation = finding.get("validation", {})
-            validation_status = validation.get("status", "unknown").lower()
-            is_verified = validation_status in (
-                "valid",
-                "validated",
-                "verified",
-                "active",
-                "successful",
-                "passed",
-            )
+            is_verified = _is_live(finding.get("validation", {}))
 
             # Get confidence and entropy
             confidence = finding.get("confidence", "medium")
@@ -625,6 +656,7 @@ class KingfisherScanner(ScannerBackend):
                 severity=severity,
                 secret_preview=redacted,
                 secret_hash=secret_hash,
+                commit_sha=commit_sha,
                 entropy=entropy,
                 verified=is_verified,
                 scanner=self.name,
