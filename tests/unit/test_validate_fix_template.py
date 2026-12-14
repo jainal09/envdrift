@@ -31,6 +31,7 @@ from pydantic import (
     SecretStr,
     ValidationError,
     create_model,
+    field_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typer.testing import CliRunner
@@ -592,6 +593,107 @@ def test_a_default_python_dotenv_expands_in_every_spelling_is_not_shown(
 
     assert template[template.index("# data_dir=") - 1] == _NOT_SHOWN
     assert "ENVDRIFT_NO_SUCH_VARIABLE" not in "\n".join(template)
+
+
+class _HexBytesDefault(BaseSettings):
+    model_config = SettingsConfigDict(val_json_bytes="hex")
+
+    blob: bytes = b"ab"
+
+
+class _HexBytesBothWaysDefault(BaseSettings):
+    model_config = SettingsConfigDict(val_json_bytes="hex", ser_json_bytes="hex")
+
+    blob: bytes = b"ab"
+
+
+class _Base64BytesDefault(BaseSettings):
+    model_config = SettingsConfigDict(val_json_bytes="base64")
+
+    blob: bytes = b"ab"
+
+
+class _UpperCasedUnvalidatedDefault(BaseSettings):
+    model_config = SettingsConfigDict(str_to_upper=True, validate_default=False)
+
+    blob: str = "abc"
+
+
+class _StrippedUnvalidatedDefault(BaseSettings):
+    model_config = SettingsConfigDict(str_strip_whitespace=True, validate_default=False)
+
+    blob: str = " x "
+
+
+class _ValidatorOverUnvalidatedDefault(BaseSettings):
+    model_config = SettingsConfigDict(validate_default=False)
+
+    blob: str = "abc"
+
+    @field_validator("blob")
+    @classmethod
+    def _doubled(cls, value: str) -> str:
+        return value * 2
+
+
+@pytest.mark.parametrize(
+    ("settings", "old_line"),
+    [
+        # ``ab`` is hex for one byte there: the app loaded b"\xab", with no error.
+        (_HexBytesDefault, "blob=ab"),
+        (_HexBytesBothWaysDefault, "blob=ab"),
+        (_Base64BytesDefault, "blob=ab"),
+        # The app holds these defaults as written, and changes the text it reads.
+        (_UpperCasedUnvalidatedDefault, "blob=abc"),
+        (_StrippedUnvalidatedDefault, "blob=' x '"),
+        (_ValidatorOverUnvalidatedDefault, "blob=abc"),
+    ],
+    ids=["hex", "hex-both-ways", "base64", "upper-cased", "stripped", "field-validator"],
+)
+def test_a_default_the_model_s_own_configuration_reads_otherwise_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: type[BaseSettings], old_line: str
+) -> None:
+    """The text was checked against the field's type alone, not as the model reads it.
+
+    With ``val_json_bytes="hex"`` the template wrote ``# blob=ab`` for ``b"ab"``, and the
+    app that uncommented it ran with ``b"\xab"``. Each of these lines loads as another
+    value, or stops the app: the template gives the name with no value.
+    """
+    _without_env(monkeypatch, "blob")
+    env_file = tmp_path / ".env"
+    env_file.write_text(old_line + "\n", encoding="utf-8")
+    default = settings(_env_file=None).blob  # pyrefly: ignore[missing-attribute]
+    try:
+        assert settings(_env_file=env_file).blob != default  # pyrefly: ignore[missing-attribute]
+    except ValidationError:
+        pass
+
+    template = template_for(settings).splitlines()
+
+    assert template[template.index("# blob=") - 1] == _NOT_SHOWN
+    assert old_line not in "\n".join(template)
+
+
+class _UpperCasedDefault(BaseSettings):
+    model_config = SettingsConfigDict(str_to_upper=True)
+
+    blob: str = "abc"
+
+
+def test_a_default_the_model_s_own_configuration_reads_back_is_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text the model reads back as the default it holds is still shown.
+
+    ``BaseSettings`` validates a default, so this model holds ``ABC`` and reads ``abc`` as
+    ``ABC`` too.
+    """
+    _without_env(monkeypatch, "blob")
+    env_file = tmp_path / ".env"
+    env_file.write_text("blob=abc\n", encoding="utf-8")
+    assert _UpperCasedDefault(_env_file=env_file).blob == _UpperCasedDefault(_env_file=None).blob
+
+    assert "# blob=abc" in template_for(_UpperCasedDefault).splitlines()
 
 
 class _RejectedDefault(BaseSettings):

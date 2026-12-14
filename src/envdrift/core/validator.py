@@ -72,6 +72,7 @@ from envdrift.core.encryption import EncryptionDetector, is_dotenvx_public_key_v
 from envdrift.core.env_semantics import (
     DEFAULT_DECODE_OPTIONS,
     EnvDecodeOptions,
+    _adapter_type,
     _peel_annotation_step,
     _resolve_adapter,
     _root_model_field,
@@ -574,6 +575,64 @@ def _dotenv_spelling(text: str) -> str | None:
     return None
 
 
+_SCALAR_NOUNS = ((bool, "boolean"), (int, "integer"), (float, "float"))
+
+
+def _scalar_noun(tp: Any) -> str | None:
+    """What a value of ``tp`` is called, when ``tp`` is one of the built-in scalar types.
+
+    By identity, not by name: a model class named ``int`` is no integer, and the message
+    for a scalar quotes the value where the model's own may name none (#1201).
+    """
+    inner, _ = _unwrap_annotation(tp)
+    return next((noun for scalar, noun in _SCALAR_NOUNS if inner is scalar), None)
+
+
+def _model_config_adapter(
+    fm: FieldMetadata, schema: SchemaMetadata
+) -> pydantic.TypeAdapter[Any] | None:
+    """An adapter for ``fm``'s type under the settings model's own configuration, if any.
+
+    A model validates a field of a plain type under its configuration (``val_json_bytes``,
+    ``str_to_upper``, ...), which an adapter of the type alone does not carry. None with
+    no model class, and for a type that brings its own configuration (a model, a dataclass
+    or a ``TypedDict``): pydantic gives those no other.
+    """
+    if schema.model_class is None:
+        return None
+    try:
+        return pydantic.TypeAdapter(
+            _adapter_type(fm.field_type, fm.type_metadata), config=schema.model_class.model_config
+        )
+    except Exception:  # pydantic refuses a configuration for a type that has its own
+        return None
+
+
+def _model_reads_back(
+    fm: FieldMetadata, schema: SchemaMetadata, text: str, options: EnvDecodeOptions
+) -> bool:
+    """Whether ``text`` is still ``fm``'s default once the model's own configuration reads it.
+
+    The type alone took ``ab`` for ``blob: bytes = b"ab"``. Under ``val_json_bytes="hex"``
+    the app read that text as ``b"\\xab"``, and under ``str_to_upper`` it read ``abc`` as
+    ``ABC``, which is not a default the model holds unvalidated. A check of the model's own
+    (a field or model validator) can change what is read too, and is not run here: a default
+    the model holds unvalidated is not shown beside one.
+    """
+    if not fm.default_validated and schema.has_own_checks:
+        return False
+    adapter = _model_config_adapter(fm, schema)
+    if adapter is None:
+        return True
+    given = coerce_env_value(
+        fm.field_type, text, fm.type_metadata, replace(options, skip_post_decode=True)
+    )
+    if given.status != "skip":
+        return False
+    held = adapter.validate_python(fm.default) if fm.default_validated else fm.default
+    return adapter.validate_python(given.value) == held
+
+
 def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
     """The .env text the app reads back as ``fm``'s default, or None when validate finds none.
 
@@ -585,8 +644,9 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
     default as the model holds it: validated, as ``BaseSettings`` does, or as it is written
     where the field turns that off (``count: int = Field("5", validate_default=False)`` is
     the text, and ``count=5`` would load as the integer). A type of
-    the app's own can raise anything there: its default is not shown. The text is written
-    as python-dotenv reads it back (``_dotenv_spelling``).
+    the app's own can raise anything there: its default is not shown. The model's own
+    configuration must read the text back as the default too (``_model_reads_back``). The
+    text is written as python-dotenv reads it back (``_dotenv_spelling``).
     """
     adapter = _resolve_adapter(fm.field_type, fm.type_metadata)
     if adapter is None:
@@ -598,7 +658,9 @@ def _default_text(fm: FieldMetadata, schema: SchemaMetadata) -> str | None:
         held = adapter.validate_python(fm.default) if fm.default_validated else fm.default
         for text in _default_spellings(adapter, fm.default, held):
             read = coerce_env_value(fm.field_type, text, fm.type_metadata, options)
-            if read.status == "ok" and read.value == held:
+            if read.status != "ok" or read.value != held:
+                continue
+            if _model_reads_back(fm, schema, text, options):
                 return _dotenv_spelling(text)
     except Exception:  # validating, serializing or comparing a value of the app's own type
         return None
@@ -5343,13 +5405,9 @@ class Validator:
 
         # Keep envdrift's friendly messages for the plain scalar types; fall
         # back to pydantic's own message everywhere else.
-        type_name = getattr(expected_type, "__name__", str(expected_type))
-        if type_name == "int":
-            return f"Expected integer, got '{value}'"
-        if type_name == "float":
-            return f"Expected float, got '{value}'"
-        if type_name == "bool":
-            return f"Expected boolean, got '{value}'"
+        noun = _scalar_noun(expected_type)
+        if noun is not None:
+            return f"Expected {noun}, got '{value}'"
         return coerced.error or "invalid value"
 
     def generate_fix_template(self, result: ValidationResult, schema: SchemaMetadata) -> str:

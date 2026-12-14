@@ -3109,6 +3109,40 @@ def test_a_deeply_nested_json_value_gets_the_app_s_verdict(
     assert "[[" not in " ".join(result.type_errors.values())
 
 
+class _NamedLikeAScalar(BaseModel):
+    """A model the field's own message is kept for: only its name is a scalar's."""
+
+    items: list[Any] = Field(default_factory=list)
+
+
+_NamedLikeAScalar.__name__ = "int"
+
+
+class _ScalarNamedModelSettings(BaseSettings):
+    deep: _NamedLikeAScalar = Field(default_factory=_NamedLikeAScalar)
+
+
+def test_a_model_named_like_a_scalar_keeps_the_message_that_names_no_value(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The friendly scalar message went by the type's name, and quotes the value (#1201).
+
+    A model class named ``int`` got ``Expected integer, got '[[[[...'`` for a value nested
+    too deeply to parse, in place of the message that names no value. The scalar messages
+    are for the built-in types themselves.
+    """
+    _without_env(monkeypatch, "DEEP")
+    text = f"DEEP={_nested_list(200000)}\n"
+    assert _app_loads(_ScalarNamedModelSettings, tmp_path, text) is False
+
+    result = _validate(_ScalarNamedModelSettings, text)
+
+    message = " ".join(result.type_errors["deep"].split())
+    assert result.valid is False
+    assert "nested too deeply to parse" in message, message[:200]
+    assert "[[" not in message, message[:200]
+
+
 @pytest.mark.parametrize(
     ("settings_cls", "lines", "app_loads"),
     [

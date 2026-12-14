@@ -518,7 +518,10 @@ default is printed by pydantic only as its mask, which is no such text. Nor has 
 of a type `validate` does not check (`Any`) one, a complex default under
 `enable_decoding=False`, a text python-dotenv expands (`${NAME}`), or a default the field
 keeps unvalidated in another type than its own (`Field("5", validate_default=False)` on an
-`int`). The line is then written with no value, under a comment:
+`int`). The model's own configuration has to read the text back as the default too: under
+`val_json_bytes="hex"` the app reads `ab` as one byte, not as `b"ab"`, so that default is not
+shown. Nor is a default the model keeps unvalidated when it has a validator of its own, which
+can change the text it reads. The line is then written with no value, under a comment:
 
 ```text
 # default: not shown (validate found no .env text the app reads back as it)
