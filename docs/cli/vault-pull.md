@@ -42,6 +42,9 @@ envdrift vault-pull ./services/myapp my-secret-name --env production \
 This fetches `my-secret-name`, writes `DOTENV_PRIVATE_KEY_PRODUCTION` to
 `./services/myapp/.env.keys`, and decrypts `./services/myapp/.env.production`.
 
+If the `.env.<env>` file has no encrypted values, `vault-pull` still writes the
+key, leaves the file unchanged, prints a `Nothing to decrypt` warning, and exits 0.
+
 For a custom dotenv filename, pass `--env-file` while keeping `--env` as the key
 suffix:
 
