@@ -155,7 +155,7 @@ def validate(
         )
 
         # Print result
-        print_validation_result(result, env_file, schema_meta, verbose=verbose)
+        print_validation_result(result, env_file, schema_meta, verbose=verbose, fix=fix)
 
         # Generate fix template if requested
         if fix and not result.valid:
