@@ -238,7 +238,7 @@ jobs:
           cache-dependency-path: envdrift-agent/go.sum
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Pinned (not "latest"): "latest" makes the action fetch its
           # version-mapping config from raw.githubusercontent.com on every run,
