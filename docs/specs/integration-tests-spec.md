@@ -73,7 +73,7 @@ the envdrift CLI at `http://localhost:4566` with the dummy credentials
 services:
   vault:
     # Keep the image pin in sync with tests/docker-compose.test.yml.
-    image: hashicorp/vault:2.2.2
+    image: hashicorp/vault:2.2.3
     user: root
     ports:
       - "8200:8200"

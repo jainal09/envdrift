@@ -77,7 +77,7 @@ jobs:
           --health-start-period=10s
 
       vault:
-        image: hashicorp/vault:2.2.2 # Keep in sync with tests/docker-compose.test.yml
+        image: hashicorp/vault:2.2.3 # Keep in sync with tests/docker-compose.test.yml
         ports:
           - 8200:8200
         env:
