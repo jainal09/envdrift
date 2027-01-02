@@ -140,3 +140,28 @@ def test_a_line_with_many_trailing_spaces_is_read_in_one_pass() -> None:
     assert _pattern(b"foo\\" + spaces) == b"foo\\ "
 
     assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a line break is not a valid Windows file name character"
+)
+@pytest.mark.parametrize("break_char", ["\n", "\r"], ids=["newline", "carriage-return"])
+def test_a_name_with_a_line_break_is_refused_before_anything_is_written(
+    tmp_path: Path, break_char: str
+) -> None:
+    """A pattern is one line, so a name holding a line break has no exact entry.
+
+    Written as it was, ``dir<newline>foo/.env.keys`` became the two patterns
+    ``dir`` and ``foo/.env.keys``: the first ignores an unrelated folder, the
+    key file itself stayed stageable, and the broken lines stayed in
+    ``.gitignore`` after the stageable check reported it.
+    """
+    repo = _repo(tmp_path)
+    gitignore = repo / ".gitignore"
+    gitignore.write_text("node_modules\n", encoding="utf-8")
+    path = repo / f"dir{break_char}foo" / ".env.keys"
+
+    with pytest.raises(OSError, match="line break"):
+        ensure_gitignore_entries([path])
+
+    assert gitignore.read_text(encoding="utf-8") == "node_modules\n"
