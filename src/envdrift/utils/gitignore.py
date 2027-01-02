@@ -167,7 +167,20 @@ def gitignore_escape(name: str) -> str:
     spaces. Written as it is, ``config/[prod]/.env.keys`` is a character class that
     matches ``config/p/.env.keys`` but not the folder ``[prod]``, so the private key it
     was meant to hide stayed stageable. Each of those is escaped with a backslash.
+
+    Raises:
+        OSError: ``name`` holds a newline or carriage return. A pattern is one
+            line, so such a name cannot be written exactly: written as it is,
+            the line break splits the entry into two patterns, the first of
+            which can ignore an unrelated path while the file itself stays
+            stageable. Refusing, with the error type callers already stop on,
+            keeps the broken entry out of ``.gitignore``.
     """
+    if "\n" in name or "\r" in name:
+        raise OSError(
+            f"a .gitignore entry cannot name {name!r}: it holds a line break, "
+            "so no single pattern matches it exactly"
+        )
     escaped = "".join(f"\\{char}" if char in "*?[\\" else char for char in name)
     if escaped[:1] in ("#", "!"):
         escaped = f"\\{escaped}"
