@@ -39,6 +39,12 @@ def ensure_gitignore_entries(
 
     Returns:
         List of entries added, as written in their .gitignore files.
+
+    Raises:
+        OSError: a path's name holds a newline or carriage return, which no
+            single ``.gitignore`` pattern can match exactly
+            (:func:`gitignore_escape`), or ``.gitignore`` could not be read
+            or written.
     """
     added: list[str] = []
     located = [_located(Path(path), follow_symlinks) for path in paths]
