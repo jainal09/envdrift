@@ -631,6 +631,14 @@ Summary: 3 error(s), 0 warning(s)
 Run with --fix to generate template for missing variables.
 ```
 
+That hint is printed only when the report failed, variables are missing, and
+`--fix` was not already passed. `--fix` writes a template for those missing
+variables and does not repeat the hint. A failure with no missing variables
+(for example only type errors or forbidden extra variables) does not offer
+the hint, because there is no template to write. Unencrypted secrets are
+reported as warnings (use `envdrift encrypt --check` for strict enforcement).
+Extra-variable warnings are listed in name order.
+
 ### CI/CD Pipeline
 
 ```yaml

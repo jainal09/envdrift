@@ -115,17 +115,19 @@ def print_validation_result(
     env_path: Path,
     schema: SchemaMetadata,
     verbose: bool = False,
+    fix: bool = False,
 ) -> None:
     """
     Render a formatted validation report for an environment file against a schema using Rich console output.
 
-    Prints a header with the environment path and schema, then a PASS or FAIL status. When validation fails, prints any of the following sections as applicable: missing required variables (with schema descriptions when available), extra variables, unencrypted secrets, type errors, warnings, and — when `verbose` is true — missing optional variables (with defaults when available). Finally prints a summary of error and warning counts and a short hint to run with --fix.
+    Prints a header with the environment path and schema, then a PASS or FAIL status. When validation fails, prints any of the following sections as applicable: missing required variables (with schema descriptions when available), extra variables, unencrypted secrets, type errors, warnings, and — when `verbose` is true — missing optional variables (with defaults when available). Finally prints a summary of error and warning counts. When the report failed, variables are missing, and `fix` is false, prints a short hint to run with --fix. `--fix` writes a template only in that case, so the hint is omitted once it has already been passed and when no variables are missing (for example only type errors, extra variables or unencrypted secrets).
 
     Parameters:
         result (ValidationResult): Validation outcome containing flags and lists of issues.
         env_path (Path): Filesystem path to the validated environment file.
         schema (SchemaMetadata): Schema metadata used for validation (fields, descriptions, defaults).
         verbose (bool): If true, include missing optional variables and their default information.
+        fix (bool): If true, `--fix` already ran for this report, so do not offer it again.
     """
     # Header
     console.print()
@@ -207,8 +209,16 @@ def print_validation_result(
     if err_count > 0 or warn_count > 0:
         console.print(f"[bold]Summary:[/bold] {err_count} error(s), {warn_count} warning(s)")
         console.print()
-    if err_count > 0:
+    # --fix writes a template only for a failed report that is missing variables.
+    if _should_show_fix_hint(result, fix):
         console.print("[dim]Run with --fix to generate template for missing variables.[/dim]")
+
+
+def _should_show_fix_hint(result: ValidationResult, fix: bool) -> bool:
+    """Whether to show the ``--fix`` hint for this report."""
+    if fix or result.valid:
+        return False
+    return bool(result.missing_required or result.missing_optional)
 
 
 def _default_label(field_meta: FieldMetadata | None) -> str:
