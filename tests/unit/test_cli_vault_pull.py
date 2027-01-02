@@ -191,6 +191,51 @@ class TestVaultPullSingleSecret:
 
     @patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
     @patch("envdrift.vault.get_vault_client")
+    def test_pull_plaintext_file_reports_nothing_to_decrypt(
+        self,
+        mock_get_client,
+        mock_resolve_backend,
+        tmp_path,
+        monkeypatch,
+    ):
+        """#1189: vault-pull reports a no-op (not 'Decrypted') on a plaintext file."""
+        from envdrift.encryption.dotenvx import DotenvxEncryptionBackend
+
+        mock_get_client.return_value = _make_client("DOTENV_PRIVATE_KEY_PRODUCTION=abc123secret")
+        backend = DotenvxEncryptionBackend()
+        monkeypatch.setattr(backend, "is_installed", lambda: True)
+        mock_resolve_backend.return_value = (backend, EncryptionProvider.DOTENVX, None)
+
+        env_file = tmp_path / ".env.production"
+        env_file.write_text("APP_NAME=plainvalue\n", encoding="utf-8")
+
+        result = runner.invoke(
+            app,
+            [
+                "vault-pull",
+                str(tmp_path),
+                "my-secret",
+                "--env",
+                "production",
+                "-p",
+                "azure",
+                "--vault-url",
+                "https://myvault.vault.azure.net/",
+            ],
+        )
+
+        out = " ".join(result.output.split())
+        assert result.exit_code == 0, out
+        assert "DOTENV_PRIVATE_KEY_PRODUCTION=abc123secret" in (tmp_path / ".env.keys").read_text(
+            encoding="utf-8"
+        )
+        assert env_file.read_text(encoding="utf-8") == "APP_NAME=plainvalue\n"
+        assert "[WARN] Nothing to decrypt:" in out
+        assert "has no encrypted values." in out
+        assert "Decrypted" not in out
+
+    @patch("envdrift.cli_commands.encryption_helpers.resolve_encryption_backend")
+    @patch("envdrift.vault.get_vault_client")
     def test_pull_decrypts_custom_env_file(
         self,
         mock_get_client,

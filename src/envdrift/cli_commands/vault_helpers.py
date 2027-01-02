@@ -804,7 +804,10 @@ def _decrypt_pull_target(
         message = f"{result.message}{_undo_header_rewrite(target, before)}"
         print_error(f"Failed to decrypt {target}: {message}")
         raise typer.Exit(code=1)
-    print_success(f"Decrypted {target}")
+    if result.changed:
+        print_success(f"Decrypted {target}")
+    else:
+        print_warning(result.message)
 
 
 def _undo_header_rewrite(target: Path, before: bytes | None) -> str:
